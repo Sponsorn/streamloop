@@ -1,6 +1,6 @@
 [package]
 name = "streamloop-pot"
-version = "3.2.1"
+version = "3.2.2"
 edition = "2021"
 license = "GPL-3.0-only"
 publish = false
