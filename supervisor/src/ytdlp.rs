@@ -52,18 +52,45 @@ fn watch_url(id: &str) -> String {
     format!("https://www.youtube.com/watch?v={id}")
 }
 
-/// 2.x describeYtdlError: the last ERROR line, with the bot check spelled out.
+const NEW_PLAYER: &str = "YouTube changed its player and yt-dlp cannot read it until yt-dlp is updated";
+const NO_PO_TOKEN: &str = r"the token server gave yt-dlp no PO token, so check the token server's log in data\logs";
+
+/// Warnings that say why yt-dlp found no format, with the reason that replaces the error, in the
+/// order they win: no JavaScript runtime fails both solvers. Each reason says what fixes it.
+pub(crate) const FORMAT_CAUSES: [(&str, &str); 8] = [
+    ("no supported javascript runtime could be found", "yt-dlp cannot run the deno.exe it needs for YouTube's player, so reinstall StreamLoop from the full ZIP"),
+    ("n challenge solving failed", NEW_PLAYER),
+    ("signature solving failed", NEW_PLAYER),
+    ("unable to fetch gvs po token", NO_PO_TOKEN),
+    ("require a gvs po token which was not provided", NO_PO_TOKEN),
+    ("formats have been skipped as they are drm protected", "YouTube sent DRM-protected formats that yt-dlp cannot download, so try another yt-dlp player client on the Playback tab"),
+    ("formats have been skipped as they are missing a url", "YouTube sent formats with no download link, so try another yt-dlp player client on the Playback tab"),
+    ("the provided youtube account cookies are no longer valid", "the browser's YouTube cookies are no longer valid, so sign in to YouTube in that browser again"),
+];
+
+/// Only the fixed text goes out, never the warning itself, which can quote a PO token.
+fn format_cause(stderr: &str) -> Option<&'static str> {
+    let warnings: Vec<String> = stderr.lines().filter(|l| l.trim_start().starts_with("WARNING")).map(str::to_lowercase).collect();
+    FORMAT_CAUSES.iter().find(|(phrase, _)| warnings.iter().any(|w| w.contains(phrase))).map(|(_, cause)| *cause)
+}
+
+/// 2.x describeYtdlError: the last ERROR line, with the bot check spelled out, and a missing
+/// format put down to the cause a warning names when one does.
 pub fn describe_error(stderr: &str, code: Option<i32>) -> String {
     if stderr.to_lowercase().contains("confirm you") && stderr.to_lowercase().contains("not a bot") {
         return "YouTube bot check: sign in to confirm you're not a bot".into();
     }
-    stderr
+    let line = stderr
         .lines()
         .rev()
         .find(|l| l.contains("ERROR"))
         .or(stderr.lines().rev().find(|l| !l.trim().is_empty()))
         .map(|l| l.trim().chars().take(300).collect())
-        .unwrap_or_else(|| format!("yt-dlp exit {code:?}"))
+        .unwrap_or_else(|| format!("yt-dlp exit {code:?}"));
+    match format_cause(stderr) {
+        Some(cause) if crate::rules::is_format_missing(&line) => cause.into(),
+        _ => line,
+    }
 }
 
 /// The cookie error of a call that went on without its cookies; None when the cookies were read,
@@ -699,13 +726,100 @@ mod tests {
         assert!(!a.iter().any(|x| x == "--no-warnings"), "{a:?}");
     }
 
+    const FORMAT_ERROR: &str = "ERROR: [youtube] x: Requested format is not available. Use --list-formats for a list of available formats";
+    const NO_JS_RUNTIME: &str = "WARNING: [youtube] No supported JavaScript runtime could be found. Only deno is enabled by default; to use another runtime add  --js-runtimes RUNTIME[:PATH]  to your command/config. YouTube extraction without a JS runtime has been deprecated, and some formats may be missing. See  https://github.com/yt-dlp/yt-dlp/wiki/EJS  for details on installing one";
+    const N_CHALLENGE: &str = "WARNING: [youtube] x: n challenge solving failed: Some formats may be missing. Ensure you have a supported JavaScript runtime and challenge solver script distribution installed. Review any warnings presented before this message. For more details, refer to  https://github.com/yt-dlp/yt-dlp/wiki/EJS";
+    const SIGNATURE: &str = "WARNING: [youtube] x: Signature solving failed: Some formats may be missing. Ensure you have a supported JavaScript runtime and challenge solver script distribution installed. Review any warnings presented before this message. For more details, refer to  https://github.com/yt-dlp/yt-dlp/wiki/EJS";
+    const NO_GVS_FETCH: &str = "WARNING: [youtube] x: Unable to fetch GVS PO Token for mweb client: the token server did not answer";
+    const NO_GVS_TOKEN: &str = "WARNING: [youtube] x: mweb client https formats require a GVS PO Token which was not provided. They will be skipped as they may yield HTTP Error 403. You can manually pass a GVS PO Token for this client with --extractor-args \"youtube:po_token=mweb.gvs+XXX\". For more information, refer to  https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide . To enable these broken formats anyway, pass --extractor-args \"youtube:formats=missing_pot\"";
+    const DRM: &str = "WARNING: [youtube] x: Some tv client https formats have been skipped as they are DRM protected. The current session may have an experiment that applies DRM to all videos on the tv client. See  https://github.com/yt-dlp/yt-dlp/issues/12563  for more details.";
+    // as the box's logs have it
+    const NO_URL: &str = "WARNING: [youtube] x: Some mweb client https formats have been skipped as they are missing a URL. YouTube may have enabled the SABR-only streaming experiment for your account. See  https://github.com/yt-dlp/yt-dlp/issues/12482  for more details";
+    const STALE_COOKIES: &str = "WARNING: [youtube] The provided YouTube account cookies are no longer valid. They have likely been rotated in the browser as a security measure. For tips on how to effectively export YouTube cookies, refer to  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies .";
+
+    fn missing_format_after(warnings: &[&str]) -> String {
+        let mut stderr: String = warnings.iter().map(|w| format!("{w}\n")).collect();
+        stderr.push_str(&format!("{FORMAT_ERROR}\n"));
+        stderr
+    }
+
     #[test]
-    fn the_reason_stays_the_error_line_when_warnings_come_first() {
-        let stderr = "WARNING: [youtube] x: n challenge solving failed: Some formats may be missing.\nWARNING: Only images are available for download.\nERROR: [youtube] x: Requested format is not available.\n";
+    fn a_missing_format_is_put_down_to_the_cause_a_warning_before_it_names() {
+        let stderr = missing_format_after(&[N_CHALLENGE, "WARNING: Only images are available for download. use --list-formats to see them"]);
 
-        let reason = describe_error(stderr, Some(1));
+        let reason = describe_error(&stderr, Some(1));
 
-        assert_eq!(reason, "ERROR: [youtube] x: Requested format is not available.");
+        assert_eq!(reason, "YouTube changed its player and yt-dlp cannot read it until yt-dlp is updated");
+    }
+
+    #[test]
+    fn each_known_warning_names_its_cause_for_a_missing_format() {
+        let cases = [
+            (NO_JS_RUNTIME, "yt-dlp cannot run the deno.exe it needs for YouTube's player, so reinstall StreamLoop from the full ZIP"),
+            (N_CHALLENGE, "YouTube changed its player and yt-dlp cannot read it until yt-dlp is updated"),
+            (SIGNATURE, "YouTube changed its player and yt-dlp cannot read it until yt-dlp is updated"),
+            (NO_GVS_FETCH, r"the token server gave yt-dlp no PO token, so check the token server's log in data\logs"),
+            (NO_GVS_TOKEN, r"the token server gave yt-dlp no PO token, so check the token server's log in data\logs"),
+            (DRM, "YouTube sent DRM-protected formats that yt-dlp cannot download, so try another yt-dlp player client on the Playback tab"),
+            (NO_URL, "YouTube sent formats with no download link, so try another yt-dlp player client on the Playback tab"),
+            (STALE_COOKIES, "the browser's YouTube cookies are no longer valid, so sign in to YouTube in that browser again"),
+        ];
+        for (warning, cause) in cases {
+            let reason = describe_error(&missing_format_after(&[warning]), Some(1));
+
+            assert_eq!(reason, cause, "{warning}");
+            // the download round still takes it for a missing format, and for nothing else
+            assert!(crate::rules::is_format_missing(&reason), "{reason}");
+            assert!(!crate::rules::is_cookie_problem(&reason) && !crate::rules::is_bot_check(&reason) && !crate::rules::is_video_unavailable(&reason), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_missing_javascript_runtime_is_named_over_the_solver_failures_it_causes() {
+        let stderr = missing_format_after(&[N_CHALLENGE, SIGNATURE, NO_JS_RUNTIME]);
+
+        let reason = describe_error(&stderr, Some(1));
+
+        assert_eq!(reason, "yt-dlp cannot run the deno.exe it needs for YouTube's player, so reinstall StreamLoop from the full ZIP");
+    }
+
+    #[test]
+    fn a_missing_format_with_no_known_warning_keeps_the_error_line() {
+        // the box's visionos try: yt-dlp skips the client for its cookies and only images are left
+        let stderr = missing_format_after(&["WARNING: [youtube] Skipping client \"visionos\" since it does not support cookies", "WARNING: Only images are available for download. use --list-formats to see them"]);
+
+        let reason = describe_error(&stderr, Some(1));
+
+        assert_eq!(reason, FORMAT_ERROR);
+    }
+
+    #[test]
+    fn a_warning_names_no_cause_for_an_error_other_than_a_missing_format() {
+        let stderr = format!("{N_CHALLENGE}\nERROR: [youtube] x: Video unavailable. This video has been removed by the uploader\n");
+
+        let reason = describe_error(&stderr, Some(1));
+
+        assert_eq!(reason, "ERROR: [youtube] x: Video unavailable. This video has been removed by the uploader");
+    }
+
+    #[test]
+    fn a_bot_check_stays_the_reason_when_a_warning_also_names_a_cause() {
+        let stderr = missing_format_after(&[N_CHALLENGE, "WARNING: [youtube] x: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication."]);
+
+        let reason = describe_error(&stderr, Some(1));
+
+        assert!(crate::rules::is_bot_check(&reason), "{reason}");
+    }
+
+    #[test]
+    fn a_token_a_warning_quotes_never_reaches_the_reason() {
+        let token = "MnQyAbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdEfGhIjKlMnOp==";
+        let warning = NO_GVS_TOKEN.replace("mweb.gvs+XXX", &format!("mweb.gvs+{token}"));
+
+        let reason = describe_error(&missing_format_after(&[&warning]), Some(1));
+
+        assert!(!reason.contains(token), "{reason}");
+        assert_eq!(reason, r"the token server gave yt-dlp no PO token, so check the token server's log in data\logs");
     }
 
     #[test]

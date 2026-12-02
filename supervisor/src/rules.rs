@@ -268,9 +268,9 @@ pub fn is_video_unavailable(reason: &str) -> bool {
         && ["video unavailable", "private video", "has been removed", "has been terminated", "in your country", "confirm your age", "members-only"].iter().any(|w| r.contains(w))
 }
 
-/// The client answered, but offered nothing the format asked for.
+/// The client answered, but offered nothing the format asked for; a reason that names why counts too.
 pub fn is_format_missing(reason: &str) -> bool {
-    reason.to_lowercase().contains("requested format is not available")
+    reason.to_lowercase().contains("requested format is not available") || crate::ytdlp::FORMAT_CAUSES.iter().any(|(_, cause)| reason.contains(cause))
 }
 
 pub fn is_bot_check(reason: &str) -> bool {
