@@ -27,7 +27,7 @@ const MISMATCH_THRESHOLD: u32 = 3;
 const INITIAL_CHECK_DELAY: Duration = Duration::from_secs(15);
 /// Between encoder restarts from Twitch checks; a problem inside it only alerts.
 const RESTART_LIMIT: Duration = Duration::from_secs(30 * 60);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default)]
 struct RestartState {
@@ -295,7 +295,7 @@ impl Drop for TwitchChecker {
 }
 
 /// Keeps the credentials out of any text that is logged.
-fn scrub(text: &str, secrets: &[&str]) -> String {
+pub(crate) fn scrub(text: &str, secrets: &[&str]) -> String {
     secrets.iter().filter(|s| !s.is_empty()).fold(text.to_string(), |t, s| t.replace(s, "[redacted]"))
 }
 

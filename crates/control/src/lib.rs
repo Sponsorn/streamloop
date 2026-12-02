@@ -16,6 +16,7 @@ pub mod setup_check;
 pub mod supervisor_client;
 pub mod timeline;
 pub mod twitch;
+pub mod twitch_auth;
 pub mod twitch_auth_store;
 pub mod updater;
 pub mod ytdlp_update;
