@@ -3,12 +3,12 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AppContext, Context, Div, Entity, IntoElement, Render, SharedString, Subscription, Window, div,
-    prelude::*, px, rgb,
+    AnyElement, App, AppContext, Context, Div, Entity, IntoElement, Render, SharedString,
+    Subscription, Window, div, prelude::*, px, rgb,
 };
 use gpui_kit::component::{
     Disableable,
-    button::{Button, ButtonVariants},
+    button::Button,
     input::InputState,
     label::Label,
     switch::Switch,
@@ -30,7 +30,7 @@ use crate::{
     theme::MUTED,
     widgets::{
         ActionView, Busy, RestartNote, SAVE_RESET, btn, form_group, put_text, reload_warning,
-        reveal_on_focus, section, settings_panel, text_input, text_of,
+        reveal_on_focus, save_bar, section, settings_panel, text_input, text_of,
     },
 };
 
@@ -290,8 +290,9 @@ impl PlaybackView {
         .detach();
     }
 
-    /// admin.js `handlePlaybackSave`.
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The form as a save measures it against the loaded config, or the first number field that does not pass,
+    /// with why.
+    fn edited(&self, cx: &App) -> Result<Value, (usize, String)> {
         let encoder = self
             .encoder
             .read(cx)
@@ -303,26 +304,57 @@ impl PlaybackView {
             "overlay": self.overlay,
             "playerClient": text_of(&self.player_client, cx).trim(),
         }));
-        for (field, input) in PLAYBACK_FIELDS.iter().zip(&self.numbers) {
-            match check_number(field, &text_of(input, cx)) {
-                Ok(n) => {
-                    self.invalid.remove(field.key);
-                    supervisor[field.key] = json_number(n);
-                }
-                Err(why) => {
-                    self.invalid.insert(field.key);
-                    self.app.toast(why, ToastKind::Error, cx);
-                    cx.notify();
-                    return;
-                }
-            }
+        for (at, (field, input)) in PLAYBACK_FIELDS.iter().zip(&self.numbers).enumerate() {
+            let n = check_number(field, &text_of(input, cx)).map_err(|why| (at, why))?;
+            supervisor[field.key] = json_number(n);
         }
         // Blank cookies is a real value (none), so it is not dropped like the blanks above.
         let cookies = text_of(&self.cookies, cx).trim().to_string();
-        let patch = save_patch(
-            &self.loaded,
-            &json!({ "supervisor": supervisor, "ytdlCookiesFromBrowser": cookies }),
-        );
+        Ok(json!({ "supervisor": supervisor, "ytdlCookiesFromBrowser": cookies }))
+    }
+
+    /// The form differs from the loaded config, as a save would find it. A number that would not save counts
+    /// as a change.
+    fn has_changes(&self, cx: &App) -> bool {
+        if !self.form_loaded {
+            return false;
+        }
+        match self.edited(cx) {
+            Ok(edited) => save_patch(&self.loaded, &edited)
+                .as_object()
+                .is_some_and(|fields| !fields.is_empty()),
+            Err(_) => true,
+        }
+    }
+
+    /// The form again from the loaded config.
+    fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form_loaded && !self.save_disabled {
+            self.invalid.clear();
+            self.fill(self.loaded.clone(), window, cx);
+        }
+    }
+
+    /// admin.js `handlePlaybackSave`.
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let edited = self.edited(cx);
+        let checked = match &edited {
+            Ok(_) => PLAYBACK_FIELDS.len(),
+            Err((at, _)) => *at,
+        };
+        for field in &PLAYBACK_FIELDS[..checked] {
+            self.invalid.remove(field.key);
+        }
+        let edited = match edited {
+            Ok(edited) => edited,
+            Err((at, why)) => {
+                self.invalid.insert(PLAYBACK_FIELDS[at].key);
+                self.app.toast(why, ToastKind::Error, cx);
+                cx.notify();
+                return;
+            }
+        };
+        let patch = save_patch(&self.loaded, &edited);
         self.save_disabled = true;
         if patch.as_object().is_none_or(|p| p.is_empty()) {
             self.save_label = "No changes";
@@ -487,15 +519,29 @@ impl TabView for PlaybackView {
         self.load_form(window, cx);
         self.load_report(cx);
     }
+
+    fn unsaved(&self, cx: &App) -> bool {
+        self.has_changes(cx)
+    }
+
+    fn save_bar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let unsaved = self.has_changes(cx);
+        if !unsaved && self.save_label == SAVE_LABEL {
+            return None;
+        }
+        let discard = Button::new("pb-discard")
+            .disabled(self.save_disabled)
+            .on_click(cx.listener(|this, _, window, cx| this.discard(window, cx)));
+        let save = Button::new("pb-save-btn")
+            .label(self.save_label)
+            .disabled(self.save_disabled)
+            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
+        Some(save_bar(unsaved, discard, save).into_any_element())
+    }
 }
 
 impl Render for PlaybackView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let save = btn(Button::new("pb-save-btn")
-            .primary()
-            .label(self.save_label)
-            .disabled(self.save_disabled))
-        .on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
         div()
             .child(
                 section("Stream Output").child(
@@ -543,8 +589,6 @@ impl Render for PlaybackView {
                         .child(self.render_number(3)),
                 ),
             )
-            // As wide as its label, as the inline button in index.html.
-            .child(div().flex().child(reveal_on_focus(save)))
             .children(NOTE.render(&self.app, &self.busy, cx))
     }
 }
@@ -560,9 +604,9 @@ fn json_number(n: f64) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::sync::Arc;
 
-    use gpui::{AnyWindowHandle, AppContext, ScrollDelta, TestAppContext, point, px};
+    use gpui::{AnyWindowHandle, AppContext, ElementId, TestAppContext};
     use gpui_kit::test::TestWindowExt;
     use serde_json::json;
 
@@ -574,8 +618,10 @@ mod tests {
         logic::admin::local_date_time,
         setup_check::SetupCheck,
         test_support::{
-            answer_polls, config_json, count, open_app, saved_json, setup_report_json, shows,
+            answer_polls, config_json, count, open_app, reveal_in_page, saved_json,
+            setup_report_json, shows,
         },
+        widgets::UNSAVED,
     };
 
     const NOTE_TEXT: &str =
@@ -611,35 +657,20 @@ mod tests {
             .unwrap_or_else(|_| panic!("the Playback tab is a PlaybackView"))
     }
 
-    /// Scrolls the dashboard so `id` sits in the middle of the window. The wheel goes to a
-    /// control on screen, since the window draws only part of the tab.
     fn reveal(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
+        let landmarks = [
+            "tab-playback",
+            "pb-overlay",
+            "pb-setup-run",
+            "pb-read-ahead",
+            "pb-cache",
+            "pb-player-client",
+            "pb-ytdl-cookies",
+            "pb-freeze",
+            "pb-silence",
+        ];
         cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            let height = window.viewport_size().height;
-            let dy = height / 2. - window.find(id).bounds().center().y;
-            let on_screen = [
-                "tab-playback",
-                "pb-overlay",
-                "pb-setup-run",
-                "pb-save-btn",
-                "pb-read-ahead",
-                "pb-cache",
-                "pb-player-client",
-                "pb-ytdl-cookies",
-                "pb-freeze",
-                "pb-silence",
-            ]
-            .into_iter()
-            .find(|c| {
-                let y = window.find(*c).bounds().center().y;
-                y > px(0.) && y < height
-            })
-            .expect("a control on screen");
-            window.scroll(on_screen, ScrollDelta::Pixels(point(px(0.), dy)), cx);
-            window.render_frame(cx);
-            let y = window.find(id).bounds().center().y;
-            assert!(y > px(0.) && y < height, "{id} on screen after the scroll");
+            reveal_in_page(window, cx, &id.into(), landmarks.map(ElementId::from))
         })
         .unwrap();
     }
@@ -714,6 +745,35 @@ mod tests {
             .filter(|r| r.path == "/api/config")
             .map(|r| r.body.unwrap_or_default())
             .collect()
+    }
+
+    #[gpui::test]
+    fn the_save_bar_shows_while_a_playback_setting_differs_and_discard_puts_it_back(
+        cx: &mut TestAppContext,
+    ) {
+        // Arrange
+        let (fake, window, app) = open_playback(cx, config_json(), Value::Null);
+        let before = present(cx, window, "save-bar");
+
+        // Act
+        type_into(cx, window, "pb-read-ahead", "25");
+        let edited = (
+            present(cx, window, "tab-playback-unsaved"),
+            shows(cx, window, UNSAVED),
+            button(cx, window, "pb-save-btn"),
+        );
+        click(cx, window, "pb-discard");
+
+        // Assert
+        assert!(!before);
+        assert_eq!(
+            edited,
+            (true, true, (Some("Save Playback Settings".into()), false))
+        );
+        let numbers = playback(cx, &app).read_with(cx, |v, cx| text_of(&v.numbers[0], cx));
+        assert_eq!(numbers, "20");
+        assert!(!present(cx, window, "save-bar"));
+        assert!(config_posts(&fake).is_empty());
     }
 
     #[gpui::test]
@@ -833,30 +893,16 @@ mod tests {
     }
 
     #[gpui::test]
-    fn save_with_nothing_changed_sends_nothing(cx: &mut TestAppContext) {
+    fn a_setting_typed_back_to_its_saved_value_offers_no_save(cx: &mut TestAppContext) {
+        // Arrange
         let (fake, window, _) = open_playback(cx, config_json(), Value::Null);
-        assert_eq!(
-            button(cx, window, "pb-save-btn"),
-            (Some("Save Playback Settings".into()), false)
-        );
+        type_into(cx, window, "pb-cache", "500");
 
-        save(cx, window);
+        // Act
+        type_into(cx, window, "pb-cache", "300");
 
-        assert_eq!(
-            button(cx, window, "pb-save-btn"),
-            (Some("No changes".into()), true)
-        );
-        cx.executor()
-            .advance_clock(SAVE_RESET - Duration::from_millis(1));
-        assert_eq!(
-            button(cx, window, "pb-save-btn"),
-            (Some("No changes".into()), true)
-        );
-        cx.executor().advance_clock(Duration::from_millis(1));
-        assert_eq!(
-            button(cx, window, "pb-save-btn"),
-            (Some("Save Playback Settings".into()), false)
-        );
+        // Assert
+        assert!(!present(cx, window, "save-bar"));
         assert!(config_posts(&fake).is_empty());
     }
 
@@ -965,7 +1011,7 @@ mod tests {
         assert_eq!(count(&fake, "GET", "/api/config"), reads + 1);
         assert_eq!(view.read_with(cx, |view, cx| view.values(cx))[2], "500");
         cx.executor().advance_clock(SAVE_RESET);
-        save(cx, window);
+        assert!(!present(cx, window, "save-bar"), "the form matches the save");
         assert_eq!(config_posts(&fake).len(), 1);
     }
 
@@ -1225,15 +1271,22 @@ mod tests {
             "pb-ytdl-cookies",
             "pb-freeze",
             "pb-silence",
-            "pb-save-btn",
         ];
-        for id in order {
+        let press_tab = |cx: &mut TestAppContext, id: &str| {
             cx.update_window(window, |_, window, cx| {
                 window.press("tab", cx);
                 window.render_frame(cx);
-                assert_eq!(window.find(id).focused(), Some(true), "{id}");
+                assert_eq!(window.find(id.to_string()).focused(), Some(true), "{id}");
             })
             .unwrap();
+        };
+        for id in order {
+            press_tab(cx, id);
         }
+
+        // A change brings the save bar, whose buttons follow the page.
+        type_into(cx, window, "pb-silence", "31");
+        press_tab(cx, "pb-discard");
+        press_tab(cx, "pb-save-btn");
     }
 }

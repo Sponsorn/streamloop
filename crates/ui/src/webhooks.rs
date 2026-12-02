@@ -25,8 +25,8 @@ use crate::{
         YELLOW,
     },
     widgets::{
-        SAVE_RESET, btn, fit_menu, form_group, put_area_text, put_text, reload_warning,
-        reveal_on_focus, section, settings_panel, text_input, text_of,
+        SAVE_RESET, fit_menu, form_group, put_area_text, put_text, reload_warning,
+        reveal_on_focus, save_bar, section, settings_panel, text_input, text_of,
     },
 };
 
@@ -115,6 +115,8 @@ pub struct WebhooksView {
     preview_select: Entity<SelectState<Vec<EventOption>>>,
     save_label: &'static str,
     save_disabled: bool,
+    /// The form as the last fill or save left it, which the save bar measures it against.
+    saved_form: Value,
     /// The Reset or chip button under the pointer, for admin.css's hover colours.
     hovered: Option<String>,
     _chosen: Subscription,
@@ -148,6 +150,7 @@ impl WebhooksView {
             preview_select,
             save_label: SAVE_LABEL,
             save_disabled: false,
+            saved_form: Value::Null,
             hovered: None,
             _chosen: chosen,
             _typed: Vec::new(),
@@ -255,6 +258,40 @@ impl WebhooksView {
         self.load_error = None;
         self.loaded = true;
         self.filled = true;
+        self.saved_form = self.form(cx);
+    }
+
+    /// Every field as typed, the URL field's text included.
+    fn form(&self, cx: &App) -> Value {
+        let mut events = Map::new();
+        let mut templates = Map::new();
+        for row in &self.rows {
+            events.insert(row.key.clone(), json!(row.enabled));
+            templates.insert(
+                row.key.clone(),
+                json!(row.template.read(cx).value().as_ref()),
+            );
+        }
+        json!({
+            "webhookUrl": text_of(&self.url, cx).trim(),
+            "botName": text_of(&self.bot_name, cx).trim(),
+            "avatarUrl": text_of(&self.avatar_url, cx).trim(),
+            "rolePing": text_of(&self.role_ping, cx).trim(),
+            "events": events,
+            "templates": templates,
+        })
+    }
+
+    fn has_changes(&self, cx: &App) -> bool {
+        self.filled && self.form(cx) != self.saved_form
+    }
+
+    /// The saved settings again, from the server.
+    fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.save_disabled {
+            self.loaded = false;
+            self.load(window, cx);
+        }
     }
 
     /// The preview's colour bar, title and text (admin.js `updatePreview`), or `None` before an
@@ -346,24 +383,11 @@ impl WebhooksView {
             }
             return;
         }
-        let url = text_of(&self.url, cx).trim().to_string();
-        let mut events = Map::new();
-        let mut templates = Map::new();
-        for row in &self.rows {
-            events.insert(row.key.clone(), json!(row.enabled));
-            templates.insert(
-                row.key.clone(),
-                json!(row.template.read(cx).value().as_ref()),
-            );
+        let sent = self.form(cx);
+        let mut discord = sent.clone();
+        if discord["webhookUrl"] == "" {
+            discord["webhookUrl"] = json!(MASK);
         }
-        let discord = json!({
-            "webhookUrl": if url.is_empty() { MASK } else { url.as_str() },
-            "botName": text_of(&self.bot_name, cx).trim(),
-            "avatarUrl": text_of(&self.avatar_url, cx).trim(),
-            "rolePing": text_of(&self.role_ping, cx).trim(),
-            "events": events,
-            "templates": templates,
-        });
         self.save_label = "Saving...";
         self.save_disabled = true;
         cx.notify();
@@ -378,6 +402,7 @@ impl WebhooksView {
                         reload_warning(&this.app, &saved, cx);
                         this.save_label = "Saved";
                         this.loaded = false;
+                        this.saved_form = sent;
                     }
                     Err(err) => {
                         this.app
@@ -680,22 +705,34 @@ impl TabView for WebhooksView {
     fn on_tab_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.load(window, cx);
     }
+
+    fn unsaved(&self, cx: &App) -> bool {
+        self.has_changes(cx)
+    }
+
+    fn save_bar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let unsaved = self.has_changes(cx);
+        if !unsaved && self.save_label == SAVE_LABEL {
+            return None;
+        }
+        let discard = Button::new("wh-discard")
+            .disabled(self.save_disabled)
+            .on_click(cx.listener(|this, _, window, cx| this.discard(window, cx)));
+        let save = Button::new("wh-save-btn")
+            .label(self.save_label)
+            .disabled(self.save_disabled)
+            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
+        Some(save_bar(unsaved, discard, save).into_any_element())
+    }
 }
 
 impl Render for WebhooksView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let save = btn(Button::new("wh-save-btn")
-            .primary()
-            .label(self.save_label)
-            .disabled(self.save_disabled))
-        .on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
         div()
             .child(section("Webhook & Identity").child(self.render_identity(cx)))
             .child(section("Event Notifications").child(self.render_events(cx)))
             .child(section("Message Templates").children(self.render_templates(cx)))
             .child(section("Preview").child(self.render_preview(cx)))
-            // As wide as its label, as the inline button in index.html.
-            .child(div().flex().child(reveal_on_focus(save)))
     }
 }
 
@@ -761,8 +798,10 @@ mod tests {
         app::{AppView, TOAST_FOR},
         dashboard::Tab,
         logic::admin::render_template,
-        test_support::{answer_polls, config_json, count, open_app, painted, saved_json, shows},
-        widgets::SAVE_RESET,
+        test_support::{
+            answer_polls, config_json, count, open_app, painted, reveal_in_page, saved_json, shows,
+        },
+        widgets::{SAVE_RESET, UNSAVED},
     };
 
     /// The server's event keys, in `DEFAULT_DISCORD_TEMPLATES` order.
@@ -876,33 +915,13 @@ mod tests {
             ids.push(format!("wh-reset-{key}"));
         }
         ids.push("wh-preview-select".into());
-        ids.push("wh-save-btn".into());
         ids.into_iter().map(ElementId::from).collect()
     }
 
-    /// Scrolls the dashboard so `id` sits in the middle of the window.
     fn reveal(cx: &mut TestAppContext, window: AnyWindowHandle, id: &str) {
         let id = ElementId::from(id.to_string());
         cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            let height = window.viewport_size().height;
-            let dy = height / 2. - window.find(id.clone()).bounds().center().y;
-            let on_screen = landmarks()
-                .into_iter()
-                .find(|c| {
-                    window.try_find(c.clone()).is_some_and(|e| {
-                        let y = e.bounds().center().y;
-                        y > px(0.) && y < height
-                    })
-                })
-                .expect("a control on screen");
-            window.scroll(on_screen, ScrollDelta::Pixels(point(px(0.), dy)), cx);
-            window.render_frame(cx);
-            let y = window.find(id.clone()).bounds().center().y;
-            assert!(
-                y > px(0.) && y < height,
-                "{id:?} on screen after the scroll"
-            );
+            reveal_in_page(window, cx, &id, landmarks())
         })
         .unwrap();
     }
@@ -954,6 +973,14 @@ mod tests {
         cx.run_until_parked();
     }
 
+    fn present(cx: &mut TestAppContext, window: AnyWindowHandle, id: &str) -> bool {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(id.to_string()).is_some()
+        })
+        .unwrap()
+    }
+
     /// A button's label and whether it is disabled.
     fn button(
         cx: &mut TestAppContext,
@@ -1003,6 +1030,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_save_bar_shows_while_a_webhook_setting_differs_and_discard_puts_it_back(
+        cx: &mut TestAppContext,
+    ) {
+        // Arrange
+        let (fake, window, _) = open_webhooks(cx, config_json());
+        let before = present(cx, window, "save-bar");
+
+        // Act
+        type_into(cx, window, "wh-bot-name", "SL Test");
+        let edited = (
+            present(cx, window, "tab-webhooks-unsaved"),
+            shows(cx, window, UNSAVED),
+            button(cx, window, "wh-save-btn"),
+        );
+        click(cx, window, "wh-discard");
+        cx.run_until_parked();
+
+        // Assert
+        assert!(!before);
+        assert_eq!(
+            edited,
+            (true, true, (Some("Save Webhook Settings".into()), false))
+        );
+        assert!(!present(cx, window, "save-bar"));
+        assert!(!shows(cx, window, "SL Test"));
+        assert!(count(&fake, "POST", "/api/config") == 0);
+    }
+
+    #[gpui::test]
     fn a_saved_webhook_shows_as_a_placeholder(cx: &mut TestAppContext) {
         let (fake, window, app) = open_webhooks(cx, config_json());
         let view = webhooks(cx, &app);
@@ -1016,6 +1072,7 @@ mod tests {
         let mut config = config_json();
         config["discord"]["webhookUrl"] = json!("https://discord.com/api/webhooks/1/abc");
         fake.reply("GET", "/api/config", Ok(config));
+        type_into(cx, window, "wh-bot-name", "Loop Bot");
         click(cx, window, "wh-save-btn");
         cx.run_until_parked();
         click(cx, window, "tab-webhooks");
@@ -1121,6 +1178,7 @@ mod tests {
         assert_eq!(count(&fake, "GET", "/api/config"), configs);
         assert_eq!(count(&fake, "GET", "/api/discord/defaults"), 1);
 
+        type_into(cx, window, "wh-bot-name", "Loop Bot");
         click(cx, window, "wh-save-btn");
         cx.run_until_parked();
         assert_eq!(count(&fake, "GET", "/api/config"), configs);
@@ -1176,16 +1234,17 @@ mod tests {
         assert_eq!(painted_why(cx), 1);
 
         type_into(cx, window, "wh-bot-name", "Loop Bot");
-        click(cx, window, "wh-save-btn");
+        let bar = present(cx, window, "save-bar");
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |view, cx| view.save(window, cx))
+        })
+        .unwrap();
         cx.run_until_parked();
 
         // A save now would blank the name, avatar, role ping, events and templates.
+        assert!(!bar, "nothing to measure the form against");
         assert!(config_posts(&fake).is_empty());
         assert_eq!(painted_why(cx), 2);
-        assert_eq!(
-            button(cx, window, "wh-save-btn"),
-            (Some(SAVE_LABEL.into()), false)
-        );
 
         // With no load error to show, Save loads the settings again instead.
         fake.reply("GET", "/api/discord/defaults", Ok(defaults_json()));
@@ -1417,10 +1476,7 @@ mod tests {
         );
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(1));
-        assert_eq!(
-            button(cx, window, "wh-save-btn"),
-            (Some(SAVE_LABEL.into()), false)
-        );
+        assert!(!present(cx, window, "save-bar"), "the form matches the save");
 
         // A typed URL goes as typed, trimmed; a reload that failed is a toast (spec D6).
         fake.reply(
@@ -1459,6 +1515,7 @@ mod tests {
             "/api/config",
             Err(ApiError::Server("Invalid config".into())),
         );
+        type_into(cx, window, "wh-bot-name", "Loop Bot");
 
         click(cx, window, "wh-save-btn");
         cx.run_until_parked();
@@ -1513,7 +1570,6 @@ mod tests {
             stops.push(Stop::Template(key));
         }
         stops.push(Stop::Id("wh-preview-select".into()));
-        stops.push(Stop::Id("wh-save-btn".into()));
         stops
     }
 

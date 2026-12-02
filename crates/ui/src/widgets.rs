@@ -33,11 +33,50 @@ use crate::{
         admin::{PlaylistEntry, collect_playlists},
         is_benign_reload_error,
     },
-    theme::{ACCENT, BG, BORDER, MUTED, RED, SURFACE},
+    theme::{ACCENT, BG, BORDER, MAX_WIDTH, MUTED, RED, SURFACE},
 };
 
 /// admin.js puts a save button's label back 1.5 s after a save.
 pub const SAVE_RESET: Duration = Duration::from_millis(1500);
+
+/// The save bar's note while the form differs from what is saved.
+pub const UNSAVED: &str = "You have unsaved changes.";
+
+/// The bar under the page while a tab's form differs from what is saved, or its save is under way: the note,
+/// Discard while there is something to discard, and the form's Save button.
+pub fn save_bar(unsaved: bool, discard: Button, save: Button) -> impl IntoElement {
+    div()
+        .id("save-bar")
+        .w_full()
+        .flex()
+        .justify_center()
+        .px_4()
+        .py(px(12.))
+        .bg(rgb(SURFACE))
+        .border_t_1()
+        .border_color(rgb(BORDER))
+        .child(
+            div()
+                .w_full()
+                .max_w(px(MAX_WIDTH))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(div().when(unsaved, |d| {
+                    d.child(Label::new(UNSAVED).text_size(px(14.)))
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .when(unsaved, |d| d.child(btn(discard.label("Discard"))))
+                        .child(btn(save.primary())),
+                ),
+        )
+        .test_support()
+}
 
 /// admin.css's page line height, for a `Label` over 16 px: the Label's own 1.25 rem line is
 /// shorter than its glyphs, which then run into the line below.
@@ -483,6 +522,14 @@ impl PlaylistRows {
             self.hovered = None;
         }
         cx.notify();
+    }
+
+    /// Each row's ID and Name as typed.
+    pub fn texts(&self, cx: &App) -> Vec<(String, String)> {
+        self.rows
+            .iter()
+            .map(|row| (text_of(&row.id, cx), text_of(&row.name, cx)))
+            .collect()
     }
 
     /// The playlists to save, leaving out blank rows. A row whose ID is a video URL is marked red
