@@ -212,6 +212,7 @@ fn failure_kind(e: &HttpError) -> String {
     match &e.kind {
         HttpErrorKind::Timeout => "timeout".into(),
         HttpErrorKind::Connect { code } => format!("connect {code}"),
+        HttpErrorKind::NoAnswer => "no answer".into(),
         HttpErrorKind::Other => "request failed".into(),
     }
 }
@@ -334,11 +335,13 @@ impl HeldBack {
 #[derive(Clone, Copy, PartialEq)]
 enum Posted {
     Delivered,
-    /// No answer (no connection, a timeout) or Discord's own server error: worth trying again.
+    /// No answer (no connection, a timeout, a connection that closed before Discord answered) or Discord's own
+    /// server error: worth trying again.
     Unavailable,
     /// A 429, after its wait.
     RateLimited,
-    /// Discord refused it, or the request failed another way: the same post would fail again.
+    /// Discord refused it, or the request failed another way, such as one that could not be built: the same post
+    /// would fail again.
     Refused,
 }
 
@@ -527,7 +530,7 @@ impl Inner {
             Err(e) => {
                 tracing::error!(cause = failure_kind(&e), "Discord webhook error");
                 match e.kind {
-                    HttpErrorKind::Timeout | HttpErrorKind::Connect { .. } => Posted::Unavailable,
+                    HttpErrorKind::Timeout | HttpErrorKind::Connect { .. } | HttpErrorKind::NoAnswer => Posted::Unavailable,
                     HttpErrorKind::Other => Posted::Refused,
                 }
             }

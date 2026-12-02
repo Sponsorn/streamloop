@@ -59,7 +59,7 @@ import {
   spawn, run, KEY, INGEST, READ_URL, SUP, sleep, iso, Stop, useOut, note, waitFor, startBat, nodeUp, api, nodeStatus, supStatus, waitLive,
   packets, reconnects, runReader, stopReader, resetReader, gapStats, noDrop, sha256File, hashTree, grepTree, extract, extractOver, quietConfig, portOpen,
   allProcesses, under, runningFrom, killAll, sweepLeftovers, onInterrupt, interrupted, quickStop, tempFolders, useApiPort,
-  VARIANTS, exeName, ASSET_PORT, buildVariants, writeReleaseList, assetHost, TAR,
+  VARIANTS, exeName, ASSET_PORT, buildVariants, writeReleaseList, assetHost, TAR, discordMessages,
   installCensus, windowCensus, closeWindows, windowsOf, fullScreenApp, foregroundGate, foregroundNow, runCommandParts, verdictOf, SKIPPED,
   opensItsWindow, cameToTheFront, endsOnTheQuitLine, startApp, explorerEnv, regValue, regKeyExists, realAutostart, rawRequest, token,
   checksumOf, guardVerdict,
@@ -181,9 +181,8 @@ const catcher = http.createServer((req, res) => {
   req.on('end', () => {
     let embed = {};
     try { embed = JSON.parse(body || '{}').embeds?.[0] ?? {}; } catch { /* not json */ }
-    // a batch prefixes each message with its level's emoji
-    const messages = String(embed.description ?? '').split('\n\n').map((m) => m.replace(/^(ℹ️|⚠️|\u{1F6A8}) /u, '')).filter(Boolean);
-    const row = { ms: Date.now(), at: iso(), title: embed.title, color: embed.color, footer: embed.footer?.text, messages };
+    const { heldBack, messages } = discordMessages(String(embed.description ?? ''));
+    const row = { ms: Date.now(), at: iso(), title: embed.title, color: embed.color, footer: embed.footer?.text, heldBack, messages };
     alerts.push(row);
     appendFileSync(join(runOut, 'catcher.jsonl'), `${JSON.stringify(row)}\n`);
     res.writeHead(204).end();
@@ -2019,7 +2018,9 @@ async function runFaults(r) {
     const live = await waitLive('live after the supervisor kill', 180_000);
     const liveMs = live.value ? Date.now() - t : null;
     const resume = await firstEvent(t, 'resume', 30_000);
-    await sleep(20_000);
+    // A post that got no answer is held back and tried again 30 s later, so the back alert can take that long.
+    await waitFor('the back alert after the supervisor kill', async () => alertCheck(t, Date.now(), {}).counts.back, 90_000, 500);
+    await sleep(10_000);
     const x = { at: iso(t), oldPid: pid, newPids: await supervisors(), kill: kill.stdout.trim(), playing, relaunchMs: relaunched.ms, orphansOfOldPid: orphans,
       liveMs, resume: resume.value && briefEvent(resume.value), events: eventsOf(t), gap: gapStats(t - 5000, Date.now()),
       // the resume event's own alert may ride along with "back"

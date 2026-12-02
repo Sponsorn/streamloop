@@ -1,3 +1,11 @@
+## v3.2.2
+
+A prerelease for trial, not marked latest. 3.1.x and 3.2.x installs get it through the update in the app, at the next planned break or with Update Now. No full ZIP is needed: the update installs the new `streamloop.exe`. The token server fix from 3.2.0 still arrives only with the full ZIP. 3.0 installs move to it with the full ZIP by hand, as described for 3.1.0.
+
+- **Discord no longer loses an alert when its connection closes.** If the connection to Discord closed just as an alert went out, StreamLoop dropped the alert. It now keeps it, as it does when Discord cannot be reached, and sends it in the summary once Discord answers.
+
+---
+
 ## v3.2.1
 
 A prerelease for trial, not marked latest. 3.1.x and 3.2.0 installs get it through the update in the app, at the next planned break or with Update Now. No full ZIP is needed: the update installs the new `streamloop.exe`. The token server fix from 3.2.0 still arrives only with the full ZIP. 3.0 installs move to it with the full ZIP by hand, as described for 3.1.0.

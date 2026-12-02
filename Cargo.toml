@@ -4,7 +4,7 @@ members = ["supervisor", "crates/common", "crates/control", "crates/ui", "crates
 exclude = ["tokenserver", "vendor/tiny_http"]
 
 [workspace.package]
-version = "3.2.1"
+version = "3.2.2"
 edition = "2021"
 publish = false
 

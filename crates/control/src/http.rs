@@ -61,6 +61,8 @@ pub enum HttpErrorKind {
     Timeout,
     /// `code` is the Node-style socket code (`ECONNREFUSED`, `ENOTFOUND`, ...).
     Connect { code: String },
+    /// The request went out and its connection ended before any answer, as a kept-alive one the server just closed does.
+    NoAnswer,
     Other,
 }
 
@@ -77,6 +79,10 @@ impl HttpError {
 
     pub fn connect(code: &str, message: impl Into<String>) -> Self {
         Self { kind: HttpErrorKind::Connect { code: code.into() }, message: message.into() }
+    }
+
+    pub fn no_answer(message: impl Into<String>) -> Self {
+        Self { kind: HttpErrorKind::NoAnswer, message: message.into() }
     }
 
     pub fn other(message: impl Into<String>) -> Self {
@@ -207,6 +213,9 @@ fn map_error(e: reqwest::Error) -> HttpError {
             source = s.source();
         }
         return HttpError::connect(code, e.to_string());
+    }
+    if e.is_request() {
+        return HttpError::no_answer(e.to_string());
     }
     // A redirect policy's own refusal says more than reqwest's "error following redirect".
     if let Some(source) = e.is_redirect().then(|| e.source()).flatten() {
@@ -441,5 +450,48 @@ mod tests {
         assert_eq!(err, HttpError::timeout("no data arrived for 60 seconds"));
         assert!(started.elapsed() >= DOWNLOAD_STALL);
         silent.abort();
+    }
+
+    /// Reads one request, head and body, and closes the connection without answering.
+    async fn read_one_request_and_close(listener: tokio::net::TcpListener) {
+        use tokio::io::AsyncReadExt;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = socket.read(&mut buf).await.unwrap();
+            if n == 0 {
+                return;
+            }
+            got.extend_from_slice(&buf[..n]);
+            let head = String::from_utf8_lossy(&got).to_ascii_lowercase();
+            if let Some(end) = head.find("\r\n\r\n") {
+                let length = head[..end].lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse::<usize>().unwrap());
+                if got.len() >= end + 4 + length {
+                    return;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_connection_closes_before_the_answer_fails_as_no_answer() {
+        // Arrange
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/webhook", listener.local_addr().unwrap());
+        let server = tokio::spawn(read_one_request_and_close(listener));
+        // Act
+        let err = ReqwestHttp::new().send(HttpRequest::post_json(&url, &serde_json::json!({ "content": "alert" }))).await.unwrap_err();
+        // Assert
+        assert_eq!(err.kind, HttpErrorKind::NoAnswer, "{}", err.message);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_that_cannot_be_built_fails_as_other() {
+        // Act
+        let err = ReqwestHttp::new().send(HttpRequest::get("not a url")).await.unwrap_err();
+        // Assert
+        assert_eq!(err.kind, HttpErrorKind::Other, "{}", err.message);
     }
 }

@@ -64,6 +64,15 @@ export async function waitFor(what, fn, timeoutMs, everyMs = 1000) {
   }
 }
 
+/** The alerts in a Discord post's description: a batch's messages, or each line of a held-back summary, without
+ *  their emoji, time or the summary's count of the rest. */
+export function discordMessages(description) {
+  const heldBack = description.startsWith('StreamLoop could not reach Discord');
+  const parts = heldBack ? description.split('\n').slice(1).filter((l) => !l.startsWith('\u2026and ')) : description.split('\n\n');
+  const messages = parts.map((m) => m.replace(/^(ℹ️|⚠️|\u{1F6A8}) /u, '').replace(/^<t:\d+:T> /, '')).filter(Boolean);
+  return { heldBack, messages };
+}
+
 /** PATH without the Chocolatey ffmpeg, so the install can only find its own tools. */
 const pathNoFfmpeg = () => (process.env.PATH ?? '').split(';').filter((d) => !/chocolatey\\bin|ffmpeg/i.test(d)).join(';');
 

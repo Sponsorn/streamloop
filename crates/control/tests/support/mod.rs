@@ -99,6 +99,7 @@ impl Notifier for RecordingNotifier {
 enum Line {
     Down,
     TimingOut,
+    Closing,
     Answers(u16),
 }
 
@@ -116,6 +117,7 @@ impl FlakyNetwork {
         http.route("https://", move |_| match *state.lock().unwrap() {
             Line::Down => Err(HttpError::connect("ECONNECT", "connection failed")),
             Line::TimingOut => Err(HttpError::timeout("operation timed out")),
+            Line::Closing => Err(HttpError::no_answer("connection closed before message completed")),
             Line::Answers(status) => Ok(HttpResponse::new(status, "")),
         });
         Self { http, line }
@@ -137,6 +139,11 @@ impl FlakyNetwork {
 
     pub fn time_out(&self) {
         *self.line.lock().unwrap() = Line::TimingOut;
+    }
+
+    /// Every request goes out and its connection closes before Discord answers.
+    pub fn close_before_answering(&self) {
+        *self.line.lock().unwrap() = Line::Closing;
     }
 
     pub fn posts(&self) -> usize {
