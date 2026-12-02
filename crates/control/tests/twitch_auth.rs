@@ -993,7 +993,64 @@ async fn a_refresh_saves_the_new_refresh_token_before_using_the_access_token() {
     assert_eq!(header(&refreshes[0], "content-type"), Some(FORM));
     assert_eq!(body(&refreshes[0]), "client_id=zyrti1zjqs4e950w7fphxzocs4f36s&grant_type=refresh_token&refresh_token=R");
     assert!(!body(&refreshes[0]).contains("client_secret"));
-    assert_eq!(refreshes[0].timeout, Some(Duration::from_secs(10)));
+    assert_eq!(refreshes[0].timeout, Some(Duration::from_secs(30)));
+    let others: Vec<_> = r.http.requests().into_iter().filter(|q| !body(q).contains("grant_type=refresh_token")).collect();
+    assert!(others.iter().all(|q| q.timeout == Some(Duration::from_secs(10))), "{others:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn settle_waits_for_a_refresh_under_way_to_save_its_token() {
+    // Arrange: Twitch takes 3 s to answer a refresh that has begun
+    let r = Rig::new(json!({}), None);
+    r.sign_in_as("mychannel").await;
+    r.tokens.set(vec![tokens("A2", "R2")]);
+    r.hold(TOKEN, 3);
+    r.clock.advance(Duration::from_secs(14400));
+    let auth = r.auth.clone();
+    let caller = tokio::spawn(async move { auth.access_token().await });
+    settle().await;
+    let before = tokio::time::Instant::now();
+
+    // Act
+    r.auth.settle().await;
+
+    // Assert
+    assert_eq!(before.elapsed(), Duration::from_secs(3));
+    assert_eq!(r.stored().unwrap().refresh_token_protected, "sealed:R2");
+    assert_eq!(caller.await.unwrap().as_deref(), Some("A2"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn settle_returns_at_once_when_no_refresh_runs() {
+    // Arrange
+    let r = Rig::new(json!({}), Some(stored("mychannel")));
+    let before = tokio::time::Instant::now();
+
+    // Act
+    r.auth.settle().await;
+
+    // Assert
+    assert_eq!(before.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn settle_waits_no_longer_than_the_refresh_may_take() {
+    // Arrange: Twitch holds the refresh for a minute
+    let r = Rig::new(json!({}), None);
+    r.sign_in_as("mychannel").await;
+    r.tokens.set(vec![tokens("A2", "R2")]);
+    r.hold(TOKEN, 60);
+    r.clock.advance(Duration::from_secs(14400));
+    let auth = r.auth.clone();
+    let _caller = tokio::spawn(async move { auth.access_token().await });
+    settle().await;
+    let before = tokio::time::Instant::now();
+
+    // Act
+    r.auth.settle().await;
+
+    // Assert
+    assert_eq!(before.elapsed(), Duration::from_secs(30));
 }
 
 #[tokio::test(start_paused = true)]

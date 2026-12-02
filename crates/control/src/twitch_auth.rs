@@ -40,6 +40,9 @@ const FORM: &str = "application/x-www-form-urlencoded;charset=UTF-8";
 const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
 /// Twitch asks apps that keep a sign-in to validate it at start and hourly.
 const VALIDATE_EVERY: Duration = Duration::from_secs(60 * 60);
+/// For the refresh request alone: Twitch has rotated the refresh token by the time it answers, so an answer given up
+/// on lapses the sign-in at the next refresh.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 const NO_ANSWER: &str = "Twitch did not answer. Try again.";
 const NO_ANSWER_AFTER_APPROVAL: &str = "Twitch did not answer. Press Connect Twitch to try again.";
@@ -310,6 +313,12 @@ impl TwitchAuth {
         if let Some(task) = self.keep_alive.lock().unwrap().take() {
             task.abort();
         }
+    }
+
+    /// Waits for a refresh under way to save its new refresh token, at most as long as its request may take, so an
+    /// exit does not lose a token Twitch has already rotated.
+    pub async fn settle(&self) {
+        let _ = tokio::time::timeout(REFRESH_TIMEOUT, self.refreshing.lock()).await;
     }
 
     /// Asks Twitch for a code and polls for its approval. A code already out is replaced; when Twitch does not
@@ -592,7 +601,9 @@ impl TwitchAuth {
             }
         };
         let form = [("client_id", CLIENT_ID), ("grant_type", "refresh_token"), ("refresh_token", refresh_token.as_str())];
-        let res = match self.deps.http.send(form_post("/oauth2/token", &form)).await {
+        let mut req = form_post("/oauth2/token", &form);
+        req.timeout = Some(REFRESH_TIMEOUT);
+        let res = match self.deps.http.send(req).await {
             Ok(res) => res,
             Err(e) => {
                 tracing::warn!(error = %scrub(&e.message, &[&refresh_token]), "Twitch did not answer the sign-in refresh");

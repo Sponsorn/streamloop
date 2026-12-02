@@ -825,8 +825,8 @@ impl App {
 
     /// Runs until Ctrl+C, the console closing, `/api/shutdown`, the app's Quit once the supervisor has stopped (0),
     /// or a landed update, a rollback or the test hook (75). A landing under way finishes first, so the exit does
-    /// not leave the stream stopped. Stops the control process's own timers and closes the server; the stream
-    /// keeps running unless the app quit it.
+    /// not leave the stream stopped. Stops the control process's own timers, closes the server and waits for a
+    /// Twitch refresh under way; the stream keeps running unless the app quit it.
     pub async fn wait(self) -> i32 {
         let App { control, server, close, mut stop_signal } = self;
         let code = tokio::select! {
@@ -843,6 +843,8 @@ impl App {
             Ok(_) => tracing::info!("Server closed"),
             Err(_) => tracing::warn!("The server did not close within 5 s"),
         }
+        // Nothing starts a refresh from here on, and one under way saves its new refresh token first.
+        control.twitch_parts.auth.settle().await;
         control.timeline.flush().await;
         code
     }
