@@ -23,7 +23,7 @@ use tokio::time::MissedTickBehavior;
 use crate::autostart_store::{migrate_vbs, AutostartStore, Registry};
 use crate::api::{self, AppDeps, AppState, ExeUpdates, Protect, RunSetupCheck, Updates};
 use crate::clock::{Clock, SystemClock};
-use crate::discord::{CurrentNotifier, DiscordNotifier, Notifier};
+use crate::discord::{CurrentNotifier, DiscordNotifier, HeldBack, Notifier};
 use crate::events::{launcher_event, with_playlist_names, Alert, AlertGate, SupervisorEvent, SupervisorEvents};
 use crate::http::{Http, ReqwestHttp};
 use crate::landing::{self, Confirmation, KillTree, LandedRecord, LandingDeps, LandingGate, PidOnPort, CONFIRM_WITHIN, FINISH_BEFORE_EXIT};
@@ -262,11 +262,14 @@ struct DiscordParts {
     uptime_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     http: Arc<dyn Http>,
     clock: Arc<dyn Clock>,
+    /// The alerts held back while Discord did not answer; each new notifier takes them over.
+    held: HeldBack,
 }
 
 impl DiscordParts {
     fn build(&self, c: &Config) -> Arc<dyn Notifier> {
-        Arc::new(DiscordNotifier::new(c.discord.clone(), VERSION, self.uptime_ms.clone(), self.http.clone(), self.clock.clone()))
+        let (uptime_ms, http, clock) = (self.uptime_ms.clone(), self.http.clone(), self.clock.clone());
+        Arc::new(DiscordNotifier::new_sharing(c.discord.clone(), VERSION, uptime_ms, http, clock, self.held.clone()))
     }
 }
 
@@ -589,7 +592,7 @@ impl App {
         let timeline = Arc::new(EventLog::new(EventStore::new(&layout.app_logs, clock.clone())));
         let playlists = Arc::new(PlaylistCache::new(runner.clone(), layout.ytdlp.clone(), config.ytdl_cookies_from_browser.clone(), clock.clone()));
 
-        let discord_parts = DiscordParts { uptime_ms: uptime_ms.clone(), http: http.clone(), clock: clock.clone() };
+        let discord_parts = DiscordParts { uptime_ms: uptime_ms.clone(), http: http.clone(), clock: clock.clone(), held: HeldBack::default() };
         let notifier = CurrentNotifier::new(discord_parts.build(&config));
         let forwarding: Arc<dyn Notifier> = Arc::new(notifier.clone());
         let (alerts, alerts_rx) = mpsc::unbounded_channel();

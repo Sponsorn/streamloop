@@ -21,6 +21,7 @@ use streamloop_control::autostart_store::FakeAutostart;
 use streamloop_control::clock::{Clock, SystemClock};
 use streamloop_control::discord::{EmbedField, Level, Notifier};
 use streamloop_control::events::Alert;
+use streamloop_control::http::{FakeHttp, HttpError, HttpResponse};
 use streamloop_control::playlists::PlaylistCache;
 use streamloop_control::readback::ReadbackStatus;
 use streamloop_control::runner::FakeRunner;
@@ -91,6 +92,55 @@ impl Notifier for RecordingNotifier {
         self.0.lock().unwrap().push((content.to_string(), level));
     }
     async fn flush(&self) {}
+}
+
+#[derive(Clone, Copy)]
+enum Line {
+    Down,
+    TimingOut,
+    Answers(u16),
+}
+
+/// A `FakeHttp` whose line to Discord can go down: every request then fails to connect, otherwise it gets the status set.
+pub struct FlakyNetwork {
+    pub http: Arc<FakeHttp>,
+    line: Arc<Mutex<Line>>,
+}
+
+impl FlakyNetwork {
+    pub fn down() -> Self {
+        let line = Arc::new(Mutex::new(Line::Down));
+        let http = Arc::new(FakeHttp::new());
+        let state = line.clone();
+        http.route("https://", move |_| match *state.lock().unwrap() {
+            Line::Down => Err(HttpError::connect("ECONNECT", "connection failed")),
+            Line::TimingOut => Err(HttpError::timeout("operation timed out")),
+            Line::Answers(status) => Ok(HttpResponse::new(status, "")),
+        });
+        Self { http, line }
+    }
+
+    pub fn answering(status: u16) -> Self {
+        let net = Self::down();
+        net.answer(status);
+        net
+    }
+
+    pub fn up(&self) {
+        self.answer(200);
+    }
+
+    pub fn answer(&self, status: u16) {
+        *self.line.lock().unwrap() = Line::Answers(status);
+    }
+
+    pub fn time_out(&self) {
+        *self.line.lock().unwrap() = Line::TimingOut;
+    }
+
+    pub fn posts(&self) -> usize {
+        self.http.requests().len()
+    }
 }
 
 #[derive(Clone, Default)]

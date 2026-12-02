@@ -112,7 +112,7 @@ Back to 3.x: close 2.x and OBS, start 3.x's `streamloop.exe`, press Start. Until
 | `timeline.rs` | The 100-entry dashboard timeline, persisted as daily JSONL in `app\logs\` |
 | `twitch.rs` | Helix check that the channel is live while the encoder runs; restarts the encoder at most once per 30 min, then only alerts |
 | `readback.rs` | Every 5 min, two frames of the channel's own HLS 5 s apart; an overlay clock that stands still twice asks for `restart-encoder` |
-| `discord.rs` | Webhook notifications with templates, batched over 5 s, criticals sent at once |
+| `discord.rs` | Webhook notifications with templates, batched over 5 s, criticals sent at once; alerts whose post got no answer are held back and sent as one summary once Discord answers |
 | `playlists.rs` | Playlist video lists for the dashboard, fetched with the install's yt-dlp and cached |
 | `updater.rs` | GitHub Releases: picks a release, stages its exe, decides when it lands, writes the notice line |
 | `landing.rs` | Lands a staged exe, confirms it on the next start or rolls it back; `data\update-state.json` |
