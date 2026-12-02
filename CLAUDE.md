@@ -112,7 +112,7 @@ Back to 3.x: close 2.x and OBS, start 3.x's `streamloop.exe`, press Start. Until
 | `timeline.rs` | The 100-entry dashboard timeline, persisted as daily JSONL in `app\logs\` |
 | `twitch.rs` | Helix check that the channel is live while the encoder runs, on the Twitch sign-in when it works (by `user_id`) and on pasted Client ID and Secret otherwise; counts no mismatch before the channel has been seen live on the sign-in and warns once after 10 min of encoder time; restarts the encoder at most once per 30 min, then only alerts |
 | `twitch_auth.rs` | The Twitch sign-in by device code with StreamLoop's own Public Twitch app (Client ID in the code, no secret, no scope): Connect, Cancel, Confirm, Disconnect, the hourly validate, the refresh about every 4 h (one at a time, the new refresh token saved first), the lapse (timeline line and one Discord warning), the rename follow and seen-live |
-| `twitch_auth_store.rs` | `data\twitch-auth.json`, by role (`channel`; unknown roles kept): login, user id, the refresh token only as a DPAPI blob, `seenLive`, `lapsed` |
+| `twitch_auth_store.rs` | `data\twitch-auth.json`, by role (`channel`; unknown roles kept): login, user id, the refresh token only as a DPAPI blob, `seenLive`, `notSeenWarned`, `lapsed` |
 | `readback.rs` | Every 5 min, two frames of the channel's own HLS 5 s apart; an overlay clock that stands still twice asks for `restart-encoder` |
 | `discord.rs` | Webhook notifications with templates, batched over 5 s, criticals sent at once; alerts whose post got no answer are held back and sent as one summary once Discord answers |
 | `playlists.rs` | Playlist video lists for the dashboard, fetched with the install's yt-dlp and cached |
