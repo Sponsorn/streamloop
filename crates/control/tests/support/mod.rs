@@ -29,6 +29,7 @@ use streamloop_control::setup_check::{ReportCache, ReportEncoder, SetupReport};
 use streamloop_control::supervisor_client::fake::FakeSupervisor;
 use streamloop_control::timeline::{EventLog, EventStore};
 use streamloop_control::twitch::TwitchStatus;
+use streamloop_control::twitch_auth::{AuthDeps, TwitchAuth};
 use streamloop_control::updater::{UpdateInfo, UpdateStatus};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -201,6 +202,8 @@ pub struct Rig {
     pub shutdowns: Arc<AtomicUsize>,
     pub quits: Arc<AtomicUsize>,
     pub autostart: Arc<FakeAutostart>,
+    /// What the Twitch sign-in reaches at id.twitch.tv; with no route set, Twitch does not answer.
+    pub twitch_http: Arc<FakeHttp>,
 }
 
 impl Rig {
@@ -232,6 +235,7 @@ impl Rig {
             shutdowns: Arc::new(AtomicUsize::new(0)),
             quits: Arc::new(AtomicUsize::new(0)),
             autostart: Arc::new(FakeAutostart::new()),
+            twitch_http: Arc::new(FakeHttp::new()),
             dir,
         }
     }
@@ -240,9 +244,27 @@ impl Rig {
         self.dir.path().join("startup")
     }
 
+    /// Sealing is a visible prefix, and config saves are taken and dropped.
+    fn twitch_auth(&self, clock: Arc<dyn Clock>, notifier: Arc<dyn Notifier>) -> Arc<TwitchAuth> {
+        let (config, timeline) = (self.config.clone(), self.timeline.clone());
+        TwitchAuth::new(AuthDeps {
+            http: self.twitch_http.clone(),
+            clock,
+            file: self.layout.twitch_auth.clone(),
+            protect: Arc::new(|s: &str| Ok(format!("sealed:{s}"))),
+            unprotect: Arc::new(|s: &str| s.strip_prefix("sealed:").map(str::to_string).ok_or_else(|| "not sealed".to_string())),
+            config: Arc::new(move || config.read().unwrap().clone()),
+            save_config: Arc::new(|_patch: Value| Ok(())),
+            notifier: Arc::new(move || notifier.clone()),
+            add_event: Arc::new(move |m: &str| timeline.add(m)),
+        })
+    }
+
+    /// A Twitch sign-in on the rig's root: signed out unless a test wrote `data\twitch-auth.json` first.
     pub fn deps(&self) -> AppDeps {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let notifier: Arc<dyn Notifier> = self.notifier.clone();
+        let twitch_auth = self.twitch_auth(clock.clone(), notifier.clone());
         let (setup_runs, protected) = (self.setup_runs.clone(), self.protected.clone());
         let (applied, restarts, shutdowns, quits) = (self.applied.clone(), self.restarts.clone(), self.shutdowns.clone(), self.quits.clone());
         AppDeps {
@@ -265,7 +287,9 @@ impl Rig {
                 last_restart_at: None,
                 restart_count: 0,
                 readback: ReadbackStatus::off(),
+                sign_in: None,
             }),
+            twitch_auth,
             uptime_ms: Arc::new(|| 1234),
             startup_dir: self.startup_dir(),
             autostart: self.autostart.clone(),

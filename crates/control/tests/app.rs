@@ -25,6 +25,7 @@ use streamloop_control::leftovers::remove_3_0_leftovers;
 use streamloop_control::runner::{FakeRunner, RunOutput};
 use streamloop_control::supervisor_client::fake::{Call, FakeSupervisor};
 use streamloop_control::supervisor_client::{ReloadResult, SupervisorApi};
+use streamloop_control::twitch_auth_store::{self as store, AuthFile, StoredSignIn};
 use support::captured_logs;
 use tempfile::TempDir;
 use tokio::sync::{mpsc, Semaphore};
@@ -443,6 +444,37 @@ async fn saving_config_rebuilds_discord_and_twitch_but_keeps_the_restart_clock()
     let hooks: Vec<String> = rig.http.requests().iter().map(|r| r.url.clone()).collect();
     assert!(hooks.iter().any(|u| u == NEW_HOOK), "the window's critical goes to the new webhook: {hooks:?}");
     assert!(!hooks.iter().any(|u| u == OLD_HOOK), "nothing goes to the old webhook: {hooks:?}");
+    drop(app);
+}
+
+/// The sign-in is DPAPI-sealed as the control process seals it, so the start's token check can read it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_config_save_keeps_the_twitch_sign_in() {
+    // Arrange: a stored sign-in for the checked channel and no pasted credentials
+    let rig = Rig::new("PLrealplaylist001");
+    rig.patch_config(json!({ "twitchChannel": "mychannel", "twitchLivenessEnabled": true }));
+    let sign_in = StoredSignIn {
+        login: "mychannel".into(),
+        user_id: "42".into(),
+        refresh_token_protected: streamloop_common::secret::protect("refresh").unwrap(),
+        seen_live: true,
+        lapsed: false,
+        saved_at: "2026-12-01T10:00:00.000Z".into(),
+    };
+    std::fs::create_dir_all(rig.layout().data).unwrap();
+    store::save(&rig.layout().twitch_auth, &AuthFile { channel: Some(sign_in), ..AuthFile::default() }).unwrap();
+    let app = rig.start().await;
+
+    // Act
+    let saved = rig.post("/api/config", json!({ "discord": { "botName": "Renamed" } })).await;
+    let auth = rig.get("/api/twitch/auth").await;
+
+    // Assert
+    assert_eq!(saved.status(), 200);
+    assert_eq!(auth["state"], "signed-in", "{auth}");
+    assert_eq!(auth["login"], "mychannel", "{auth}");
+    assert!(app.twitch().enabled(), "the rebuilt check runs on the sign-in");
     drop(app);
 }
 

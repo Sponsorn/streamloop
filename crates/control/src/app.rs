@@ -6,7 +6,7 @@ use std::net::Ipv4Addr;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -36,6 +36,7 @@ use crate::setup_check::{self, LaunchGuard, LaunchGuardOptions};
 use crate::supervisor_client::{SupervisorApi, SupervisorClient};
 use crate::timeline::{EventLog, EventStore};
 use crate::twitch::{AddEvent, RestartClock, TwitchChecker, TwitchOptions};
+use crate::twitch_auth::{AuthDeps, TwitchAuth};
 use crate::updater::{self, BreakPolicy, UpdateInfo, Updater, UpdaterOptions, GITHUB_RELEASES_URL};
 use crate::ytdlp_update::{update_ytdlp, PausedUpdates};
 
@@ -294,6 +295,8 @@ struct TwitchParts {
     add_event: AddEvent,
     restart_clock: RestartClock,
     test_hls_url: Option<String>,
+    /// The one sign-in every checker runs on.
+    auth: Arc<TwitchAuth>,
 }
 
 impl TwitchParts {
@@ -304,7 +307,7 @@ impl TwitchParts {
             restart_clock: Some(self.restart_clock.clone()),
             test_hls_url: self.test_hls_url.clone(),
             grab: None,
-            auth: None,
+            auth: Some(self.auth.clone()),
         };
         Arc::new(TwitchChecker::new(c, self.client.clone(), self.notifier.clone(), self.http.clone(), self.clock.clone(), opts))
     }
@@ -407,6 +410,7 @@ impl Control {
         self.launcher.start();
         self.start_events_tail();
         self.twitch().start();
+        self.twitch_parts.auth.start();
     }
 
     fn start_events_tail(&self) {
@@ -438,6 +442,17 @@ impl Control {
             next.start();
         }
         tracing::info!("Components reloaded with new config");
+    }
+
+    /// The sign-in's own changes (the channel, the check on or off), saved under the write lock as a dashboard
+    /// save is and applied the same way. Nothing in them reaches the supervisor, so it is not asked to reload.
+    fn save_twitch_config(self: &Arc<Self>, patch: Value) -> Result<(), String> {
+        {
+            let mut current = write(&self.config);
+            *current = streamloop_common::config::save(&patch, &self.layout.config).map_err(|e| e.to_string())?;
+        }
+        self.apply_config();
+        Ok(())
     }
 
     /// Confirms or rolls back a landed update, then starts the update checks and the landing watch. Neither
@@ -525,6 +540,7 @@ impl Control {
             task.abort();
         }
         self.twitch().stop();
+        self.twitch_parts.auth.stop();
         self.launcher.stop();
     }
 }
@@ -678,18 +694,45 @@ impl App {
             gate: LandingGate::default(),
         });
 
+        let add_event: AddEvent = {
+            let timeline = timeline.clone();
+            Arc::new(move |m: &str| timeline.add(m))
+        };
+        // Its config saves go through `Control`, built after it; one that comes before is refused.
+        let control_slot: Arc<OnceLock<Weak<Control>>> = Arc::default();
+        let twitch_auth = TwitchAuth::new(AuthDeps {
+            http: http.clone(),
+            clock: clock.clone(),
+            file: layout.twitch_auth.clone(),
+            protect: Arc::new(streamloop_common::secret::protect),
+            unprotect: Arc::new(streamloop_common::secret::unprotect),
+            config: {
+                let config = shared.clone();
+                Arc::new(move || read(&config).clone())
+            },
+            save_config: {
+                let slot = control_slot.clone();
+                Arc::new(move |patch: Value| match slot.get().and_then(Weak::upgrade) {
+                    Some(control) => control.save_twitch_config(patch),
+                    None => Err("starting".into()),
+                })
+            },
+            notifier: {
+                let notifier = forwarding.clone();
+                Arc::new(move || notifier.clone())
+            },
+            add_event: add_event.clone(),
+        });
         let twitch_parts = TwitchParts {
             client: client.clone(),
             notifier: forwarding.clone(),
             http,
             clock: clock.clone(),
             ffmpeg: layout.ffmpeg.to_string_lossy().into_owned(),
-            add_event: {
-                let timeline = timeline.clone();
-                Arc::new(move |m: &str| timeline.add(m))
-            },
+            add_event,
             restart_clock: RestartClock::new(),
             test_hls_url: vars.test_hls_url.clone(),
+            auth: twitch_auth.clone(),
         };
         let twitch = twitch_parts.build(&config);
         let confirming = Arc::new(AtomicBool::new(landed.is_some()));
@@ -715,6 +758,7 @@ impl App {
             reload: Mutex::new(()),
             exit: ExitSwitch::new(),
         });
+        let _ = control_slot.set(Arc::downgrade(&control));
 
         let state = AppState::new(AppDeps {
             config: shared,
@@ -730,6 +774,7 @@ impl App {
                 let control = control.clone();
                 Arc::new(move || control.twitch().status())
             },
+            twitch_auth,
             uptime_ms,
             startup_dir,
             autostart,

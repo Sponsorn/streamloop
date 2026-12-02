@@ -125,11 +125,12 @@ pub(super) async fn status(State(state): State<Arc<AppState>>) -> Response {
     let l = &state.launcher;
     let launcher = l.state();
     let (stream_state, reason) = stream_state(sup.as_ref(), launcher, l.is_stopped_by_user(), l.wait_reason().as_deref(), l.block_reason().as_deref());
+    let twitch = TwitchStatus { sign_in: Some(state.twitch_auth.view()), ..(state.twitch)() };
     let reply = StatusReply {
         stream: Stream { state: stream_state, reason },
         supervisor: sup,
         launcher: launcher.as_str(),
-        twitch: (state.twitch)(),
+        twitch,
         first_run: is_first_run(&state.config()),
         system_memory: system_memory(),
         uptime_ms: (state.uptime_ms)(),

@@ -19,7 +19,7 @@ use crate::http::{Http, HttpRequest};
 use crate::readback::{encode_uri_component, form_encode, FfmpegGrab, FrameGrab, ReadbackHooks, ReadbackOptions, ReadbackStatus, TwitchReadback};
 use crate::runner::ProcessRunner;
 use crate::supervisor_client::SupervisorApi;
-use crate::twitch_auth::{TwitchAuth, CLIENT_ID};
+use crate::twitch_auth::{SignInView, TwitchAuth, CLIENT_ID};
 
 const TWITCH_TOKEN_URL: &str = "https://id.twitch.tv/oauth2/token";
 const TWITCH_STREAMS_URL: &str = "https://api.twitch.tv/helix/streams";
@@ -88,6 +88,9 @@ pub struct TwitchStatus {
     pub last_restart_at: Option<u64>,
     pub restart_count: u64,
     pub readback: ReadbackStatus,
+    /// Filled in by `/api/status`; the checker leaves it `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<SignInView>,
 }
 
 #[derive(Default)]
@@ -273,6 +276,7 @@ impl TwitchChecker {
             last_restart_at: st.last_restart_at,
             restart_count: st.restart_count,
             readback: inner.readback.as_ref().map_or_else(ReadbackStatus::off, |r| r.status()),
+            sign_in: None,
         }
     }
 

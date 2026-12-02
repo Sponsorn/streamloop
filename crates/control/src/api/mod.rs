@@ -12,6 +12,7 @@ mod playlist;
 mod setup;
 mod status;
 mod stream_key;
+mod twitch_auth;
 mod update;
 
 use std::future::Future;
@@ -42,6 +43,7 @@ use crate::setup_check::SetupReport;
 use crate::supervisor_client::SupervisorApi;
 use crate::timeline::EventLog;
 use crate::twitch::TwitchStatus;
+use crate::twitch_auth::TwitchAuth;
 
 pub use autostart::startup_folder;
 pub(crate) use autostart::{decode_vbs, vbs_target};
@@ -110,6 +112,8 @@ pub struct AppDeps {
     pub updates: Arc<dyn Updates>,
     pub notifier: GetNotifier,
     pub twitch: GetTwitchStatus,
+    /// The Twitch sign-in, one for the life of the process: a config save keeps it.
+    pub twitch_auth: Arc<TwitchAuth>,
     pub uptime_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// The Windows Startup folder that may hold the `StreamLoop.vbs` 3.1 wrote; tests point it at a temp folder.
     pub startup_dir: PathBuf,
@@ -146,6 +150,7 @@ pub struct AppState {
     pub updates: Arc<dyn Updates>,
     pub notifier: GetNotifier,
     pub twitch: GetTwitchStatus,
+    pub twitch_auth: Arc<TwitchAuth>,
     pub uptime_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub startup_dir: PathBuf,
     pub autostart: Arc<dyn AutostartStore>,
@@ -174,6 +179,7 @@ impl AppState {
             updates,
             notifier,
             twitch,
+            twitch_auth,
             uptime_ms,
             startup_dir,
             autostart,
@@ -198,6 +204,7 @@ impl AppState {
             updates,
             notifier,
             twitch,
+            twitch_auth,
             uptime_ms,
             startup_dir,
             autostart,
@@ -295,6 +302,11 @@ pub fn router(state: Arc<AppState>, port: u16) -> Router {
         .route("/setup-check/run", post(setup::run))
         .route("/logs", get(logs::list))
         .route("/logs/{source}/{name}", get(logs::read))
+        .route("/twitch/auth", get(twitch_auth::read))
+        .route("/twitch/connect", post(twitch_auth::connect))
+        .route("/twitch/cancel", post(twitch_auth::cancel))
+        .route("/twitch/confirm", post(twitch_auth::confirm))
+        .route("/twitch/disconnect", post(twitch_auth::disconnect))
         .route("/yt-dlp/update", post(misc::update_ytdlp))
         .route("/shutdown", post(misc::shutdown))
         .route("/quit", post(misc::quit));

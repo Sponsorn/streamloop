@@ -46,7 +46,7 @@ const NO_ANSWER_AFTER_APPROVAL: &str = "Twitch did not answer. Press Connect Twi
 const REFUSED: &str = "The sign-in was refused on Twitch.";
 const EXPIRED: &str = "The code expired. Press Connect Twitch to get a new one.";
 const NOT_FINISHED: &str = "The sign-in did not finish on Twitch. Press Connect Twitch to get a new code.";
-const NOTHING_TO_CONFIRM: &str = "Nothing to confirm.";
+pub(crate) const NOTHING_TO_CONFIRM: &str = "Nothing to confirm.";
 
 /// Protects or unprotects a secret; the same shape as `api::Protect`.
 pub type Seal = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;

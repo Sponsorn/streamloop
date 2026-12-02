@@ -209,6 +209,13 @@ const isConfig400 = (x, y) => x.method === 'POST' && x.path === '/api/config' &&
 const fieldPaths = (error) => (typeof error === 'string' ? error.split('; ').map((part) => part.split(': ')[0]) : error);
 /** The body with its `error` reduced to field paths; every other key stays as it is. */
 const withFieldPaths = (response) => ({ ...response, error: fieldPaths(response?.error) });
+const isStatus = (r) => r.method === 'GET' && r.path === '/api/status';
+/** The body without `twitch.signIn`; every other key stays as it is. */
+const withoutSignIn = (response) => {
+  if (!response?.twitch || typeof response.twitch !== 'object') return response;
+  const { signIn: _signIn, ...twitch } = response.twitch;
+  return { ...response, twitch };
+};
 
 /** The differences the port is meant to have, each with the ruling behind it. `request` skips a request and
  *  the supervisor calls it made; `response` maps both responses before they are compared. */
@@ -222,6 +229,11 @@ export const EXPECTED = [
     name: 'config-400-field-paths',
     why: 'Ruling 28: a config validation 400 is compared by its field paths, not its wording',
     response: (x, y) => (isConfig400(x, y) ? [withFieldPaths(x.response), withFieldPaths(y.response)] : null),
+  },
+  {
+    name: 'twitch-sign-in-status',
+    why: 'The Twitch sign-in adds twitch.signIn to /api/status; Node had none',
+    response: (x, y) => (isStatus(x) && isStatus(y) ? [withoutSignIn(x.response), withoutSignIn(y.response)] : null),
   },
 ];
 
