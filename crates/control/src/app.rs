@@ -35,7 +35,7 @@ use crate::runner::{ProcessRunner, Runner};
 use crate::setup_check::{self, LaunchGuard, LaunchGuardOptions};
 use crate::supervisor_client::{SupervisorApi, SupervisorClient};
 use crate::timeline::{EventLog, EventStore};
-use crate::twitch::{AddEvent, RestartClock, TwitchChecker, TwitchOptions};
+use crate::twitch::{stream_key_user_id, AddEvent, RestartClock, TwitchChecker, TwitchOptions};
 use crate::twitch_auth::{AuthDeps, TwitchAuth};
 use crate::updater::{self, BreakPolicy, UpdateInfo, Updater, UpdaterOptions, GITHUB_RELEASES_URL};
 use crate::ytdlp_update::{update_ytdlp, PausedUpdates};
@@ -308,9 +308,21 @@ impl TwitchParts {
             test_hls_url: self.test_hls_url.clone(),
             grab: None,
             auth: Some(self.auth.clone()),
+            stream_key_user_id: stream_key_user_id_in(c),
         };
         Arc::new(TwitchChecker::new(c, self.client.clone(), self.notifier.clone(), self.http.clone(), self.clock.clone(), opts))
     }
+}
+
+/// The user id in the config's stream key, unprotected in this process. The key itself goes no further than this
+/// call; an empty key, one that does not unprotect and one of another form give `None`.
+fn stream_key_user_id_in(c: &Config) -> Option<String> {
+    let sealed = &c.supervisor.stream_key_protected;
+    if sealed.is_empty() {
+        return None;
+    }
+    let key = streamloop_common::secret::unprotect(sealed).ok()?;
+    stream_key_user_id(&key)
 }
 
 /// The routes' updater. During a confirmation an update counts as running (Update Now and the other changing

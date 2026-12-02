@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use streamloop_common::api::{ControlCmd, SupervisorStatus};
+use streamloop_common::api::{ControlCmd, EncoderStatus, SupervisorStatus};
 use streamloop_common::paths::{Layout, Root};
 use streamloop_common::time::local_date;
 use streamloop_common::version::VERSION;
@@ -476,6 +476,46 @@ async fn a_config_save_keeps_the_twitch_sign_in() {
     assert_eq!(auth["state"], "signed-in", "{auth}");
     assert_eq!(auth["login"], "mychannel", "{auth}");
     assert!(app.twitch().enabled(), "the rebuilt check runs on the sign-in");
+    drop(app);
+}
+
+/// The stream key and the sign-in are DPAPI-sealed as the control process seals them.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_key_of_another_channel_keeps_the_live_check_from_restarting() {
+    // Arrange: signed in as account 42 and seen live, while the key streams to account 99
+    let rig = Rig::new("PLrealplaylist001");
+    rig.patch_config(json!({
+        "twitchChannel": "mychannel",
+        "twitchLivenessEnabled": true,
+        "supervisor": { "streamKeyProtected": streamloop_common::secret::protect("live_99_abc").unwrap() },
+    }));
+    let sign_in = StoredSignIn {
+        login: "mychannel".into(),
+        user_id: "42".into(),
+        refresh_token_protected: streamloop_common::secret::protect("refresh").unwrap(),
+        seen_live: true,
+        not_seen_warned: false,
+        lapsed: false,
+        saved_at: "2026-12-01T10:00:00.000Z".into(),
+    };
+    store::save(&rig.layout().twitch_auth, &AuthFile { channel: Some(sign_in), ..AuthFile::default() }).unwrap();
+    rig.sup.set_status(Some(SupervisorStatus { encoder: Some(EncoderStatus { alive: Some(true), ..EncoderStatus::default() }), ..playing() }));
+    let tokens = json!({ "access_token": "A", "refresh_token": "R2", "expires_in": 14400 });
+    rig.http.respond("https://id.twitch.tv/oauth2/token", 200, &tokens.to_string());
+    rig.http.respond("https://id.twitch.tv/oauth2/validate", 200, &json!({ "login": "mychannel", "user_id": "42" }).to_string());
+    rig.http.respond("https://api.twitch.tv/helix/streams", 200, r#"{"data":[]}"#);
+    let app = rig.start().await;
+
+    // Act
+    for _ in 0..3 {
+        app.twitch().check().await;
+    }
+
+    // Assert
+    assert_eq!(rig.restart_encoder_calls(), 0);
+    let timeline = rig.timeline().await;
+    assert!(timeline.iter().any(|m| m.starts_with("StreamLoop is signed in to Twitch as mychannel, but its stream key belongs to another channel")), "{timeline:?}");
     drop(app);
 }
 

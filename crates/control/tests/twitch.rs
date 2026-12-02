@@ -14,7 +14,7 @@ use streamloop_control::http::{FakeHttp, HttpError, HttpResponse};
 use streamloop_control::readback::ReadbackState;
 use streamloop_control::supervisor_client::fake::{Call, FakeSupervisor};
 use streamloop_control::supervisor_client::ControlResult;
-use streamloop_control::twitch::{RestartClock, TwitchChecker, TwitchOptions};
+use streamloop_control::twitch::{stream_key_user_id, RestartClock, TwitchChecker, TwitchOptions};
 use streamloop_control::twitch_auth::{AuthDeps, TwitchAuth, CLIENT_ID};
 use streamloop_control::twitch_auth_store::{self as store, AuthFile, StoredSignIn};
 
@@ -1034,6 +1034,163 @@ async fn the_read_back_reads_the_sign_in_s_channel() {
     let masters: Vec<String> = helix.http.requests().into_iter().map(|q| q.url).filter(|u| u.starts_with("https://usher.ttvnw.net/")).collect();
     assert_eq!(masters.len(), 1, "{masters:?}");
     assert!(masters[0].contains("/hls/mychannel.m3u8?"), "{}", masters[0]);
+}
+
+#[test]
+fn reads_the_user_id_from_a_twitch_stream_key() {
+    // Arrange
+    let keys = ["live_123456_abc", "live__abc", "live_12a_x", "live_123", "live_123_", "abc", ""];
+
+    // Act
+    let ids: Vec<Option<String>> = keys.iter().map(|k| stream_key_user_id(k)).collect();
+
+    // Assert
+    assert_eq!(ids, vec![Some("123456".to_string()), None, None, None, None, None, None]);
+}
+
+const KEY_ELSEWHERE: &str = "StreamLoop is signed in to Twitch as mychannel, but its stream key belongs to another channel, so the live check can't restart the stream. Open Settings, press Disconnect and connect the channel you stream to.";
+
+/// The sign-in (account 42) and the user id the stream key names.
+fn with_auth_and_key(auth: &SignIn, key_user_id: &str) -> TwitchOptions {
+    TwitchOptions { stream_key_user_id: Some(key_user_id.into()), ..with_auth(auth) }
+}
+
+fn warning(text: &str) -> Alert {
+    Alert { kind: DiscordKind::Critical, vars: vec![("message".into(), Value::String(text.into()))], level: AlertLevel::Warn }
+}
+
+#[tokio::test]
+async fn a_stream_key_of_another_channel_never_counts_a_mismatch_even_once_seen_live() {
+    // Arrange
+    let helix = Helix::new();
+    helix.refreshed("ACCESS").offline(4);
+    let auth = sign_in(&helix, true, false);
+    let r = rig_with(&no_pasted_credentials(), &helix, true, None, with_auth_and_key(&auth, "99"));
+
+    // Act
+    for _ in 0..4 {
+        r.checker.check().await;
+    }
+
+    // Assert
+    assert_eq!(r.checker.status().consecutive_mismatches, 0);
+    assert_eq!(r.checker.status().channel_live, Some(false));
+    assert!(control_calls(&r).is_empty());
+    assert_eq!(r.notifier.sent(), vec![]);
+}
+
+#[tokio::test]
+async fn a_stream_key_of_another_channel_warns_once_at_the_first_check_with_the_encoder_up() {
+    // Arrange: the encoder is down at the first check
+    let helix = Helix::new();
+    helix.refreshed("ACCESS").offline(4);
+    let auth = sign_in(&helix, true, false);
+    let r = rig_with(&no_pasted_credentials(), &helix, false, None, with_auth_and_key(&auth, "99"));
+
+    // Act
+    r.checker.check().await;
+    let encoder_down = r.notifier.alerts().len();
+    r.supervisor.set_status(Some(status_with_encoder(true)));
+    for _ in 0..3 {
+        r.checker.check().await;
+    }
+
+    // Assert
+    assert_eq!(encoder_down, 0);
+    assert_eq!(r.events.lock().unwrap().clone(), vec![KEY_ELSEWHERE.to_string()]);
+    assert_eq!(r.notifier.alerts(), vec![warning(KEY_ELSEWHERE)]);
+}
+
+#[tokio::test]
+async fn a_stream_key_of_another_channel_is_the_only_warning() {
+    // Arrange: never seen live, and the encoder past its 10 min
+    let helix = Helix::new();
+    helix.refreshed("ACCESS").offline(2);
+    let auth = sign_in(&helix, false, false);
+    let r = rig_with(&no_pasted_credentials(), &helix, true, None, with_auth_and_key(&auth, "99"));
+    set_uptime(&r, 600);
+
+    // Act
+    r.checker.check().await;
+    r.checker.check().await;
+
+    // Assert
+    assert_eq!(r.notifier.alerts(), vec![warning(KEY_ELSEWHERE)]);
+}
+
+#[tokio::test]
+async fn a_stream_key_of_the_signed_in_channel_changes_nothing() {
+    // Arrange: not seen live yet, so the first streak is not counted
+    let helix = Helix::new();
+    helix.refreshed("ACCESS").offline(3).live().offline(3);
+    let auth = sign_in(&helix, false, false);
+    let r = rig_with(&no_pasted_credentials(), &helix, true, None, with_auth_and_key(&auth, "42"));
+
+    // Act
+    for _ in 0..3 {
+        r.checker.check().await;
+    }
+    let before_the_sighting = control_calls(&r).len();
+    for _ in 0..4 {
+        r.checker.check().await;
+    }
+
+    // Assert
+    assert_eq!(before_the_sighting, 0);
+    assert_eq!(control_calls(&r).len(), 1);
+    assert!(r.notifier.alerts().is_empty());
+    assert!(r.events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn no_user_id_in_the_stream_key_changes_nothing() {
+    // Arrange
+    let helix = Helix::new();
+    helix.refreshed("ACCESS").offline(3);
+    let auth = sign_in(&helix, true, false);
+    let r = rig_with(&no_pasted_credentials(), &helix, true, None, with_auth(&auth));
+
+    // Act
+    for _ in 0..3 {
+        r.checker.check().await;
+    }
+
+    // Assert
+    assert_eq!(control_calls(&r).len(), 1);
+    assert!(r.notifier.alerts().is_empty());
+}
+
+#[tokio::test]
+async fn pasted_credentials_restart_whatever_account_the_stream_key_names() {
+    // Arrange: the sign-in lapsed, so the check runs on the pasted credentials
+    let helix = Helix::new();
+    helix.token("tok123").offline(3);
+    let auth = sign_in(&helix, true, true);
+    let r = rig_with(&config(), &helix, true, None, with_auth_and_key(&auth, "99"));
+
+    // Act
+    for _ in 0..3 {
+        r.checker.check().await;
+    }
+
+    // Assert
+    assert_eq!(control_calls(&r).len(), 1);
+    assert!(r.notifier.alerts().is_empty());
+}
+
+#[tokio::test]
+async fn a_frozen_read_back_restarts_nothing_on_a_stream_key_of_another_channel() {
+    // Arrange
+    let helix = Helix::new();
+    let auth = sign_in(&helix, true, false);
+    let r = rig_with(&no_pasted_credentials(), &helix, true, None, with_auth_and_key(&auth, "99"));
+
+    // Act
+    r.checker.handle_frozen().await;
+
+    // Assert
+    assert!(control_calls(&r).is_empty());
+    assert!(r.notifier.sent().is_empty());
 }
 
 #[tokio::test]

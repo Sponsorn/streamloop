@@ -133,6 +133,8 @@ struct State {
     poll: Option<JoinHandle<()>>,
     /// The stored sign-in's access token, kept in memory only.
     access_token: Option<Token>,
+    /// The warning that the stream key streams to another account went out for this sign-in.
+    key_warned: bool,
 }
 
 impl State {
@@ -228,7 +230,7 @@ impl TwitchAuth {
     /// Starts from the file: signed in, lapsed or signed out. A code that was out before a restart is gone.
     pub fn new(deps: AuthDeps) -> Arc<Self> {
         let file = store::load(&deps.file);
-        let state = State { file, flow: Flow::Idle, error: None, generation: 0, poll: None, access_token: None };
+        let state = State { file, flow: Flow::Idle, error: None, generation: 0, poll: None, access_token: None, key_warned: false };
         Arc::new(Self { deps, state: Mutex::new(state), refreshing: tokio::sync::Mutex::new(()), keep_alive: Mutex::new(None) })
     }
 
@@ -289,6 +291,16 @@ impl TwitchAuth {
         if let Err(e) = self.change_stored(&mut st, |s| s.not_seen_warned = true) {
             tracing::warn!(error = %e, "StreamLoop could not save that the not-seen-live warning went out");
         }
+        true
+    }
+
+    /// True once per sign-in in this process.
+    pub fn take_key_warning(&self) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if st.working().is_none() || st.key_warned {
+            return false;
+        }
+        st.key_warned = true;
         true
     }
 
@@ -480,7 +492,10 @@ impl TwitchAuth {
     fn keep(&self, st: &mut State, approved: &Approved) -> Result<(), String> {
         let kept = self.write_sign_in(st, approved);
         match &kept {
-            Ok(()) => st.access_token = Some(Token { value: approved.access_token.clone(), expires_at: approved.expires_at }),
+            Ok(()) => {
+                st.access_token = Some(Token { value: approved.access_token.clone(), expires_at: approved.expires_at });
+                st.key_warned = false;
+            }
             Err(why) => st.error = Some(why.clone()),
         }
         kept

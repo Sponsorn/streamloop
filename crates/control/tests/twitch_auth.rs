@@ -1421,6 +1421,25 @@ async fn the_not_seen_warning_is_not_given_again_after_a_restart() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_stream_key_warning_is_given_once_per_sign_in_in_each_process() {
+    // Arrange
+    let r = Rig::new(json!({}), Some(stored("mychannel")));
+
+    // Act
+    let first = r.auth.take_key_warning();
+    let second = r.auth.take_key_warning();
+    let in_the_next_process = r.restart().take_key_warning();
+    r.sign_in_as("mychannel").await;
+    let after_a_new_sign_in = r.auth.take_key_warning();
+
+    // Assert
+    assert!(first);
+    assert!(!second);
+    assert!(in_the_next_process);
+    assert!(after_a_new_sign_in);
+}
+
+#[tokio::test(start_paused = true)]
 async fn reconnecting_the_same_account_keeps_what_was_seen() {
     // Arrange: account 42's sign-in lapsed after it had been seen live and warned about
     let lapsed = StoredSignIn { user_id: "42".into(), seen_live: true, not_seen_warned: true, lapsed: true, ..stored("mychannel") };

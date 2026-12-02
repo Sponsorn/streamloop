@@ -74,6 +74,16 @@ pub struct TwitchOptions {
     pub grab: Option<Arc<dyn FrameGrab>>,
     /// The Twitch sign-in. While it works the check runs on it, with no pasted credentials needed.
     pub auth: Option<Arc<TwitchAuth>>,
+    /// The broadcaster's user id in the stream key, when the key has Twitch's form.
+    pub stream_key_user_id: Option<String>,
+}
+
+/// The broadcaster's user id in a Twitch stream key, which reads `live_<user id>_<rest>`. `None` for any other form,
+/// such as another service's key.
+pub fn stream_key_user_id(key: &str) -> Option<String> {
+    let (digits, rest) = key.strip_prefix("live_")?.split_once('_')?;
+    let id = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && !rest.is_empty();
+    id.then(|| digits.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -119,6 +129,7 @@ struct Inner {
     restart_clock: RestartClock,
     test_hls_url: Option<String>,
     auth: Option<Arc<TwitchAuth>>,
+    stream_key_user_id: Option<String>,
     readback: Option<Arc<TwitchReadback>>,
     state: Mutex<State>,
     restart_in_progress: AtomicBool,
@@ -197,6 +208,7 @@ impl TwitchChecker {
                 restart_clock: opts.restart_clock.unwrap_or_default(),
                 test_hls_url: test_hls_url.clone(),
                 auth: opts.auth,
+                stream_key_user_id: opts.stream_key_user_id,
                 readback: None,
                 state: Mutex::new(State::default()),
                 restart_in_progress: AtomicBool::new(false),
@@ -330,6 +342,13 @@ impl Inner {
         self.auth.as_ref().filter(|a| a.is_working()).and_then(|a| a.channel()).unwrap_or_else(|| self.channel.clone())
     }
 
+    /// The working sign-in is another account than the one the stream key streams to, so what Twitch says of the
+    /// sign-in's channel says nothing about this stream.
+    fn key_elsewhere(&self) -> bool {
+        let Some(key_user_id) = &self.stream_key_user_id else { return false };
+        self.signed_in() && self.auth.as_ref().and_then(|a| a.user_id()).is_some_and(|id| id != *key_user_id)
+    }
+
     fn has_pasted_credentials(&self) -> bool {
         !self.client_id.is_empty() && !self.client_secret.is_empty()
     }
@@ -350,7 +369,12 @@ impl Inner {
         let encoder_alive = encoder.as_ref().and_then(|e| e.alive) == Some(true);
         let uptime_s = encoder.as_ref().and_then(|e| e.uptime_s).flatten().unwrap_or(0);
         // A channel never seen live on the sign-in may simply be the wrong one, so its mismatches are not counted.
-        let unproven = on_sign_in && self.auth.as_ref().is_some_and(|a| !a.seen_live());
+        let unseen = on_sign_in && self.auth.as_ref().is_some_and(|a| !a.seen_live());
+        // Nor are they while the stream key streams to another account, seen live or not.
+        let key_elsewhere = on_sign_in && self.key_elsewhere();
+        if key_elsewhere && encoder_alive && self.auth.as_ref().is_some_and(|a| a.take_key_warning()) {
+            self.warn_key_elsewhere().await;
+        }
         let mismatches = {
             let mut st = self.state.lock().unwrap();
             st.encoder_alive = Some(encoder_alive);
@@ -358,7 +382,7 @@ impl Inner {
             tracing::debug!(encoder_alive, channel_live = ?live, consecutive_mismatches = st.consecutive_mismatches, "Twitch liveness check");
             // An API error leaves the counter alone.
             let Some(live) = live else { return };
-            if encoder_alive && !live && unproven {
+            if encoder_alive && !live && (unseen || key_elsewhere) {
                 st.consecutive_mismatches = 0;
                 0
             } else if encoder_alive && !live {
@@ -370,7 +394,8 @@ impl Inner {
                 0
             }
         };
-        if unproven && encoder_alive && uptime_s >= NOT_SEEN_LIVE_AFTER_S && self.auth.as_ref().is_some_and(|a| a.take_not_seen_warning()) {
+        // The stream key's warning already says the sign-in is the wrong account.
+        if unseen && !key_elsewhere && encoder_alive && uptime_s >= NOT_SEEN_LIVE_AFTER_S && self.auth.as_ref().is_some_and(|a| a.take_not_seen_warning()) {
             self.warn_not_seen_live().await;
         }
         if mismatches >= MISMATCH_THRESHOLD {
@@ -378,13 +403,26 @@ impl Inner {
         }
     }
 
-    /// To the timeline and, through the critical toggle at warning level, to Discord.
     async fn warn_not_seen_live(&self) {
-        let text = format!(
+        tracing::warn!("The Twitch sign-in has not seen the channel live yet, so the live check does not restart the stream");
+        self.warn(format!(
             "StreamLoop has not seen {} live on Twitch, so the live check can't restart the stream yet. Check that you connected the channel you stream to.",
             self.channel()
-        );
-        tracing::warn!("The Twitch sign-in has not seen the channel live yet, so the live check does not restart the stream");
+        ))
+        .await;
+    }
+
+    async fn warn_key_elsewhere(&self) {
+        tracing::warn!("The stream key streams to another Twitch account than the sign-in, so the live check does not restart the stream");
+        self.warn(format!(
+            "StreamLoop is signed in to Twitch as {}, but its stream key belongs to another channel, so the live check can't restart the stream. Open Settings, press Disconnect and connect the channel you stream to.",
+            self.channel()
+        ))
+        .await;
+    }
+
+    /// To the timeline and, through the critical toggle at warning level, to Discord.
+    async fn warn(&self, text: String) {
         (self.add_event)(&text);
         self.notifier
             .notify_event(Alert { kind: DiscordKind::Critical, vars: vec![("message".into(), serde_json::Value::String(text))], level: AlertLevel::Warn })
@@ -392,6 +430,11 @@ impl Inner {
     }
 
     async fn handle_frozen(&self) {
+        if self.key_elsewhere() {
+            // The read-back read the sign-in's channel, which this stream does not go to.
+            tracing::info!("The read-back saw a still picture on another channel than the stream key's, so nothing restarts");
+            return;
+        }
         (self.add_event)("Twitch is showing a frozen picture");
         self.restart_encoder("Twitch shows a frozen picture", false).await;
     }
