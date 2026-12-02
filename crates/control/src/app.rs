@@ -314,8 +314,7 @@ impl TwitchParts {
     }
 }
 
-/// The user id in the config's stream key, unprotected in this process. The key itself goes no further than this
-/// call; an empty key, one that does not unprotect and one of another form give `None`.
+/// The user id in the config's stream key, unprotected in this process; the key goes no further than this call.
 fn stream_key_user_id_in(c: &Config) -> Option<String> {
     let sealed = &c.supervisor.stream_key_protected;
     if sealed.is_empty() {

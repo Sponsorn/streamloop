@@ -40,8 +40,8 @@ const FORM: &str = "application/x-www-form-urlencoded;charset=UTF-8";
 const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
 /// Twitch asks apps that keep a sign-in to validate it at start and hourly.
 const VALIDATE_EVERY: Duration = Duration::from_secs(60 * 60);
-/// For the refresh request alone: Twitch has rotated the refresh token by the time it answers, so an answer given up
-/// on lapses the sign-in at the next refresh.
+/// The refresh request's alone: Twitch rotates the refresh token before it answers, so an answer given up on lapses
+/// the sign-in.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 const NO_ANSWER: &str = "Twitch did not answer. Try again.";

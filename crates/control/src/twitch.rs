@@ -342,8 +342,7 @@ impl Inner {
         self.auth.as_ref().filter(|a| a.is_working()).and_then(|a| a.channel()).unwrap_or_else(|| self.channel.clone())
     }
 
-    /// The working sign-in is another account than the one the stream key streams to, so what Twitch says of the
-    /// sign-in's channel says nothing about this stream.
+    /// The stream key streams to another account than the working sign-in's.
     fn key_elsewhere(&self) -> bool {
         let Some(key_user_id) = &self.stream_key_user_id else { return false };
         self.signed_in() && self.auth.as_ref().and_then(|a| a.user_id()).is_some_and(|id| id != *key_user_id)
