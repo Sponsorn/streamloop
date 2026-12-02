@@ -3,18 +3,20 @@
 mod support;
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use serde_json::{json, Value};
 use streamloop_common::config::{self, Config};
 use streamloop_control::clock::TestClock;
-use streamloop_control::discord::Notifier;
-use streamloop_control::http::{FakeHttp, HttpError, HttpRequest, HttpResponse};
+use streamloop_control::discord::{EmbedField, Level, Notifier};
+use streamloop_control::events::{Alert, AlertLevel, DiscordKind};
+use streamloop_control::http::{FakeHttp, Http, HttpError, HttpRequest, HttpResponse};
 use streamloop_control::twitch_auth::{AuthDeps, SignInState, TwitchAuth, CLIENT_ID, ID_URL};
 use streamloop_control::twitch_auth_store::{self as store, AuthFile, StoredSignIn};
-use support::{captured_logs, RecordingNotifier};
+use support::captured_logs;
 use tempfile::TempDir;
 
 const START: Duration = Duration::from_secs(1_792_929_600);
@@ -100,18 +102,72 @@ fn header<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
     req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
 }
 
+fn refused() -> Answer {
+    reply(400, json!({ "status": 400, "message": "Invalid refresh token" }))
+}
+
+/// The lapse alert as Discord gets it.
+fn warning(text: &str) -> Alert {
+    Alert { kind: DiscordKind::Critical, vars: vec![("message".into(), Value::String(text.into()))], level: AlertLevel::Warn }
+}
+
 const FORM: &str = "application/x-www-form-urlencoded;charset=UTF-8";
 const CONNECTED: &str = "Connected to Twitch as mychannel.";
+const LAPSED: &str =
+    "The Twitch sign-in for mychannel ended, so StreamLoop can't see whether the channel is live. Open StreamLoop, go to Settings and press Connect Twitch.";
+const LAPSED_OWN_APP: &str =
+    "The Twitch sign-in for mychannel ended. The live check runs on your own Twitch app until you press Connect Twitch in Settings.";
+const NOT_FINISHED: &str = "The sign-in did not finish on Twitch. Press Connect Twitch to get a new code.";
+
+/// Keeps every alert sent through `notify_event`, across restarts.
+#[derive(Clone, Default)]
+struct Alerts(Arc<Mutex<Vec<Alert>>>);
+
+#[async_trait]
+impl Notifier for Alerts {
+    async fn notify_critical(&self, _message: &str) {}
+    async fn notify_event(&self, alert: Alert) {
+        self.0.lock().unwrap().push(alert);
+    }
+    async fn notify_twitch_mismatch(&self, _channel: &str) {}
+    async fn notify_twitch_restart(&self, _channel: &str) {}
+    async fn send(&self, _content: &str, _level: Level, _fields: Option<Vec<EmbedField>>) {}
+    async fn flush(&self) {}
+}
+
+/// `FakeHttp` that can hold the requests to one endpoint for a while, so a test can act while one is out. A held
+/// request reaches `FakeHttp`, and its record, only when the hold ends.
+struct Held {
+    http: Arc<FakeHttp>,
+    hold: Mutex<Option<(String, Duration)>>,
+}
+
+#[async_trait]
+impl Http for Held {
+    async fn send(&self, req: HttpRequest) -> Answer {
+        let hold = self.hold.lock().unwrap().clone().filter(|(url, _)| req.url.starts_with(url.as_str()));
+        if let Some((_, delay)) = hold {
+            tokio::time::sleep(delay).await;
+        }
+        self.http.send(req).await
+    }
+
+    async fn download(&self, url: &str, dest: &Path) -> Result<u64, HttpError> {
+        self.http.download(url, dest).await
+    }
+}
 
 struct Rig {
     auth: Arc<TwitchAuth>,
     make_deps: Box<dyn Fn() -> AuthDeps>,
     http: Arc<FakeHttp>,
+    held: Arc<Held>,
     clock: Arc<TestClock>,
     file: PathBuf,
     patches: Arc<Mutex<Vec<Value>>>,
     failing_saves: Arc<Mutex<Option<String>>>,
     timeline: Arc<Mutex<Vec<String>>>,
+    alerts: Alerts,
     device: Answers,
     tokens: Answers,
     validate: Answers,
@@ -136,20 +192,23 @@ impl Rig {
             http.route(&format!("{ID_URL}{path}"), move |_| answers.next());
         }
         http.respond(&format!("{ID_URL}{REVOKE}"), 200, "");
+        let held = Arc::new(Held { http: http.clone(), hold: Mutex::new(None) });
         let clock = Arc::new(TestClock::new(UNIX_EPOCH + START));
         let config = Arc::new(Mutex::new(config_with(config)));
         let patches = Arc::new(Mutex::new(Vec::new()));
         let failing_saves = Arc::new(Mutex::new(None::<String>));
         let timeline = Arc::new(Mutex::new(Vec::new()));
+        let alerts = Alerts::default();
         let make_deps = {
-            let (http, clock, file) = (http.clone(), clock.clone(), file.clone());
+            let (held, clock, file) = (held.clone(), clock.clone(), file.clone());
             let (config, patches, failing_saves, timeline) = (config.clone(), patches.clone(), failing_saves.clone(), timeline.clone());
+            let alerts = alerts.clone();
             Box::new(move || {
-                let notifier: Arc<dyn Notifier> = Arc::new(RecordingNotifier::default());
+                let notifier: Arc<dyn Notifier> = Arc::new(alerts.clone());
                 let (read, written, patches, failing_saves, timeline) =
                     (config.clone(), config.clone(), patches.clone(), failing_saves.clone(), timeline.clone());
                 AuthDeps {
-                    http: http.clone(),
+                    http: held.clone(),
                     clock: clock.clone(),
                     file: file.clone(),
                     protect: Arc::new(|s: &str| Ok(format!("sealed:{s}"))),
@@ -175,7 +234,7 @@ impl Rig {
             }) as Box<dyn Fn() -> AuthDeps>
         };
         let auth = TwitchAuth::new(make_deps());
-        Rig { auth, make_deps, http, clock, file, patches, failing_saves, timeline, device, tokens, validate, _dir: dir }
+        Rig { auth, make_deps, http, held, clock, file, patches, failing_saves, timeline, alerts, device, tokens, validate, _dir: dir }
     }
 
     /// A new `TwitchAuth` on the same file and fakes, as the next start of the control process builds it.
@@ -220,6 +279,15 @@ impl Rig {
 
     fn timeline(&self) -> Vec<String> {
         self.timeline.lock().unwrap().clone()
+    }
+
+    fn alerts(&self) -> Vec<Alert> {
+        self.alerts.0.lock().unwrap().clone()
+    }
+
+    /// Requests to `path` wait `secs` of tokio's time before they reach the fake.
+    fn hold(&self, path: &str, secs: u64) {
+        *self.held.hold.lock().unwrap() = Some((format!("{ID_URL}{path}"), Duration::from_secs(secs)));
     }
 }
 
@@ -699,4 +767,577 @@ async fn no_token_or_code_reaches_the_log() {
     for secret in ["device-code-XYZ", "access-token-XYZ", "refresh-token-XYZ"] {
         assert!(!log.contains(secret), "{secret} reached the log");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnect_after_a_restart_revokes_a_fresh_access_token() {
+    // Arrange: no access token in memory, as after a restart
+    let r = Rig::new(json!({}), Some(stored("mychannel")));
+    r.tokens.set(vec![tokens("A2", "R2")]);
+
+    // Act
+    let view = r.auth.disconnect().await.unwrap();
+
+    // Assert
+    assert_eq!(view.state, SignInState::SignedOut);
+    let refreshes = r.requests_to(TOKEN);
+    assert_eq!(refreshes.len(), 1);
+    assert!(body(&refreshes[0]).contains("refresh_token=OLD"));
+    let revokes = r.requests_to(REVOKE);
+    assert_eq!(revokes.len(), 1);
+    assert_eq!(body(&revokes[0]), "client_id=zyrti1zjqs4e950w7fphxzocs4f36s&token=A2");
+    assert!(!r.file.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnect_with_no_access_token_to_be_had_skips_the_revoke_and_still_forgets() {
+    // Arrange
+    let r = Rig::new(json!({}), Some(stored("mychannel")));
+    r.tokens.set(vec![refused()]);
+
+    // Act
+    let view = r.auth.disconnect().await.unwrap();
+
+    // Assert
+    assert_eq!(view.state, SignInState::SignedOut);
+    assert!(r.requests_to(REVOKE).is_empty());
+    assert!(!r.file.exists());
+    assert!(r.alerts().is_empty());
+    assert_eq!(r.timeline(), vec!["Disconnected from Twitch.".to_string()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unexpected_refusal_ends_the_wait() {
+    // Arrange
+    let r = Rig::new(json!({}), None);
+    r.tokens.set(vec![not_yet("invalid device code")]);
+    r.auth.connect().await.unwrap();
+
+    // Act
+    r.pass(5).await;
+
+    // Assert
+    let view = r.auth.view();
+    assert_eq!(view.state, SignInState::SignedOut);
+    assert_eq!(view.error.as_deref(), Some(NOT_FINISHED));
+    assert_eq!(view.user_code, None);
+    let polls = r.requests_to(TOKEN).len();
+    r.pass(30).await;
+    assert_eq!(r.requests_to(TOKEN).len(), polls);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unexpected_refusal_goes_back_to_the_stored_sign_in() {
+    // Arrange
+    let r = Rig::new(json!({}), Some(stored("mychannel")));
+    r.tokens.set(vec![reply(400, json!({ "status": 400 }))]);
+    r.auth.connect().await.unwrap();
+
+    // Act
+    r.pass(5).await;
+
+    // Assert
+    let view = r.auth.view();
+    assert_eq!(view.state, SignInState::SignedIn);
+    assert_eq!(view.login.as_deref(), Some("mychannel"));
+    assert_eq!(view.error.as_deref(), Some(NOT_FINISHED));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_cancelled_while_it_checks_the_account_revokes_its_token() {
+    // Arrange: Twitch approves at 10 s, and the account check is still out when Cancel comes
+    let r = Rig::new(json!({}), None);
+    r.approve_as("mychannel");
+    r.hold(VALIDATE, 3);
+    r.auth.connect().await.unwrap();
+    r.pass(10).await;
+
+    // Act
+    r.auth.cancel();
+    r.pass(5).await;
+
+    // Assert
+    let revokes = r.requests_to(REVOKE);
+    assert_eq!(revokes.len(), 1);
+    assert_eq!(body(&revokes[0]), "client_id=zyrti1zjqs4e950w7fphxzocs4f36s&token=A");
+    assert_eq!(r.auth.view().state, SignInState::SignedOut);
+    assert!(r.requests_to(VALIDATE).is_empty());
+    assert!(!r.file.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_replaced_by_connect_while_it_checks_the_account_revokes_its_token() {
+    // Arrange
+    let r = Rig::new(json!({}), None);
+    r.approve_as("mychannel");
+    r.hold(VALIDATE, 3);
+    r.auth.connect().await.unwrap();
+    r.pass(10).await;
+    r.tokens.set(vec![not_yet("authorization_pending")]);
+
+    // Act
+    r.auth.connect().await.unwrap();
+    r.pass(1).await;
+
+    // Assert
+    let revokes = r.requests_to(REVOKE);
+    assert_eq!(revokes.len(), 1);
+    assert_eq!(body(&revokes[0]), "client_id=zyrti1zjqs4e950w7fphxzocs4f36s&token=A");
+    assert_eq!(r.auth.view().state, SignInState::Waiting);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_confirm_revokes_the_held_token() {
+    // Arrange
+    let r = Rig::new(json!({ "twitchChannel": "mychannel" }), None);
+    r.approve_as("streamloopbot");
+    r.auth.connect().await.unwrap();
+    r.pass(10).await;
+    assert_eq!(r.auth.view().state, SignInState::Confirm);
+
+    // Act
+    r.auth.cancel();
+    r.pass(1).await;
+
+    // Assert
+    let revokes = r.requests_to(REVOKE);
+    assert_eq!(revokes.len(), 1);
+    assert_eq!(body(&revokes[0]), "client_id=zyrti1zjqs4e950w7fphxzocs4f36s&token=A");
+    assert_eq!(r.auth.view().state, SignInState::SignedOut);
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnect_clears_the_error() {
+    // Arrange
+    let r = Rig::new(json!({}), None);
+    r.tokens.set(vec![not_yet("access_denied")]);
+    r.auth.connect().await.unwrap();
+    r.pass(5).await;
+    assert!(r.auth.view().error.is_some());
+
+    // Act
+    let view = r.auth.disconnect().await.unwrap();
+
+    // Assert
+    assert_eq!(view.error, None);
+    assert_eq!(r.auth.view().error, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_code_request_logs_no_held_token() {
+    // Arrange: signed in, and the code request fails with an error that quotes the token
+    let r = Rig::new(json!({}), None);
+    r.tokens.set(vec![not_yet("authorization_pending"), tokens("held-token-XYZ", "R")]);
+    r.validate.set(vec![account("mychannel", "42")]);
+    r.auth.connect().await.unwrap();
+    r.pass(10).await;
+    assert_eq!(r.auth.view().state, SignInState::SignedIn);
+    r.device.set(vec![Err(HttpError::other("proxy-refusal-XYZ: Authorization: OAuth held-token-XYZ"))]);
+
+    // Act
+    let refused = r.auth.connect().await;
+
+    // Assert
+    assert!(refused.is_err());
+    let log = captured_logs().text();
+    assert!(log.contains("proxy-refusal-XYZ"), "the error should be in the log");
+    assert!(!log.contains("held-token-XYZ"), "the token reached the log");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fresh_token_is_reused_until_five_minutes_before_expiry() {
+    // Arrange: the token arrived just now and lasts 14400 s
+    let r = Rig::new(json!({}), None);
+    r.sign_in_as("mychannel").await;
+    r.tokens.set(vec![tokens("A2", "R2")]);
+    let polls = r.requests_to(TOKEN).len();
+
+    // Act
+    let first = r.auth.access_token().await;
+    let second = r.auth.access_token().await;
+    r.clock.advance(Duration::from_secs(14400 - 301));
+    let with_301_s_left = r.auth.access_token().await;
+    let refreshes_before = r.requests_to(TOKEN).len() - polls;
+    r.clock.advance(Duration::from_secs(2));
+    let with_299_s_left = r.auth.access_token().await;
+
+    // Assert
+    assert_eq!(first.as_deref(), Some("A"));
+    assert_eq!(second.as_deref(), Some("A"));
+    assert_eq!(with_301_s_left.as_deref(), Some("A"));
+    assert_eq!(refreshes_before, 0);
+    assert_eq!(with_299_s_left.as_deref(), Some("A2"));
+    assert_eq!(r.requests_to(TOKEN).len() - polls, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_saves_the_new_refresh_token_before_using_the_access_token() {
+    // Arrange
+    let r = Rig::new(json!({}), None);
+    r.sign_in_as("mychannel").await;
+    r.tokens.set(vec![tokens("A2", "R2")]);
+    r.clock.advance(Duration::from_secs(14400));
+    let polls = r.requests_to(TOKEN).len();
+
+    // Act
+    let token = r.auth.access_token().await;
+    let saved = r.stored().unwrap();
+
+    // Assert
+    assert_eq!(token.as_deref(), Some("A2"));
+    assert_eq!(saved.refresh_token_protected, "sealed:R2");
+    let refreshes = &r.requests_to(TOKEN)[polls..];
+    assert_eq!(refreshes.len(), 1);
+    assert_eq!(refreshes[0].method, "POST");
+    assert_eq!(header(&refreshes[0], "content-type"), Some(FORM));
+    assert_eq!(body(&refreshes[0]), "client_id=zyrti1zjqs4e950w7fphxzocs4f36s&grant_type=refresh_token&refresh_token=R");
+    assert!(!body(&refreshes[0]).contains("client_secret"));
+    assert_eq!(refreshes[0].timeout, Some(Duration::from_secs(10)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refreshed_token_that_cannot_be_saved_is_not_used() {
+    // Arrange: a folder where the file's temp copy goes makes the save fail
+    let r = Rig::new(json!({}), None);
+    r.sign_in_as("mychannel").await;
+    r.tokens.set(vec![tokens("A2", "R2"), tokens("A3", "R3")]);
+    r.clock.advance(Duration::from_secs(14400));
+    let blocker = r.file.with_extension("json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    let polls = r.requests_to(TOKEN).len();
+
+    // Act
+    let unsaved = r.auth.access_token().await;
+    std::fs::remove_dir(&blocker).unwrap();
+    let saved = r.auth.access_token().await;
+
+    // Assert
+    assert_eq!(unsaved, None);
+    assert_eq!(saved.as_deref(), Some("A3"));
+    let refreshes = &r.requests_to(TOKEN)[polls..];
+    assert_eq!(refreshes.len(), 2);
+    assert!(body(&refreshes[1]).ends_with("refresh_token=R2"));
+    assert_eq!(r.stored().unwrap().refresh_token_protected, "sealed:R3");
+    assert_eq!(r.auth.view().state, SignInState::SignedIn);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_callers_needing_a_token_make_one_refresh() {
+    // Arrange: Twitch takes a second to answer the refresh
+    let r = Rig::new(json!({}), None);
+    r.sign_in_as("mychannel").await;
+    r.tokens.set(vec![tokens("A2", "R2"), tokens("A3", "R3")]);
+    r.hold(TOKEN, 1);
+    r.clock.advance(Duration::from_secs(14400));
+    let polls = r.requests_to(TOKEN).len();
+
+    // Act
+    let (one, two) = tokio::join!(r.auth.access_token(), r.auth.access_token());
+
+    // Assert
+    assert_eq!(one.as_deref(), Some("A2"));
+    assert_eq!(two.as_deref(), Some("A2"));
+    assert_eq!(r.requests_to(TOKEN).len() - polls, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_caller_dropped_during_a_refresh_does_not_lose_the_new_token() {
+    // Arrange: Twitch takes 3 s to answer, and the caller gives up after 1 s
+    let r = Rig::new(json!({}), None);
+    r.sign_in_as("mychannel").await;
+    r.tokens.set(vec![tokens("A2", "R2"), tokens("A3", "R3")]);
+    r.hold(TOKEN, 3);
+    r.clock.advance(Duration::from_secs(14400));
+    let polls = r.requests_to(TOKEN).len();
+
+    // Act
+    let gave_up = tokio::time::timeout(Duration::from_secs(1), r.auth.access_token()).await;
+    r.pass(5).await;
+    let saved = r.stored().unwrap();
+    let next = r.auth.access_token().await;
+
+    // Assert
+    assert!(gave_up.is_err());
+    assert_eq!(saved.refresh_token_protected, "sealed:R2");
+    assert_eq!(next.as_deref(), Some("A2"));
+    assert_eq!(r.requests_to(TOKEN).len() - polls, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_with_no_answer_keeps_the_sign_in() {
+    // Arrange
+    let r = Rig::new(json!({}), Some(stored("mychannel")));
+    r.tokens.set(vec![Err(HttpError::timeout("operation timed out"))]);
+    let before = std::fs::read(&r.file).unwrap();
+
+    // Act
+    let no_answer = r.auth.access_token().await;
+    r.tokens.set(vec![reply(503, json!({ "status": 503, "message": "Service Unavailable" }))]);
+    let server_error = r.auth.access_token().await;
+
+    // Assert
+    assert_eq!(no_answer, None);
+    assert_eq!(server_error, None);
+    assert_eq!(r.auth.view().state, SignInState::SignedIn);
+    assert!(r.auth.is_working());
+    assert_eq!(std::fs::read(&r.file).unwrap(), before);
+    assert!(r.alerts().is_empty());
+    assert!(r.timeline().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_refresh_lapses_with_one_alert() {
+    // Arrange
+    let r = Rig::new(json!({}), Some(stored("mychannel")));
+    r.tokens.set(vec![refused()]);
+
+    // Act
+    let token = r.auth.access_token().await;
+    let again = r.auth.access_token().await;
+
+    // Assert
+    assert_eq!(token, None);
+    assert_eq!(again, None);
+    assert_eq!(r.auth.view().state, SignInState::Lapsed);
+    assert!(!r.auth.is_working());
+    assert!(r.stored().unwrap().lapsed);
+    assert_eq!(r.alerts(), vec![warning(LAPSED)]);
+    assert_eq!(r.timeline(), vec![LAPSED.to_string()]);
+    assert_eq!(r.requests_to(TOKEN).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_answered_401_lapses_too() {
+    // Arrange
+    let r = Rig::new(json!({}), Some(stored("mychannel")));
+    r.tokens.set(vec![reply(401, json!({ "status": 401, "message": "invalid client" }))]);
+
+    // Act
+    let token = r.auth.access_token().await;
+
+    // Assert
+    assert_eq!(token, None);
+    assert_eq!(r.auth.view().state, SignInState::Lapsed);
+    assert_eq!(r.alerts(), vec![warning(LAPSED)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lapse_with_pasted_credentials_says_the_check_goes_on() {
+    // Arrange
+    let r = Rig::new(json!({ "twitchClientId": "id", "twitchClientSecret": "secret", "twitchChannel": "mychannel" }), Some(stored("mychannel")));
+    r.tokens.set(vec![refused()]);
+
+    // Act
+    r.auth.access_token().await;
+
+    // Assert
+    assert_eq!(r.auth.view().state, SignInState::Lapsed);
+    assert_eq!(r.alerts(), vec![warning(LAPSED_OWN_APP)]);
+    assert_eq!(r.timeline(), vec![LAPSED_OWN_APP.to_string()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lapse_alerts_once_and_not_again_after_a_restart() {
+    // Arrange
+    let r = Rig::new(json!({}), Some(stored("mychannel")));
+    r.tokens.set(vec![refused()]);
+    r.auth.access_token().await;
+
+    // Act
+    let restarted = r.restart();
+    let token = restarted.access_token().await;
+    restarted.start();
+    r.pass(1).await;
+
+    // Assert
+    assert_eq!(restarted.view().state, SignInState::Lapsed);
+    assert_eq!(token, None);
+    assert_eq!(r.alerts().len(), 1);
+    assert_eq!(r.timeline().len(), 1);
+    assert_eq!(r.requests_to(TOKEN).len(), 1);
+    assert!(r.requests_to(VALIDATE).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn token_rejected_forces_a_refresh_only_for_the_rejected_token() {
+    // Arrange: A2 is the cached token
+    let r = Rig::new(json!({}), None);
+    r.sign_in_as("mychannel").await;
+    r.tokens.set(vec![tokens("A2", "R2"), tokens("A3", "R3")]);
+    r.auth.token_rejected("A");
+    assert_eq!(r.auth.access_token().await.as_deref(), Some("A2"));
+    let polls = r.requests_to(TOKEN).len();
+
+    // Act
+    r.auth.token_rejected("old");
+    let kept = r.auth.access_token().await;
+    r.auth.token_rejected("A2");
+    let replaced = r.auth.access_token().await;
+
+    // Assert
+    assert_eq!(kept.as_deref(), Some("A2"));
+    assert_eq!(replaced.as_deref(), Some("A3"));
+    assert_eq!(r.requests_to(TOKEN).len() - polls, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn validate_runs_at_start_and_every_hour() {
+    // Arrange: no access token in memory, so the first validate refreshes first
+    let r = Rig::new(json!({ "twitchChannel": "mychannel" }), Some(stored("mychannel")));
+    r.tokens.set(vec![tokens("A2", "R2")]);
+    r.validate.set(vec![account("mychannel", "7")]);
+
+    // Act
+    r.auth.start();
+    r.pass(1).await;
+    let at_start = r.requests_to(VALIDATE).len();
+    r.pass(3600).await;
+    let after_an_hour = r.requests_to(VALIDATE).len();
+
+    // Assert
+    assert_eq!((at_start, after_an_hour), (1, 2));
+    let checks = r.requests_to(VALIDATE);
+    assert!(checks.iter().all(|q| header(q, "Authorization") == Some("OAuth A2")));
+    assert_eq!(r.requests_to(TOKEN).len(), 1);
+    assert!(r.patches().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_ends_the_hourly_validate() {
+    // Arrange
+    let r = Rig::new(json!({ "twitchChannel": "mychannel" }), Some(stored("mychannel")));
+    r.tokens.set(vec![tokens("A2", "R2")]);
+    r.validate.set(vec![account("mychannel", "7")]);
+    r.auth.start();
+    r.pass(1).await;
+
+    // Act
+    r.auth.stop();
+    r.pass(3601).await;
+
+    // Assert
+    assert_eq!(r.requests_to(VALIDATE).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_token_validate_refuses_is_refreshed() {
+    // Arrange
+    let r = Rig::new(json!({}), None);
+    r.sign_in_as("mychannel").await;
+    r.validate.set(vec![reply(401, json!({ "status": 401, "message": "invalid access token" }))]);
+    r.tokens.set(vec![tokens("A2", "R2")]);
+    let polls = r.requests_to(TOKEN).len();
+
+    // Act
+    r.auth.start();
+    r.pass(1).await;
+
+    // Assert
+    assert_eq!(r.requests_to(TOKEN).len() - polls, 1);
+    assert_eq!(r.auth.access_token().await.as_deref(), Some("A2"));
+    assert_eq!(r.auth.view().state, SignInState::SignedIn);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_renamed_channel_follows_twitch() {
+    // Arrange
+    let r = Rig::new(json!({}), None);
+    r.sign_in_as("mychannel").await;
+    r.validate.set(vec![account("newname", "42")]);
+
+    // Act
+    r.auth.start();
+    r.pass(1).await;
+
+    // Assert
+    assert_eq!(r.patches().last(), Some(&json!({ "twitchChannel": "newname" })));
+    assert_eq!(r.stored().unwrap().login, "newname");
+    assert_eq!(r.auth.channel().as_deref(), Some("newname"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn validate_naming_another_account_renames_nothing() {
+    // Arrange
+    let r = Rig::new(json!({}), None);
+    r.sign_in_as("mychannel").await;
+    let patches = r.patches().len();
+    r.validate.set(vec![account("someoneelse", "99")]);
+
+    // Act
+    r.auth.start();
+    r.pass(1).await;
+
+    // Assert
+    assert_eq!(r.patches().len(), patches);
+    assert_eq!(r.stored().unwrap().login, "mychannel");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_sign_in_s_account_is_at_hand() {
+    // Arrange
+    let r = Rig::new(json!({}), Some(stored("mychannel")));
+
+    // Act
+    let (working, user_id, channel) = (r.auth.is_working(), r.auth.user_id(), r.auth.channel());
+
+    // Assert
+    assert!(working);
+    assert_eq!(user_id.as_deref(), Some("7"));
+    assert_eq!(channel.as_deref(), Some("mychannel"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn seen_live_is_saved_once() {
+    // Arrange
+    let r = Rig::new(json!({}), Some(StoredSignIn { seen_live: false, ..stored("mychannel") }));
+    assert!(!r.auth.seen_live());
+
+    // Act
+    r.auth.mark_seen_live();
+    let first = r.stored().unwrap();
+    r.clock.advance(Duration::from_secs(60));
+    r.auth.mark_seen_live();
+    let second = r.stored().unwrap();
+
+    // Assert
+    assert!(r.auth.seen_live());
+    assert!(first.seen_live);
+    assert_ne!(first.saved_at, "2026-12-01T10:00:00.000Z");
+    assert_eq!(second.saved_at, first.saved_at);
+    assert!(r.restart().seen_live());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_not_seen_warning_is_given_once() {
+    // Arrange
+    let r = Rig::new(json!({}), None);
+    r.sign_in_as("mychannel").await;
+
+    // Act
+    let first = r.auth.take_not_seen_warning();
+    let second = r.auth.take_not_seen_warning();
+    r.sign_in_as("mychannel").await;
+    let after_a_new_sign_in = r.auth.take_not_seen_warning();
+
+    // Assert
+    assert!(first);
+    assert!(!second);
+    assert!(after_a_new_sign_in);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_refresh_token_reaches_the_log() {
+    // Arrange: the refresh fails with an error that echoes what was sent
+    let sign_in = StoredSignIn { refresh_token_protected: "sealed:refresh-secret-XYZ".into(), ..stored("mychannel") };
+    let r = Rig::new(json!({}), Some(sign_in));
+    r.http.route(&format!("{ID_URL}{TOKEN}"), |req| Err(HttpError::other(format!("refresh-failure-XYZ {}", body(req)))));
+
+    // Act
+    let token = r.auth.access_token().await;
+
+    // Assert
+    assert_eq!(token, None);
+    let log = captured_logs().text();
+    assert!(log.contains("refresh-failure-XYZ"), "the error should be in the log");
+    assert!(!log.contains("refresh-secret-XYZ"), "the refresh token reached the log");
 }
