@@ -725,6 +725,118 @@ fn exit(failures: u32, level: &str) -> SupervisorEvent {
     ev("encoder-exit", json!({"why": "x", "failures": failures, "restartInS": 1}), level)
 }
 
+fn start(restarts: u32) -> SupervisorEvent {
+    info("encoder-start", json!({"generation": restarts + 1, "restarts": restarts}))
+}
+
+/// 2026-10-25T10:00:00Z, the time `ev` writes into every event.
+const TEN_MS: u64 = 1_792_922_400_000;
+
+/// `e` written `ms` after 10:00.
+fn at(ms: u64, mut e: SupervisorEvent) -> SupervisorEvent {
+    e.ts = streamloop_common::time::iso(TEN_MS + ms);
+    e
+}
+
+/// The clock `ms` after 10:00.
+fn clock_at(ms: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(TEN_MS + ms)
+}
+
+/// Every Discord alert the sink sends for these events in this order, then for the gate's poll at `then`.
+fn sent_through(gate: &mut AlertGate, es: &[SupervisorEvent], then: SystemTime) -> Vec<&'static str> {
+    let mut alerts = Vec::new();
+    for e in es {
+        let (held, d) = gate.handle(e);
+        alerts.extend(held.into_iter().chain(d.discord));
+    }
+    alerts.extend(gate.due(then));
+    alerts.iter().map(|a| a.kind.as_str()).collect()
+}
+
+/// 2026-12-01T01:02:29.250Z, the first encoder exit of the box's network outage on 1 December.
+const OUTAGE_MS: u64 = 1_796_086_949_250;
+
+/// The encoder events of that outage, as the box's supervisor wrote them, each with its time after the first.
+fn outage_of_1_december() -> Vec<(u64, SupervisorEvent)> {
+    let refused = "exited (exit code: 0xfffffffb)";
+    let line = |ms: u64, level: &str, kind: &str, extra: Value| {
+        let mut e = ev(kind, extra, level);
+        e.ts = streamloop_common::time::iso(OUTAGE_MS + ms);
+        (ms, e)
+    };
+    vec![
+        line(0, "warn", "encoder-exit", json!({"why": "no progress for 10 s", "code": 1, "failures": 1, "restartInS": 2, "uptimeS": 41_887})),
+        line(2_010, "info", "encoder-start", json!({"generation": 2, "restarts": 2})),
+        line(2_689, "warn", "encoder-exit", json!({"why": refused, "code": -5, "failures": 2, "restartInS": 5, "uptimeS": 0})),
+        line(7_732, "info", "encoder-start", json!({"generation": 3, "restarts": 3})),
+        line(8_424, "critical", "encoder-exit", json!({"why": refused, "code": -5, "failures": 3, "restartInS": 10, "uptimeS": 0})),
+        line(18_486, "info", "encoder-start", json!({"generation": 4, "restarts": 4})),
+        line(19_158, "critical", "encoder-exit", json!({"why": refused, "code": -5, "failures": 4, "restartInS": 30, "uptimeS": 0})),
+        line(49_268, "info", "encoder-start", json!({"generation": 5, "restarts": 5})),
+        line(49_937, "critical", "encoder-exit", json!({"why": refused, "code": -5, "failures": 5, "restartInS": 60, "uptimeS": 0})),
+        line(61_209, "info", "encoder-start", json!({"generation": 6, "restarts": 6, "ingestBack": true})),
+    ]
+}
+
+/// The gate as the control process drives it: every 2 s from the first event the tail hands over each event
+/// written by then, and the gate releases what came due. The timeline lines and the Discord alerts, in order.
+fn replay(gate: &mut AlertGate, es: &[(u64, SupervisorEvent)], base_ms: u64, for_ms: u64) -> (Vec<String>, Vec<Alert>) {
+    let (mut timeline, mut alerts) = (Vec::new(), Vec::new());
+    let mut pending = es.iter().peekable();
+    for poll in (0..=for_ms).step_by(2_000) {
+        while let Some((_, e)) = pending.next_if(|(ms, _)| *ms <= poll) {
+            let (held, d) = gate.handle(e);
+            timeline.push(d.message);
+            alerts.extend(held.into_iter().chain(d.discord));
+        }
+        alerts.extend(gate.due(UNIX_EPOCH + Duration::from_millis(base_ms + poll)));
+    }
+    (timeline, alerts)
+}
+
+#[test]
+fn sends_the_restart_alert_for_the_encoder_that_stayed_up_not_for_one_that_stopped_again() {
+    // Arrange: restarts 2 to 5 each stopped within a second; restart 6, once the ingest answered again, stayed up
+    let mut gate = AlertGate::default();
+    let outage = outage_of_1_december();
+    // Act: the tail's polls for two minutes from the first exit
+    let (timeline, alerts) = replay(&mut gate, &outage, OUTAGE_MS, 120_000);
+    // Assert
+    let kinds: Vec<_> = alerts.iter().map(|a| a.kind.as_str()).collect();
+    assert_eq!(kinds, ["streamDrop", "critical", "streamRestart"]);
+    assert_eq!(var(&alerts[2], "attempts"), &json!(6));
+    assert_eq!(timeline.len(), 10);
+    assert!(timeline.iter().all(|m| !m.is_empty()));
+}
+
+#[test]
+fn holds_the_restart_alert_until_the_encoder_has_run_30_seconds() {
+    // Arrange
+    let mut gate = AlertGate::default();
+    gate.handle(&at(0, exit(1, "warn")));
+    let (held, started) = gate.handle(&at(2_000, start(2)));
+    // Act
+    let early = gate.due(clock_at(31_999));
+    let on_time = gate.due(clock_at(32_000));
+    let again = gate.due(clock_at(60_000));
+    // Assert
+    assert_eq!((held, started.discord, early), (None, None, None));
+    assert_eq!(on_time.map(|a| (a.kind, a.vars)), Some((DiscordKind::StreamRestart, vec![("attempts".to_string(), json!(2))])));
+    assert_eq!(again, None);
+}
+
+#[test]
+fn sends_a_restart_that_held_before_the_next_drop_read_in_the_same_poll() {
+    // Arrange: the restarted encoder ran 31 s, so the supervisor counts its next exit as a first failure again
+    let mut gate = AlertGate::default();
+    let es = [at(0, exit(1, "warn")), at(2_000, start(2)), at(33_000, ev("encoder-exit", json!({"why": "x", "failures": 1, "restartInS": 2, "uptimeS": 31}), "warn"))];
+    // Act
+    let sent = sent_through(&mut gate, &es, clock_at(33_000));
+    // Assert
+    assert_eq!(sent, ["streamDrop", "streamRestart", "streamDrop"]);
+}
+
 #[test]
 fn alerts_a_refused_config_once_per_streak_again_after_a_supervisor_that_started() {
     // Arrange
@@ -755,27 +867,26 @@ fn alerts_once_per_outage_one_drop_one_critical_one_restart_every_cycle_on_the_t
     let mut out = Vec::new();
     // Act
     for i in 1..=20 {
-        out.push(gate.describe(&exit(i, if i >= 3 { "critical" } else { "warn" })));
+        out.push(gate.handle(&exit(i, if i >= 3 { "critical" } else { "warn" })));
     }
-    out.push(gate.describe(&info("encoder-start", json!({"generation": 21, "restarts": 20}))));
+    out.push(gate.handle(&start(20)));
+    let restart = gate.due(clock_at(30_000));
     // Assert
-    let sent: Vec<_> = out.iter().filter_map(kind_of).collect();
+    let sent: Vec<_> = out.iter().flat_map(|(held, d)| held.iter().chain(&d.discord)).chain(&restart).map(|a| a.kind.as_str()).collect();
     assert_eq!(sent, ["streamDrop", "critical", "streamRestart"]);
-    assert!(out.iter().all(|d| !d.message.is_empty()));
+    assert!(out.iter().all(|(_, d)| !d.message.is_empty()));
     assert_eq!(out.len(), 21);
 }
 
 #[test]
 fn starts_a_new_streak_after_the_restart() {
-    // Arrange
+    // Arrange: the restarted encoder ran 31 s before its exit
     let mut gate = AlertGate::default();
+    let es = [exit(1, "warn"), exit(2, "warn"), exit(3, "critical"), exit(4, "critical"), start(4), at(31_000, exit(1, "warn"))];
     // Act
-    let got = gate_kinds(
-        &mut gate,
-        vec![exit(1, "warn"), exit(2, "warn"), exit(3, "critical"), exit(4, "critical"), info("encoder-start", json!({"restarts": 4})), exit(1, "warn")],
-    );
+    let sent = sent_through(&mut gate, &es, clock_at(31_000));
     // Assert
-    assert_eq!(got, [Some("streamDrop"), None, Some("critical"), None, Some("streamRestart"), Some("streamDrop")]);
+    assert_eq!(sent, ["streamDrop", "critical", "streamRestart", "streamDrop"]);
 }
 
 #[test]
@@ -784,9 +895,9 @@ fn alerts_on_the_first_encoder_spawn_failed_since_the_last_start_only_then_one_r
     let mut gate = AlertGate::default();
     let fail = || ev("encoder-spawn-failed", json!({"error": "e"}), "critical");
     // Act
-    let got = gate_kinds(&mut gate, vec![fail(), fail(), fail(), info("encoder-start", json!({"restarts": 0})), fail()]);
+    let sent = sent_through(&mut gate, &[fail(), fail(), fail(), start(0), at(31_000, fail())], clock_at(31_000));
     // Assert
-    assert_eq!(got, [Some("critical"), None, None, Some("streamRestart"), Some("critical")]);
+    assert_eq!(sent, ["critical", "streamRestart", "critical"]);
 }
 
 #[test]
@@ -795,9 +906,9 @@ fn treats_a_drop_after_48_hours_of_encoding_as_twitch_ending_the_stream_not_an_o
     let cut = ev("encoder-exit", json!({"why": "exited (exit code: 0xffffd8bb)", "code": -10053, "failures": 1, "restartInS": 2, "uptimeS": 172_802}), "warn");
     let mut gate = AlertGate::default();
     // Act
-    let got = gate_kinds(&mut gate, vec![cut.clone(), info("encoder-start", json!({"generation": 1, "restarts": 1}))]);
+    let sent = sent_through(&mut gate, &[cut.clone(), start(1)], clock_at(3_600_000));
     // Assert
-    assert_eq!(got, [None, None]);
+    assert_eq!(sent, Vec::<&str>::new());
     assert_eq!(dsc(&cut).message, "Twitch ended the stream at its 48 hour limit; restarting in 2s");
 }
 
@@ -805,24 +916,24 @@ fn treats_a_drop_after_48_hours_of_encoding_as_twitch_ending_the_stream_not_an_o
 fn still_alerts_when_the_restart_after_the_48_hour_cut_keeps_failing() {
     // Arrange
     let mut gate = AlertGate::default();
-    let es = vec![
+    let es = [
         ev("encoder-exit", json!({"why": "x", "failures": 1, "restartInS": 2, "uptimeS": 172_802}), "warn"),
         ev("encoder-exit", json!({"why": "x", "failures": 2, "restartInS": 5, "uptimeS": 1}), "warn"),
         ev("encoder-exit", json!({"why": "x", "failures": 3, "restartInS": 10, "uptimeS": 1}), "critical"),
-        info("encoder-start", json!({"restarts": 4})),
+        start(4),
     ];
     // Act
-    let got = gate_kinds(&mut gate, es);
+    let sent = sent_through(&mut gate, &es, clock_at(30_000));
     // Assert
-    assert_eq!(got, [None, None, Some("critical"), Some("streamRestart")]);
+    assert_eq!(sent, ["critical", "streamRestart"]);
 }
 
 #[test]
 fn sends_no_restart_for_a_start_that_follows_no_alert() {
     // Arrange / Act
-    let d = AlertGate::default().describe(&info("encoder-start", json!({"restarts": 2})));
+    let sent = sent_through(&mut AlertGate::default(), &[start(2)], clock_at(3_600_000));
     // Assert
-    assert!(d.discord.is_none());
+    assert_eq!(sent, Vec::<&str>::new());
 }
 
 #[test]
@@ -905,10 +1016,19 @@ fn matches_every_describe_fixture() {
 fn matches_every_gate_fixture() {
     // Arrange
     let cases = fixture("gate.json");
+    // A held alert has no timeline line of its own.
+    let released = |a: Alert| described_value(&Described { message: String::new(), discord: Some(a) });
     // Act / Assert
     for c in &cases {
         let mut gate = AlertGate::default();
-        let got: Vec<Value> = c["input"].as_array().unwrap().iter().map(|e| described_value(&gate.describe(&event_of(e)))).collect();
+        let mut got = Vec::new();
+        for e in c["input"].as_array().unwrap() {
+            let (held, d) = gate.handle(&event_of(e));
+            got.extend(held.map(released));
+            got.push(described_value(&d));
+        }
+        // An hour after 10:00, past every fixture event.
+        got.extend(gate.due(clock_at(3_600_000)).map(released));
         assert_eq!(Value::Array(got), c["output"], "{}", c["name"]);
     }
     assert_eq!(cases.len(), 18);

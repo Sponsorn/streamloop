@@ -1991,7 +1991,9 @@ async function runFaults(r) {
       if (states.at(-1)?.state !== s) states.push({ ms: Date.now() - f.ms, state: s });
       return s === 'live' && states.some((x) => x.state !== 'live') ? s : null;
     }, 60_000, 250);
-    await sleep(20_000);
+    // The restart alert waits until the new encoder has run 30 s, and Discord batches it for 5 s more.
+    await waitFor('the restart alert after kill-encoder', async () => alertCheck(f.ms, Date.now(), {}).counts.restart, 60_000, 500);
+    await sleep(10_000);
     const s = await supStatus();
     const encStart = eventsSince(f.ms, ['encoder-start'])[0];
     const outputBack = packets.find((p) => p.ms > f.ms && p.seg > segAtFault);

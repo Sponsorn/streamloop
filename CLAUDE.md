@@ -108,7 +108,7 @@ Back to 3.x: close 2.x and OBS, start 3.x's `streamloop.exe`, press Start. Until
 | `supervisor_client.rs` | HTTP client for the supervisor (`/status`, `/control`, `/reload`, `/shutdown`, `/cache`); 1 s timeout, never fails; a status that does not parse still gives its `version` and `encoder.alive` |
 | `launcher.rs` | Polls `/status` every 2 s, launches the supervisor after 3 misses (backoff 10 s, 30 s, 60 s, 5 min), stays down after Stop stream until Start, across restarts (`ROOT\data\stopped-by-user`); the start holds (`autoStartStream`, or a landing or rollback of a held stream); replaces a supervisor of another version |
 | `setup_check.rs` | The first-run setup check (encoder probe and pick, cache sizing, dependency list, `data\setup-check.json`) and the guard before each launch (no launch while `obs64.exe` runs, the encoder fallback) |
-| `events.rs` | Tails the supervisor's events file; maps each event to timeline text and an optional Discord alert; one alert per outage |
+| `events.rs` | Tails the supervisor's events file; maps each event to timeline text and an optional Discord alert; one drop, one critical and one restart alert per outage, the restart only once the new encoder has run 30 s with no exit |
 | `timeline.rs` | The 100-entry dashboard timeline, persisted as daily JSONL in `app\logs\` |
 | `twitch.rs` | Helix check that the channel is live while the encoder runs; restarts the encoder at most once per 30 min, then only alerts |
 | `readback.rs` | Every 5 min, two frames of the channel's own HLS 5 s apart; an overlay clock that stands still twice asks for `restart-encoder` |
