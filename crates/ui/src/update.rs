@@ -367,13 +367,13 @@ impl Render for UpdateFlow {
                 .w_full()
                 .flex()
                 .justify_center()
-                .px_4()
                 .py(px(12.))
                 .bg(gradient)
                 .child(
                     div()
                         .w_full()
                         .max_w(px(MAX_WIDTH))
+                        .px_4()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -543,6 +543,30 @@ mod tests {
         // Assert
         let top = text_bounds(cx, window, "Version 3.0.6 is available (current: 3.0.5)").top();
         assert!(top >= px(0.), "the banner is at the top of the window: {top:?}");
+    }
+
+    #[gpui::test]
+    fn the_banner_lines_up_with_the_page_under_it(cx: &mut TestAppContext) {
+        // Arrange
+        let (_, window, _) = open(cx, offered_json("idle"));
+
+        // Act
+        let title = text_bounds(cx, window, "Version 3.0.6 is available (current: 3.0.5)");
+        let (later, tab, page) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                (
+                    window.find("update-later").bounds(),
+                    window.find("tab-monitor").bounds(),
+                    window.find("dashboard-scrollbar").bounds(),
+                )
+            })
+            .unwrap();
+
+        // Assert
+        assert!(page.size.width > px(crate::theme::MAX_WIDTH), "the window is wider than the page column");
+        assert_eq!(title.left(), tab.left());
+        assert_eq!(later.right() - page.left(), page.right() - tab.left());
     }
 
     #[gpui::test]
