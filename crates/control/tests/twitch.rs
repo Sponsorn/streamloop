@@ -9,12 +9,14 @@ use streamloop_common::api::{ControlCmd, EncoderStatus, SupervisorStatus};
 use streamloop_common::config::{self, Config};
 use streamloop_control::clock::TestClock;
 use streamloop_control::discord::{EmbedField, Level, Notifier};
-use streamloop_control::events::Alert;
+use streamloop_control::events::{Alert, AlertLevel, DiscordKind};
 use streamloop_control::http::{FakeHttp, HttpError, HttpResponse};
 use streamloop_control::readback::ReadbackState;
 use streamloop_control::supervisor_client::fake::{Call, FakeSupervisor};
 use streamloop_control::supervisor_client::ControlResult;
 use streamloop_control::twitch::{RestartClock, TwitchChecker, TwitchOptions};
+use streamloop_control::twitch_auth::{AuthDeps, TwitchAuth, CLIENT_ID};
+use streamloop_control::twitch_auth_store::{self as store, AuthFile, StoredSignIn};
 
 const START: Duration = Duration::from_secs(1_792_929_600);
 const HALF_HOUR: Duration = Duration::from_secs(30 * 60);
@@ -48,7 +50,7 @@ enum Sent {
 }
 
 #[derive(Default)]
-struct RecordingNotifier(Mutex<Vec<Sent>>);
+struct RecordingNotifier(Mutex<Vec<Sent>>, Mutex<Vec<Alert>>);
 
 impl RecordingNotifier {
     fn sent(&self) -> Vec<Sent> {
@@ -57,6 +59,10 @@ impl RecordingNotifier {
 
     fn criticals(&self) -> Vec<String> {
         self.sent().into_iter().filter_map(|s| if let Sent::Critical(m) = s { Some(m) } else { None }).collect()
+    }
+
+    fn alerts(&self) -> Vec<Alert> {
+        self.1.lock().unwrap().clone()
     }
 
     fn count(&self, pick: fn(&Sent) -> bool) -> usize {
@@ -70,7 +76,9 @@ impl Notifier for RecordingNotifier {
         self.0.lock().unwrap().push(Sent::Critical(message.to_string()));
     }
 
-    async fn notify_event(&self, _alert: Alert) {}
+    async fn notify_event(&self, alert: Alert) {
+        self.1.lock().unwrap().push(alert);
+    }
 
     async fn notify_twitch_mismatch(&self, channel: &str) {
         self.0.lock().unwrap().push(Sent::Mismatch(channel.to_string()));
@@ -128,6 +136,15 @@ impl Helix {
         for _ in 0..checks {
             self.streams(json_reply(200, json!({ "data": [] })));
         }
+        self
+    }
+
+    /// What Twitch answers a sign-in's refresh with.
+    fn refreshed(&self, access: &str) -> &Self {
+        self.tokens
+            .lock()
+            .unwrap()
+            .push_back(json_reply(200, json!({ "access_token": access, "refresh_token": "NEW", "expires_in": 3600 })));
         self
     }
 
@@ -729,4 +746,232 @@ async fn the_client_secret_and_the_app_token_never_reach_a_log_line() {
     assert!(!logged.contains(secret) && !logged.contains(token), "a credential reached the log");
     let sent: String = r.notifier.sent().iter().map(|s| format!("{s:?}")).collect();
     assert!(!sent.contains(secret) && !sent.contains(token));
+}
+
+
+/// A stored Twitch sign-in for `mychannel` (account 42) on a temp file, with a fake seal.
+struct SignIn {
+    auth: Arc<TwitchAuth>,
+    clock: Arc<TestClock>,
+    _dir: tempfile::TempDir,
+}
+
+fn sign_in(helix: &Helix, seen_live: bool, lapsed: bool) -> SignIn {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("twitch-auth.json");
+    let stored = StoredSignIn {
+        login: "mychannel".into(),
+        user_id: "42".into(),
+        refresh_token_protected: "sealed:OLD".into(),
+        seen_live,
+        lapsed,
+        saved_at: "2026-12-01T10:00:00.000Z".into(),
+    };
+    store::save(&file, &AuthFile { channel: Some(stored), ..AuthFile::default() }).unwrap();
+    let clock = Arc::new(TestClock::new(UNIX_EPOCH + START));
+    let notifier: Arc<dyn Notifier> = Arc::new(RecordingNotifier::default());
+    let cfg = config_with(json!({}));
+    let auth = TwitchAuth::new(AuthDeps {
+        http: helix.http.clone(),
+        clock: clock.clone(),
+        file,
+        protect: Arc::new(|s: &str| Ok(format!("sealed:{s}"))),
+        unprotect: Arc::new(|s: &str| s.strip_prefix("sealed:").map(str::to_string).ok_or_else(|| "not sealed".to_string())),
+        config: Arc::new(move || cfg.clone()),
+        save_config: Arc::new(|_| Ok(())),
+        notifier: Arc::new(move || notifier.clone()),
+        add_event: Arc::new(|_| {}),
+    });
+    SignIn { auth, clock, _dir: dir }
+}
+
+fn no_pasted_credentials() -> Config {
+    config_with(json!({ "twitchClientId": "", "twitchClientSecret": "", "twitchChannel": "mychannel" }))
+}
+
+fn with_auth(auth: &SignIn) -> TwitchOptions {
+    TwitchOptions { auth: Some(auth.auth.clone()), ..TwitchOptions::default() }
+}
+
+fn set_uptime(r: &Rig, uptime_s: u64) {
+    let mut status = status_with_encoder(true);
+    status.encoder.as_mut().unwrap().uptime_s = Some(Some(uptime_s));
+    r.supervisor.set_status(Some(status));
+}
+
+#[test]
+fn is_enabled_with_a_sign_in_and_no_pasted_credentials() {
+    // Arrange
+    let helix = Helix::new();
+    let auth = sign_in(&helix, true, false);
+
+    // Act
+    let r = rig_with(&no_pasted_credentials(), &helix, false, None, with_auth(&auth));
+
+    // Assert
+    assert!(r.checker.enabled());
+}
+
+#[test]
+fn is_not_enabled_with_a_lapsed_sign_in_and_no_pasted_credentials() {
+    // Arrange
+    let helix = Helix::new();
+    let auth = sign_in(&helix, true, true);
+
+    // Act
+    let r = rig_with(&no_pasted_credentials(), &helix, false, None, with_auth(&auth));
+
+    // Assert
+    assert!(!r.checker.enabled());
+}
+
+#[tokio::test]
+async fn falls_back_to_pasted_credentials_when_the_sign_in_has_lapsed() {
+    // Arrange
+    let helix = Helix::new();
+    helix.token("tok123").offline(1);
+    let auth = sign_in(&helix, true, true);
+    let r = rig_with(&config(), &helix, true, None, with_auth(&auth));
+
+    // Act
+    r.checker.check().await;
+
+    // Assert
+    let token_requests: Vec<String> = helix
+        .http
+        .requests()
+        .iter()
+        .filter(|q| q.url.starts_with("https://id.twitch.tv/oauth2/token"))
+        .map(|q| String::from_utf8(q.body.clone().unwrap_or_default()).unwrap())
+        .collect();
+    assert_eq!(token_requests.len(), 1);
+    assert!(token_requests[0].contains("grant_type=client_credentials"));
+    assert_eq!(r.checker.status().consecutive_mismatches, 1);
+}
+
+#[tokio::test]
+async fn asks_helix_by_user_id_with_the_bundled_client_id() {
+    // Arrange
+    let helix = Helix::new();
+    helix.refreshed("ACCESS").live();
+    let auth = sign_in(&helix, true, false);
+    let r = rig_with(&no_pasted_credentials(), &helix, true, None, with_auth(&auth));
+
+    // Act
+    r.checker.check().await;
+
+    // Assert
+    let asked: Vec<_> = helix.http.requests().into_iter().filter(|q| q.url.starts_with("https://api.twitch.tv/helix/streams")).collect();
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].url.ends_with("?user_id=42"), "{}", asked[0].url);
+    let header = |name: &str| asked[0].headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+    assert_eq!(header("Client-ID").as_deref(), Some(CLIENT_ID));
+    assert_eq!(header("Authorization").as_deref(), Some("Bearer ACCESS"));
+    assert_eq!(r.checker.status().channel_live, Some(true));
+}
+
+#[tokio::test]
+async fn does_not_count_a_mismatch_before_the_channel_was_seen_live() {
+    // Arrange
+    let helix = Helix::new();
+    helix.refreshed("ACCESS").offline(3);
+    let auth = sign_in(&helix, false, false);
+    let r = rig_with(&no_pasted_credentials(), &helix, true, None, with_auth(&auth));
+
+    // Act
+    for _ in 0..3 {
+        r.checker.check().await;
+    }
+
+    // Assert
+    assert_eq!(r.checker.status().consecutive_mismatches, 0);
+    assert!(control_calls(&r).is_empty());
+}
+
+#[tokio::test]
+async fn counts_mismatches_once_the_channel_was_seen_live() {
+    // Arrange
+    let helix = Helix::new();
+    helix.refreshed("ACCESS").live().offline(3);
+    let auth = sign_in(&helix, false, false);
+    let r = rig_with(&no_pasted_credentials(), &helix, true, None, with_auth(&auth));
+
+    // Act
+    for _ in 0..4 {
+        r.checker.check().await;
+    }
+
+    // Assert
+    assert!(auth.auth.seen_live());
+    let restarts = control_calls(&r);
+    assert_eq!(restarts.len(), 1);
+    assert!(matches!(&restarts[0], Call::Control { cmd: ControlCmd::RestartEncoder, .. }), "{restarts:?}");
+}
+
+#[tokio::test]
+async fn warns_once_when_the_channel_was_not_seen_live_after_ten_minutes_of_encoder() {
+    // Arrange
+    let helix = Helix::new();
+    helix.refreshed("ACCESS").offline(3);
+    let auth = sign_in(&helix, false, false);
+    let r = rig_with(&no_pasted_credentials(), &helix, true, None, with_auth(&auth));
+    set_uptime(&r, 599);
+    let text = "StreamLoop has not seen mychannel live on Twitch, so the live check can't restart the stream yet. Check that you connected the channel you stream to.";
+
+    // Act
+    r.checker.check().await;
+    let too_early = r.notifier.alerts().len();
+    set_uptime(&r, 600);
+    r.checker.check().await;
+    r.checker.check().await;
+
+    // Assert
+    assert_eq!(too_early, 0);
+    assert_eq!(r.events.lock().unwrap().clone(), vec![text.to_string()]);
+    assert_eq!(
+        r.notifier.alerts(),
+        vec![Alert { kind: DiscordKind::Critical, vars: vec![("message".into(), Value::String(text.into()))], level: AlertLevel::Warn }]
+    );
+}
+
+#[tokio::test]
+async fn a_lapsed_sign_in_never_counts_as_offline() {
+    // Arrange
+    let helix = Helix::new();
+    helix.refreshed("ACCESS").offline(1);
+    helix.tokens.lock().unwrap().push_back(json_reply(400, json!({ "status": 400, "message": "Invalid refresh token" })));
+    let auth = sign_in(&helix, true, false);
+    let r = rig_with(&no_pasted_credentials(), &helix, true, None, with_auth(&auth));
+    r.checker.check().await;
+    let before = r.checker.status().consecutive_mismatches;
+
+    // Act
+    auth.clock.advance(Duration::from_secs(2 * 60 * 60));
+    r.checker.check().await;
+
+    // Assert
+    assert_eq!(before, 1);
+    let status = r.checker.status();
+    assert_eq!(status.channel_live, None);
+    assert_eq!(status.consecutive_mismatches, 1);
+    assert!(control_calls(&r).is_empty());
+}
+
+#[tokio::test]
+async fn the_sign_in_token_never_reaches_a_log_line() {
+    // Arrange
+    let logs = captured_logs();
+    let token = "SIGN-IN-TOKEN-W4P";
+    let helix = Helix::new();
+    helix.refreshed(token).streams(Err(HttpError::other(format!("connection to Helix with {token} dropped"))));
+    let auth = sign_in(&helix, true, false);
+    let r = rig_with(&no_pasted_credentials(), &helix, true, None, with_auth(&auth));
+
+    // Act
+    r.checker.check().await;
+
+    // Assert
+    let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(logged.contains("Twitch API request failed"), "{logged}");
+    assert!(!logged.contains(token), "the sign-in token reached the log");
 }

@@ -304,6 +304,7 @@ impl TwitchParts {
             restart_clock: Some(self.restart_clock.clone()),
             test_hls_url: self.test_hls_url.clone(),
             grab: None,
+            auth: None,
         };
         Arc::new(TwitchChecker::new(c, self.client.clone(), self.notifier.clone(), self.http.clone(), self.clock.clone(), opts))
     }

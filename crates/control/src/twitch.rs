@@ -14,16 +14,20 @@ use tokio::task::JoinHandle;
 
 use crate::clock::Clock;
 use crate::discord::Notifier;
+use crate::events::{Alert, AlertLevel, DiscordKind};
 use crate::http::{Http, HttpRequest};
 use crate::readback::{encode_uri_component, form_encode, FfmpegGrab, FrameGrab, ReadbackHooks, ReadbackOptions, ReadbackStatus, TwitchReadback};
 use crate::runner::ProcessRunner;
 use crate::supervisor_client::SupervisorApi;
+use crate::twitch_auth::{TwitchAuth, CLIENT_ID};
 
 const TWITCH_TOKEN_URL: &str = "https://id.twitch.tv/oauth2/token";
 const TWITCH_STREAMS_URL: &str = "https://api.twitch.tv/helix/streams";
 /// Refresh 5 min before expiry.
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
 const MISMATCH_THRESHOLD: u32 = 3;
+/// Encoder uptime after which a channel never seen live on the sign-in earns its one warning.
+const NOT_SEEN_LIVE_AFTER_S: u64 = 600;
 const INITIAL_CHECK_DELAY: Duration = Duration::from_secs(15);
 /// Between encoder restarts from Twitch checks; a problem inside it only alerts.
 const RESTART_LIMIT: Duration = Duration::from_secs(30 * 60);
@@ -68,6 +72,8 @@ pub struct TwitchOptions {
     pub test_hls_url: Option<String>,
     /// Replaces the ffmpeg frame grab; tests supply frames here.
     pub grab: Option<Arc<dyn FrameGrab>>,
+    /// The Twitch sign-in. While it works the check runs on it, with no pasted credentials needed.
+    pub auth: Option<Arc<TwitchAuth>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -109,6 +115,7 @@ struct Inner {
     add_event: AddEvent,
     restart_clock: RestartClock,
     test_hls_url: Option<String>,
+    auth: Option<Arc<TwitchAuth>>,
     readback: Option<Arc<TwitchReadback>>,
     state: Mutex<State>,
     restart_in_progress: AtomicBool,
@@ -182,6 +189,7 @@ impl TwitchChecker {
                 add_event: opts.add_event.unwrap_or_else(|| Arc::new(|_| {})),
                 restart_clock: opts.restart_clock.unwrap_or_default(),
                 test_hls_url: test_hls_url.clone(),
+                auth: opts.auth,
                 readback: None,
                 state: Mutex::new(State::default()),
                 restart_in_progress: AtomicBool::new(false),
@@ -303,7 +311,15 @@ impl Inner {
     fn enabled(&self) -> bool {
         self.liveness_enabled
             && !self.channel.is_empty()
-            && (self.test_hls_url.is_some() || (!self.client_id.is_empty() && !self.client_secret.is_empty()))
+            && (self.test_hls_url.is_some() || self.signed_in() || self.has_pasted_credentials())
+    }
+
+    fn signed_in(&self) -> bool {
+        self.auth.as_ref().is_some_and(|a| a.is_working())
+    }
+
+    fn has_pasted_credentials(&self) -> bool {
+        !self.client_id.is_empty() && !self.client_secret.is_empty()
     }
 
     fn now_ms(&self) -> u64 {
@@ -316,8 +332,13 @@ impl Inner {
         }
         self.state.lock().unwrap().last_check_at = Some(self.now_ms());
 
+        let on_sign_in = self.signed_in();
         let (status, live) = tokio::join!(self.client.status(), self.is_channel_live());
-        let encoder_alive = status.and_then(|s| s.encoder).and_then(|e| e.alive) == Some(true);
+        let encoder = status.and_then(|s| s.encoder);
+        let encoder_alive = encoder.as_ref().and_then(|e| e.alive) == Some(true);
+        let uptime_s = encoder.as_ref().and_then(|e| e.uptime_s).flatten().unwrap_or(0);
+        // A channel never seen live on the sign-in may simply be the wrong one, so its mismatches are not counted.
+        let unproven = on_sign_in && self.auth.as_ref().is_some_and(|a| !a.seen_live());
         let mismatches = {
             let mut st = self.state.lock().unwrap();
             st.encoder_alive = Some(encoder_alive);
@@ -325,7 +346,10 @@ impl Inner {
             tracing::debug!(encoder_alive, channel_live = ?live, consecutive_mismatches = st.consecutive_mismatches, "Twitch liveness check");
             // An API error leaves the counter alone.
             let Some(live) = live else { return };
-            if encoder_alive && !live {
+            if encoder_alive && !live && unproven {
+                st.consecutive_mismatches = 0;
+                0
+            } else if encoder_alive && !live {
                 st.consecutive_mismatches += 1;
                 tracing::warn!(consecutive_mismatches = st.consecutive_mismatches, threshold = MISMATCH_THRESHOLD, "Twitch liveness mismatch: encoder running but channel not live");
                 st.consecutive_mismatches
@@ -334,9 +358,25 @@ impl Inner {
                 0
             }
         };
+        if unproven && encoder_alive && uptime_s >= NOT_SEEN_LIVE_AFTER_S && self.auth.as_ref().is_some_and(|a| a.take_not_seen_warning()) {
+            self.warn_not_seen_live().await;
+        }
         if mismatches >= MISMATCH_THRESHOLD {
             self.restart_stream().await;
         }
+    }
+
+    /// To the timeline and, through the critical toggle at warning level, to Discord.
+    async fn warn_not_seen_live(&self) {
+        let text = format!(
+            "StreamLoop has not seen {} live on Twitch, so the live check can't restart the stream yet. Check that you connected the channel you stream to.",
+            self.channel
+        );
+        tracing::warn!("The Twitch sign-in has not seen the channel live yet, so the live check does not restart the stream");
+        (self.add_event)(&text);
+        self.notifier
+            .notify_event(Alert { kind: DiscordKind::Critical, vars: vec![("message".into(), serde_json::Value::String(text))], level: AlertLevel::Warn })
+            .await;
     }
 
     async fn handle_frozen(&self) {
@@ -427,9 +467,16 @@ impl Inner {
         if self.test_hls_url.is_some() {
             return Some(true);
         }
+        if let Some(auth) = self.auth.as_ref().filter(|a| a.is_working()) {
+            return self.is_channel_live_on_sign_in(auth).await;
+        }
+        if !self.has_pasted_credentials() {
+            // A sign-in that lapsed with no pasted credentials to fall back on: nothing can say.
+            return None;
+        }
         let token = self.ensure_token().await?;
         let url = format!("{TWITCH_STREAMS_URL}?user_login={}", encode_uri_component(&self.channel.to_lowercase()));
-        let res = self.streams(&url, &token).await?;
+        let res = self.streams(&url, &token, &self.client_id).await?;
         if res.status == 401 {
             // Token expired or revoked: invalidate and retry once.
             tracing::warn!("Twitch API returned 401, refreshing token");
@@ -439,7 +486,7 @@ impl Inner {
                 st.token_expires_at = None;
             }
             let token = self.ensure_token().await?;
-            let retry = self.streams(&url, &token).await?;
+            let retry = self.streams(&url, &token, &self.client_id).await?;
             if !(200..300).contains(&retry.status) {
                 tracing::error!(status = retry.status, "Twitch API retry failed");
                 return None;
@@ -453,14 +500,37 @@ impl Inner {
         live_from(&res.body)
     }
 
-    async fn streams(&self, url: &str, token: &str) -> Option<crate::http::HttpResponse> {
+    /// The channel's state as the sign-in sees it, by the account's id. `None` when no token can be had, which is
+    /// never "offline".
+    async fn is_channel_live_on_sign_in(&self, auth: &Arc<TwitchAuth>) -> Option<bool> {
+        let url = format!("{TWITCH_STREAMS_URL}?user_id={}", encode_uri_component(&auth.user_id()?));
+        let mut token = auth.access_token().await?;
+        let mut res = self.streams(&url, &token, CLIENT_ID).await?;
+        if res.status == 401 {
+            tracing::warn!("Twitch API returned 401 for the sign-in, refreshing token");
+            auth.token_rejected(&token);
+            token = auth.access_token().await?;
+            res = self.streams(&url, &token, CLIENT_ID).await?;
+        }
+        if !(200..300).contains(&res.status) {
+            tracing::error!(status = res.status, "Twitch API error on the sign-in");
+            return None;
+        }
+        let live = live_from(&res.body);
+        if live == Some(true) {
+            auth.mark_seen_live();
+        }
+        live
+    }
+
+    async fn streams(&self, url: &str, token: &str, client_id: &str) -> Option<crate::http::HttpResponse> {
         let mut req = HttpRequest::get(url);
-        req.headers = vec![("Client-ID".into(), self.client_id.clone()), ("Authorization".into(), format!("Bearer {token}"))];
+        req.headers = vec![("Client-ID".into(), client_id.to_string()), ("Authorization".into(), format!("Bearer {token}"))];
         req.timeout = Some(REQUEST_TIMEOUT);
         match self.http.send(req).await {
             Ok(res) => Some(res),
             Err(e) => {
-                tracing::error!(error = %self.scrub(&e.message), "Twitch API request failed");
+                tracing::error!(error = %scrub(&self.scrub(&e.message), &[token]), "Twitch API request failed");
                 None
             }
         }
