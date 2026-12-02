@@ -49,8 +49,12 @@ pub fn load(path: &Path) -> AuthFile {
     }
 }
 
+/// Creates `data\` when it is missing.
 pub fn save(path: &Path, file: &AuthFile) -> io::Result<()> {
     let json = serde_json::to_string_pretty(file).map_err(io::Error::other)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);

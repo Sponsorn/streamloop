@@ -71,6 +71,21 @@ fn a_save_keeps_roles_it_does_not_know() {
 }
 
 #[test]
+fn a_save_creates_a_missing_data_folder() {
+    // Arrange
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data").join("twitch-auth.json");
+    let file = AuthFile { channel: Some(sign_in()), ..AuthFile::default() };
+
+    // Act
+    let saved = save(&path, &file);
+
+    // Assert
+    assert!(saved.is_ok(), "{saved:?}");
+    assert_eq!(load(&path), file);
+}
+
+#[test]
 fn a_save_leaves_no_tmp_file() {
     // Arrange
     let dir = tempfile::tempdir().unwrap();
