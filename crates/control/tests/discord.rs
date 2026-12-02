@@ -565,6 +565,22 @@ async fn an_alert_whose_post_timed_out_is_held_back() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_alert_whose_connection_closed_before_discord_answered_is_held_back() {
+    // Arrange
+    let net = FlakyNetwork::down();
+    net.close_before_answering();
+    let clock = clock_at_t0();
+    let n = notifier_on(hooked(json!({})), &net, &clock, &HeldBack::default());
+    n.notify_critical("closed").await;
+    net.up();
+    // Act
+    later(&clock, Duration::from_secs(30)).await;
+    // Assert
+    assert_eq!(net.posts(), 2);
+    assert!(description(&net, 1).ends_with("**CRITICAL:** closed"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn holds_back_the_first_25_alerts_and_counts_the_rest() {
     // Arrange
     let net = FlakyNetwork::down();

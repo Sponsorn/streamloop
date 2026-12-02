@@ -2,7 +2,30 @@ import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, test } from 'vitest';
-import { variantsAfter, grepTree, checksumOf, guardVerdict } from './install-kit.mjs';
+import { variantsAfter, grepTree, checksumOf, guardVerdict, discordMessages } from './install-kit.mjs';
+
+describe('discordMessages', () => {
+  test('splits a batch into its messages without their level emoji', () => {
+    // Act
+    const got = discordMessages('\u{1F6A8} Stream stopped unexpectedly\n\nℹ️ Supervisor answering again');
+
+    // Assert
+    expect(got).toEqual({ heldBack: false, messages: ['Stream stopped unexpectedly', 'Supervisor answering again'] });
+  });
+
+  test('reads each alert of a held-back summary without its emoji and time, leaving out the count of the rest', () => {
+    // Arrange
+    const summary = 'StreamLoop could not reach Discord from <t:1792929600:T> to <t:1792929630:T>, so it held back these alerts:\n'
+      + '\u{1F6A8} <t:1792929600:T> Stream stopped unexpectedly\nℹ️ <t:1792929630:T> Supervisor answering again\n'
+      + '…and 2 more. See the timeline in StreamLoop.';
+
+    // Act
+    const got = discordMessages(summary);
+
+    // Assert
+    expect(got).toEqual({ heldBack: true, messages: ['Stream stopped unexpectedly', 'Supervisor answering again'] });
+  });
+});
 
 describe('grepTree', () => {
   test('skips a file that goes between the listing and the read, as a finished download part does', () => {
