@@ -21,6 +21,8 @@ pub struct WindowState {
     pub height: Option<f32>,
     pub maximized: bool,
     pub tray_hint_shown: bool,
+    /// The version whose update banner Later put off; a newer one shows again.
+    pub update_later: Option<String>,
 }
 
 impl WindowState {

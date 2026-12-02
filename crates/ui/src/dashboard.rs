@@ -390,8 +390,6 @@ impl Render for DashboardView {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .when(self.connection_lost, |d| d.child(lost_banner()))
-            .child(self.flow.clone())
             .child(
                 div().w_full().flex().justify_center().child(
                     div()
@@ -404,11 +402,21 @@ impl Render for DashboardView {
                         .children(panel),
                 ),
             );
+        // The banners stay at the top while the page scrolls under them.
         div()
             .size_full()
-            .relative()
-            .child(FollowFocus::new(column, &self.scroll, &self.followed))
-            .child(page_scrollbar("dashboard-scrollbar", &self.scroll))
+            .flex()
+            .flex_col()
+            .when(self.connection_lost, |d| d.child(lost_banner()))
+            .child(self.flow.clone())
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(FollowFocus::new(column, &self.scroll, &self.followed))
+                    .child(page_scrollbar("dashboard-scrollbar", &self.scroll)),
+            )
     }
 }
 

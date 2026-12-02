@@ -207,18 +207,22 @@ pub fn shows(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) -> bo
     painted(cx, window).iter().any(|t| t == text)
 }
 
-/// The update banner's own text, then its Node notice, without the button's label; empty while
+/// The update banner's own text, then its Node notice, without the buttons' labels; empty while
 /// the banner is hidden.
 pub fn banner_texts(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String> {
-    let (banner, button) = (
+    let (banner, buttons) = (
         ElementId::from("update-banner"),
-        ElementId::from("update-btn"),
+        [ElementId::from("update-btn"), ElementId::from("update-later")],
     );
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         texts(window)
             .into_iter()
-            .filter(|t| t.visible() && t.path().contains(&banner) && !t.path().contains(&button))
+            .filter(|t| {
+                t.visible()
+                    && t.path().contains(&banner)
+                    && !buttons.iter().any(|button| t.path().contains(button))
+            })
             .map(|t| t.text().to_string())
             .collect()
     })

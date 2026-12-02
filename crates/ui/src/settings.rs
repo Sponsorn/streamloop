@@ -26,7 +26,7 @@ use crate::{
     },
     quit,
     theme::{ACCENT, BG, BORDER, MONO_FONT, MUTED, TEXT},
-    update::{UpdateFlow, update_button},
+    update::UpdateFlow,
     widgets::{
         ActionView, Busy, PlaylistRowIds, PlaylistRows, RestartNote, Run, SAVE_RESET, btn,
         form_group, hint, list_item, put_text, reload_warning, reveal_on_focus, rich, section,
@@ -813,7 +813,7 @@ impl SettingsView {
             .disabled(self.checking))
         .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(cx)));
         let update_now = self.update_now_shown.then(|| {
-            update_button("settings-update-btn", "Update Now", true, cx).on_click(
+            btn(Button::new("settings-update-btn").primary().label("Update Now")).on_click(
                 cx.listener(|this, _, _, cx| this.flow.update(cx, |flow, cx| flow.apply(cx))),
             )
         });
@@ -1058,14 +1058,15 @@ mod tests {
         let id = id.into();
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            let height = window.viewport_size().height;
-            let dy = height / 2. - window.find(id.clone()).bounds().center().y;
+            // The page scrolls below the banners.
+            let page = window.find("dashboard-scrollbar").bounds();
+            let dy = page.center().y - window.find(id.clone()).bounds().center().y;
             let on_screen = LANDMARKS
                 .into_iter()
                 .find(|c| {
                     window.try_find(*c).is_some_and(|e| {
                         let y = e.bounds().center().y;
-                        y > px(0.) && y < height
+                        y > page.top() && y < page.bottom()
                     })
                 })
                 .expect("a control on screen");
@@ -1073,7 +1074,7 @@ mod tests {
             window.render_frame(cx);
             let y = window.find(id.clone()).bounds().center().y;
             assert!(
-                y > px(0.) && y < height,
+                y > page.top() && y < page.bottom(),
                 "{id:?} on screen after the scroll"
             );
         })
@@ -2072,6 +2073,30 @@ mod tests {
                 })
             })
             .unwrap()
+        }
+
+        #[gpui::test]
+        fn update_now_looks_like_the_buttons_beside_it(cx: &mut TestAppContext) {
+            // Arrange
+            let (fake, window, _) = open_settings(cx, config_json());
+            reveal(cx, window, "check-update-btn");
+            answer_check(&fake, Ok(offered_json("idle")));
+
+            // Act
+            click(cx, window, "check-update-btn");
+            cx.run_until_parked();
+
+            // Assert
+            let (check, update) = cx
+                .update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    (
+                        window.find("check-update-btn").bounds(),
+                        window.find("settings-update-btn").bounds(),
+                    )
+                })
+                .unwrap();
+            assert_eq!(update.size.height, check.size.height);
         }
 
         #[gpui::test]
