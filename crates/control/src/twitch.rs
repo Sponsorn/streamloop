@@ -138,6 +138,10 @@ struct Hooks(Weak<Inner>);
 
 #[async_trait]
 impl ReadbackHooks for Hooks {
+    fn channel(&self) -> String {
+        self.0.upgrade().map(|inner| inner.channel()).unwrap_or_default()
+    }
+
     async fn is_channel_live(&self) -> Option<bool> {
         self.0.upgrade()?.is_channel_live().await
     }
@@ -200,7 +204,6 @@ impl TwitchChecker {
             let grab = opts.grab.or_else(|| ffmpeg_path.map(|p| Arc::new(FfmpegGrab::new(Arc::new(ProcessRunner), p)) as Arc<dyn FrameGrab>));
             if let (Some(grab), true) = (grab, inner.enabled()) {
                 inner.readback = Some(TwitchReadback::new(ReadbackOptions {
-                    channel: config.twitch_channel.clone(),
                     grab,
                     http,
                     client,
@@ -232,7 +235,7 @@ impl TwitchChecker {
             tracing::warn!("Twitch liveness checker enabled but missing credentials (need Client ID, Client Secret, and Channel)");
             return;
         }
-        tracing::info!(channel = %inner.channel, interval_ms = inner.poll_interval.as_millis() as u64, "Starting Twitch liveness checker");
+        tracing::info!(channel = %inner.channel(), interval_ms = inner.poll_interval.as_millis() as u64, "Starting Twitch liveness checker");
         let mut task = self.task.lock().unwrap();
         if let Some(old) = task.take() {
             old.abort();
@@ -322,6 +325,11 @@ impl Inner {
         self.auth.as_ref().is_some_and(|a| a.is_working())
     }
 
+    /// The channel the read-back reads and the alerts name: the sign-in's while it works, else the config's.
+    fn channel(&self) -> String {
+        self.auth.as_ref().filter(|a| a.is_working()).and_then(|a| a.channel()).unwrap_or_else(|| self.channel.clone())
+    }
+
     fn has_pasted_credentials(&self) -> bool {
         !self.client_id.is_empty() && !self.client_secret.is_empty()
     }
@@ -374,7 +382,7 @@ impl Inner {
     async fn warn_not_seen_live(&self) {
         let text = format!(
             "StreamLoop has not seen {} live on Twitch, so the live check can't restart the stream yet. Check that you connected the channel you stream to.",
-            self.channel
+            self.channel()
         );
         tracing::warn!("The Twitch sign-in has not seen the channel live yet, so the live check does not restart the stream");
         (self.add_event)(&text);
@@ -439,8 +447,9 @@ impl Inner {
         let _restarting = Restarting(&self.restart_in_progress);
 
         tracing::warn!(reason, "Twitch liveness: restarting the encoder");
+        let channel = self.channel();
         if offline {
-            self.notifier.notify_twitch_mismatch(&self.channel).await;
+            self.notifier.notify_twitch_mismatch(&channel).await;
         }
 
         let result = self.client.control(ControlCmd::RestartEncoder, None, Some(reason.to_string()), None).await;
@@ -462,7 +471,7 @@ impl Inner {
         }
         tracing::info!(already_restarting = result.already_restarting, "Twitch liveness: encoder restart requested");
         if offline {
-            self.notifier.notify_twitch_restart(&self.channel).await;
+            self.notifier.notify_twitch_restart(&channel).await;
         }
     }
 

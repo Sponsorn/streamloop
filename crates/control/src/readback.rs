@@ -282,6 +282,8 @@ async fn fetch_text(http: &dyn Http, url: &str) -> Option<String> {
 /// What the read-back asks of its owner and tells it.
 #[async_trait]
 pub trait ReadbackHooks: Send + Sync {
+    /// The channel to read, asked at each look.
+    fn channel(&self) -> String;
     /// Helix: only a channel Twitch calls live can be frozen.
     async fn is_channel_live(&self) -> Option<bool>;
     /// The overlay clock stood still twice while Twitch calls the channel live.
@@ -292,7 +294,6 @@ pub trait ReadbackHooks: Send + Sync {
 }
 
 pub struct ReadbackOptions {
-    pub channel: String,
     pub grab: Arc<dyn FrameGrab>,
     pub http: Arc<dyn Http>,
     pub client: Arc<dyn SupervisorApi>,
@@ -411,7 +412,7 @@ impl TwitchReadback {
         }
         let rendition = match &self.opts.hls_url {
             Some(url) => Some(Rendition { url: url.clone(), width: 1920, height: 1080 }),
-            None => live_rendition(&*self.opts.http, &self.opts.channel).await,
+            None => live_rendition(&*self.opts.http, &self.opts.hooks.channel()).await,
         };
         const NO_PLAYLIST: &str = "the channel's video playlist could not be fetched";
         let Some(rendition) = rendition else { return self.unavailable(NO_PLAYLIST) };

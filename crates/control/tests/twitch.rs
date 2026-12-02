@@ -958,6 +958,84 @@ async fn a_lapsed_sign_in_never_counts_as_offline() {
     assert!(control_calls(&r).is_empty());
 }
 
+/// The sign-in's account is `mychannel`; the config checks another name, as after a hand edit.
+fn config_naming_another_channel() -> Config {
+    config_with(json!({ "twitchClientId": "", "twitchClientSecret": "", "twitchChannel": "otherchannel" }))
+}
+
+#[tokio::test]
+async fn the_alerts_name_the_sign_in_s_channel_while_it_works() {
+    // Arrange
+    let helix = Helix::new();
+    helix.refreshed("ACCESS").offline(3);
+    let auth = sign_in(&helix, true, false);
+    let r = rig_with(&config_naming_another_channel(), &helix, true, None, with_auth(&auth));
+
+    // Act
+    for _ in 0..3 {
+        r.checker.check().await;
+    }
+
+    // Assert
+    assert_eq!(r.notifier.sent(), vec![Sent::Mismatch("mychannel".into()), Sent::Restart("mychannel".into())]);
+}
+
+#[tokio::test]
+async fn the_not_seen_warning_names_the_sign_in_s_channel() {
+    // Arrange
+    let helix = Helix::new();
+    helix.refreshed("ACCESS").offline(1);
+    let auth = sign_in(&helix, false, false);
+    let r = rig_with(&config_naming_another_channel(), &helix, true, None, with_auth(&auth));
+    set_uptime(&r, 600);
+
+    // Act
+    r.checker.check().await;
+
+    // Assert
+    let text = "StreamLoop has not seen mychannel live on Twitch, so the live check can't restart the stream yet. Check that you connected the channel you stream to.";
+    assert_eq!(r.events.lock().unwrap().clone(), vec![text.to_string()]);
+}
+
+#[tokio::test]
+async fn without_a_working_sign_in_the_alerts_name_the_configured_channel() {
+    // Arrange: the sign-in for mychannel lapsed, and the pasted credentials check otherchannel
+    let helix = Helix::new();
+    helix.token("tok123").offline(3);
+    let auth = sign_in(&helix, true, true);
+    let cfg = config_with(json!({ "twitchChannel": "otherchannel" }));
+    let r = rig_with(&cfg, &helix, true, None, with_auth(&auth));
+
+    // Act
+    for _ in 0..3 {
+        r.checker.check().await;
+    }
+
+    // Assert
+    assert_eq!(r.notifier.sent(), vec![Sent::Mismatch("otherchannel".into()), Sent::Restart("otherchannel".into())]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_read_back_reads_the_sign_in_s_channel() {
+    // Arrange: Twitch's player answers the token query, and no channel has a playlist
+    let helix = Helix::new();
+    helix.http.respond("https://gql.twitch.tv/", 200, r#"{"data":{"streamPlaybackAccessToken":{"value":"{\"t\":1}","signature":"sig"}}}"#);
+    helix.http.respond("https://usher.ttvnw.net/", 404, "not found");
+    let auth = sign_in(&helix, true, false);
+    let opts = TwitchOptions { ffmpeg_path: Some("ffmpeg.exe".into()), ..with_auth(&auth) };
+    let r = rig_with(&config_naming_another_channel(), &helix, true, None, opts);
+
+    // Act: the read-back's first look comes 5 min after the start
+    r.checker.start();
+    pass(Duration::from_secs(5 * 60)).await;
+    r.checker.stop();
+
+    // Assert
+    let masters: Vec<String> = helix.http.requests().into_iter().map(|q| q.url).filter(|u| u.starts_with("https://usher.ttvnw.net/")).collect();
+    assert_eq!(masters.len(), 1, "{masters:?}");
+    assert!(masters[0].contains("/hls/mychannel.m3u8?"), "{}", masters[0]);
+}
+
 #[tokio::test]
 async fn the_sign_in_token_never_reaches_a_log_line() {
     // Arrange

@@ -101,6 +101,10 @@ struct Recorder {
 
 #[async_trait]
 impl ReadbackHooks for Recorder {
+    fn channel(&self) -> String {
+        "testchannel".into()
+    }
+
     async fn is_channel_live(&self) -> Option<bool> {
         *self.live.lock().unwrap()
     }
@@ -175,7 +179,6 @@ fn setup(o: Opts) -> Setup {
     let media = Arc::new(Mutex::new(o.media));
     let http = twitch_http(o.master.as_deref(), &media);
     let rb = TwitchReadback::new(ReadbackOptions {
-        channel: "testchannel".into(),
         grab: grab.clone(),
         http: http.clone(),
         client: supervisor,
