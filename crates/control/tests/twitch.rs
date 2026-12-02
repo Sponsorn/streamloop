@@ -749,6 +749,22 @@ async fn the_client_secret_and_the_app_token_never_reach_a_log_line() {
 }
 
 
+#[tokio::test]
+async fn start_names_both_ways_to_set_the_check_up_when_it_has_nothing_to_run_on() {
+    // Arrange: the check is on, with no sign-in and no pasted credentials
+    let logs = captured_logs();
+    let cfg = config_with(json!({ "twitchClientId": "", "twitchClientSecret": "" }));
+    let r = rig_with(&cfg, &Helix::new(), false, None, TwitchOptions::default());
+
+    // Act
+    r.checker.start();
+
+    // Assert
+    let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let line = "Twitch liveness checker enabled but missing credentials (connect Twitch in Settings, or enter Client ID, Client Secret and Channel)";
+    assert!(logged.contains(line), "{logged}");
+}
+
 /// A stored Twitch sign-in for `mychannel` (account 42) on a temp file, with a fake seal.
 struct SignIn {
     auth: Arc<TwitchAuth>,

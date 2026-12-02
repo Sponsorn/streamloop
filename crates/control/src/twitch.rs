@@ -244,7 +244,7 @@ impl TwitchChecker {
             return;
         }
         if !inner.enabled() {
-            tracing::warn!("Twitch liveness checker enabled but missing credentials (need Client ID, Client Secret, and Channel)");
+            tracing::warn!("Twitch liveness checker enabled but missing credentials (connect Twitch in Settings, or enter Client ID, Client Secret and Channel)");
             return;
         }
         tracing::info!(channel = %inner.channel(), interval_ms = inner.poll_interval.as_millis() as u64, "Starting Twitch liveness checker");
