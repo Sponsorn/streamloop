@@ -1270,6 +1270,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_save_bar_lines_up_with_the_page_above_it(cx: &mut TestAppContext) {
+        // Arrange
+        let (_, window, _) = open_settings(cx, config_json());
+
+        // Act
+        type_into(cx, window, "set-ingest", "rtmp://ingest.test/app");
+
+        // Assert
+        let (note, save, tab, page) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                (
+                    window.find("save-bar-note").bounds(),
+                    window.find("set-btn").bounds(),
+                    window.find("tab-monitor").bounds(),
+                    window.find("dashboard-scrollbar").bounds(),
+                )
+            })
+            .unwrap();
+        assert!(page.size.width > px(crate::theme::MAX_WIDTH), "the window is wider than the page column");
+        assert_eq!(note.left(), tab.left());
+        assert_eq!(save.right() - page.left(), page.right() - tab.left());
+    }
+
+    #[gpui::test]
     fn the_form_shows_the_saved_settings(cx: &mut TestAppContext) {
         let mut config = config_json();
         config["playlists"] = json!([{ "id": "PLmain", "name": "Main" }, { "id": "PLnoname" }]);

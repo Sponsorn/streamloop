@@ -50,7 +50,6 @@ pub fn save_bar(unsaved: bool, discard: Button, save: Button) -> impl IntoElemen
         .w_full()
         .flex()
         .justify_center()
-        .px_4()
         .py(px(12.))
         .bg(rgb(SURFACE))
         .border_t_1()
@@ -59,13 +58,17 @@ pub fn save_bar(unsaved: bool, discard: Button, save: Button) -> impl IntoElemen
             div()
                 .w_full()
                 .max_w(px(MAX_WIDTH))
+                .px_4()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(12.))
-                .child(div().when(unsaved, |d| {
-                    d.child(Label::new(UNSAVED).text_size(px(14.)))
-                }))
+                .child(
+                    div()
+                        .id("save-bar-note")
+                        .when(unsaved, |d| d.child(Label::new(UNSAVED).text_size(px(14.))))
+                        .test_support(),
+                )
                 .child(
                     div()
                         .flex()
