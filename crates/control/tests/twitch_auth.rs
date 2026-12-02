@@ -1122,6 +1122,23 @@ async fn a_refresh_answered_401_lapses_too() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_sign_in_that_cannot_be_unsealed_lapses_with_one_alert() {
+    // Arrange: the rig's `unprotect` refuses anything not sealed by its `protect`
+    let r = Rig::new(json!({}), Some(StoredSignIn { refresh_token_protected: "garbage".into(), ..stored("mychannel") }));
+
+    // Act
+    let token = r.auth.access_token().await;
+
+    // Assert
+    assert_eq!(token, None);
+    assert!(r.requests_to(TOKEN).is_empty());
+    assert_eq!(r.auth.view().state, SignInState::Lapsed);
+    assert!(r.stored().unwrap().lapsed);
+    assert_eq!(r.alerts(), vec![warning(LAPSED)]);
+    assert_eq!(r.timeline(), vec![LAPSED.to_string()]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_lapse_with_pasted_credentials_says_the_check_goes_on() {
     // Arrange
     let r = Rig::new(json!({ "twitchClientId": "id", "twitchClientSecret": "secret", "twitchChannel": "mychannel" }), Some(stored("mychannel")));
