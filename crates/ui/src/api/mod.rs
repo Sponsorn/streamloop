@@ -49,7 +49,10 @@ pub fn timeout_for(method: &str, path: &str) -> Duration {
         | ("GET", "/api/playlist/videos")
         | ("POST", "/api/stream-key")
         | ("POST", "/api/update/apply") => 120,
+        // Each waits on Twitch's 10 s more than once: Disconnect can revoke, refresh and revoke again.
+        ("POST", "/api/twitch/disconnect") => 35,
         ("POST", "/api/stream/stop") | ("POST", "/api/discord/test") => 30,
+        ("POST", "/api/twitch/connect") | ("POST", "/api/twitch/confirm") => 25,
         _ => 10,
     };
     Duration::from_secs(secs)

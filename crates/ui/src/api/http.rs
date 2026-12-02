@@ -340,4 +340,14 @@ mod tests {
         assert_eq!(timeout_for("POST", "/api/discord/test"), s(30));
         assert_eq!(timeout_for("GET", "/api/status"), s(10));
     }
+
+    #[test]
+    fn waits_out_twitch_on_the_sign_in_calls() {
+        let s = Duration::from_secs;
+        assert_eq!(timeout_for("POST", "/api/twitch/connect"), s(25));
+        assert_eq!(timeout_for("POST", "/api/twitch/confirm"), s(25));
+        assert_eq!(timeout_for("POST", "/api/twitch/disconnect"), s(35));
+        assert_eq!(timeout_for("POST", "/api/twitch/cancel"), s(10));
+        assert_eq!(timeout_for("GET", "/api/twitch/auth"), s(10));
+    }
 }

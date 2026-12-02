@@ -30,7 +30,8 @@ pub const LAPSED: &str = "lapsed";
 /// The sign-in view's element, which tests scroll into view.
 const SECTION: &str = "twitch-signin";
 const CONNECT_LABEL: &str = "Connect Twitch";
-const SIGNED_OUT_TEXT: &str = "StreamLoop checks that your channel is live on Twitch.";
+const SIGNED_OUT_TEXT: &str =
+    "Not connected. Connect Twitch so StreamLoop can check that your channel is live.";
 const GO_TO: &str = "Go to twitch.tv/activate and enter";
 const OPEN_ACTIVATE: &str = "Open twitch.tv/activate";
 const LOG_IN_THERE: &str =
@@ -181,10 +182,15 @@ impl TwitchSignInView {
 
     fn render_waiting(&self, cx: &mut Context<Self>) -> Div {
         let code = self.sign_in.user_code.clone().unwrap_or_default();
-        let open = self.sign_in.verification_uri.clone().map(|uri| {
-            btn(Button::new("twitch-open-activate").label(OPEN_ACTIVATE))
-                .on_click(move |_, _, cx| cx.open_url(&uri))
-        });
+        let open = self
+            .sign_in
+            .verification_uri
+            .clone()
+            .filter(|uri| opens_on_twitch(uri))
+            .map(|uri| {
+                btn(Button::new("twitch-open-activate").label(OPEN_ACTIVATE))
+                    .on_click(move |_, _, cx| cx.open_url(&uri))
+            });
         let cancel = self
             .button("twitch-cancel", "Cancel")
             .on_click(cx.listener(|this, _, _, cx| this.send(Client::twitch_cancel, cx)));
@@ -312,6 +318,11 @@ impl Render for TwitchSignInView {
     }
 }
 
+/// Whether the code's page is one of Twitch's own, the only kind the Open button hands to the browser.
+fn opens_on_twitch(uri: &str) -> bool {
+    uri.starts_with("https://www.twitch.tv/")
+}
+
 fn column() -> Div {
     div().flex().flex_col().gap(px(12.))
 }
@@ -349,7 +360,8 @@ mod tests {
     };
 
     const AUTH: &str = "/api/twitch/auth";
-    const SIGNED_OUT_TEXT: &str = "StreamLoop checks that your channel is live on Twitch.";
+    const SIGNED_OUT_TEXT: &str =
+        "Not connected. Connect Twitch so StreamLoop can check that your channel is live.";
     const GO_TO: &str = "Go to twitch.tv/activate and enter";
     const LOG_IN_THERE: &str =
         "Log in there as the channel you stream to. The code works for 30 minutes.";
@@ -507,6 +519,36 @@ mod tests {
         // Assert
         assert_eq!(cx.opened_url().as_deref(), Some(ACTIVATE_URL));
         assert!(fake.posts().is_empty());
+    }
+
+    #[test]
+    fn opens_only_twitch_s_own_pages() {
+        assert!(opens_on_twitch(ACTIVATE_URL));
+        assert!(opens_on_twitch("https://www.twitch.tv/activate"));
+        assert!(!opens_on_twitch("http://www.twitch.tv/activate"));
+        assert!(!opens_on_twitch(
+            "https://www.twitch.tv.example.com/activate"
+        ));
+        assert!(!opens_on_twitch("https://twitch.tv/activate"));
+        assert!(!opens_on_twitch("file:///C:/Windows/System32/calc.exe"));
+        assert!(!opens_on_twitch(""));
+    }
+
+    #[gpui::test]
+    fn a_code_with_a_page_off_twitch_shows_no_open_button(cx: &mut TestAppContext) {
+        // Arrange
+        let mut waiting = sign_in_json("waiting", None);
+        waiting["verificationUri"] = json!("https://example.com/activate");
+        let fake = scripted(waiting);
+
+        // Act
+        let window = open_settings(cx, &fake);
+
+        // Assert
+        assert!(section_shows(cx, window, GO_TO));
+        assert!(shows(cx, window, "RDZRQQPW"));
+        assert!(!present(cx, window, "twitch-open-activate"));
+        assert_eq!(cx.opened_url(), None);
     }
 
     #[gpui::test]
