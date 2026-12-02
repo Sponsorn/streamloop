@@ -16,6 +16,7 @@ use gpui_kit::{
         button::{Button, ButtonCustomVariant, ButtonVariants},
         input::{Input, InputState, TextareaState},
         label::Label,
+        scroll::{Scrollbar, ScrollbarMode},
         select::{Select, SelectDelegate, SelectItem},
         switch::Switch,
     },
@@ -849,6 +850,17 @@ fn reveal_offset(
     };
     let y = (offset.y + delta).clamp(-max_offset.y, px(0.));
     (y != offset.y).then_some(point(offset.x, y))
+}
+
+/// The scrollbar over the right edge of the page column `scroll` tracks, always shown where the theme's
+/// mode would hide it until a scroll. Its parent needs `relative()` and the column's bounds.
+pub fn page_scrollbar(id: &'static str, scroll: &ScrollHandle) -> impl IntoElement {
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .child(Scrollbar::vertical(scroll).mode(ScrollbarMode::Always))
+        .test_support()
 }
 
 /// A scrolling column. When the keyboard moves the focus, it scrolls to the bounds the focused

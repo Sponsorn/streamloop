@@ -21,7 +21,7 @@ use crate::{
     theme::{BORDER, MAX_WIDTH, MUTED, RED, SURFACE, SURFACE_HOVER, TEXT, WHITE},
     update::UpdateFlow,
     webhooks::WebhooksView,
-    widgets::{FollowFocus, Followed, PAGE_LINE_HEIGHT, reveal_on_focus},
+    widgets::{FollowFocus, Followed, PAGE_LINE_HEIGHT, page_scrollbar, reveal_on_focus},
 };
 
 const LOST_TEXT: &str = "Can't reach the server. The dashboard may be out of date.";
@@ -404,7 +404,11 @@ impl Render for DashboardView {
                         .children(panel),
                 ),
             );
-        FollowFocus::new(column, &self.scroll, &self.followed)
+        div()
+            .size_full()
+            .relative()
+            .child(FollowFocus::new(column, &self.scroll, &self.followed))
+            .child(page_scrollbar("dashboard-scrollbar", &self.scroll))
     }
 }
 
@@ -412,11 +416,14 @@ impl Render for DashboardView {
 mod tests {
     use std::{cell::RefCell, rc::Rc};
 
-    use gpui::{AppContext, TestAppContext, WindowOptions};
+    use gpui::{AppContext, TestAppContext, WindowOptions, point};
     use gpui_kit::test::TestWindowExt;
 
     use super::*;
-    use crate::{api::fake::FakeApi, test_support::open_app};
+    use crate::{
+        api::fake::FakeApi,
+        test_support::{answer_polls, config_json, open_app},
+    };
 
     struct Recorder {
         tab: Tab,
@@ -577,6 +584,49 @@ mod tests {
                 "saved Webhooks",
                 "saved Settings"
             ]
+        );
+    }
+
+    #[gpui::test]
+    fn the_dashboard_has_a_scrollbar_that_scrolls_the_page(cx: &mut TestAppContext) {
+        // Arrange
+        let fake = FakeApi::new();
+        answer_polls(&fake);
+        fake.reply("GET", "/api/config", Ok(config_json()));
+        let (app, window) = open_app(cx, fake);
+        let dashboard = app
+            .read_with(cx, |app, _| app.dashboard())
+            .expect("the dashboard shows");
+        let bar = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("tab-webhooks", cx);
+                window.find("dashboard-scrollbar").bounds()
+            })
+            .unwrap();
+        let viewport = cx
+            .update_window(window, |_, window, _| window.viewport_size())
+            .unwrap();
+
+        // Act: click the track near the bottom of the right edge, below the thumb.
+        cx.update_window(window, |_, window, cx| {
+            window.click_at(
+                "dashboard-scrollbar",
+                point(bar.right() - px(4.), bar.bottom() - px(20.)),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        // Assert
+        assert_eq!(
+            bar.size, viewport,
+            "the scrollbar runs along the whole window"
+        );
+        assert!(
+            dashboard.read_with(cx, |d, _| d.scroll_offset()) > px(0.),
+            "clicking the scrollbar scrolled the page"
         );
     }
 

@@ -34,8 +34,8 @@ use crate::{
     },
     widgets::{
         FollowFocus, Followed, PAGE_LINE_HEIGHT, PlaylistRowIds, PlaylistRows, Run, btn,
-        form_group, hint, list_item, put_text, reload_warning, reveal_on_focus, rich,
-        summary_button, text_input, text_of, toggle_row,
+        form_group, hint, list_item, page_scrollbar, put_text, reload_warning, reveal_on_focus,
+        rich, summary_button, text_input, text_of, toggle_row,
     },
 };
 
@@ -1069,6 +1069,11 @@ impl WizardView {
         self.step
     }
 
+    /// How far the column is scrolled down.
+    fn scroll_offset(&self) -> gpui::Pixels {
+        -self.scroll.offset().y
+    }
+
     fn rows(&self) -> Entity<PlaylistRows> {
         self.playlists.clone()
     }
@@ -1264,7 +1269,11 @@ impl Render for WizardView {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .child(div().w_full().flex().justify_center().child(card));
-        FollowFocus::new(column, &self.scroll, &self.followed)
+        div()
+            .size_full()
+            .relative()
+            .child(FollowFocus::new(column, &self.scroll, &self.followed))
+            .child(page_scrollbar("wizard-scrollbar", &self.scroll))
     }
 }
 
@@ -1272,7 +1281,7 @@ impl Render for WizardView {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
-    use gpui::{AnyWindowHandle, ElementId, TestAppContext, px};
+    use gpui::{AnyWindowHandle, ElementId, TestAppContext, point, px};
     use gpui_kit::test::TestWindowExt;
     use serde_json::{Value, json};
 
@@ -2388,6 +2397,47 @@ mod tests {
         ));
         click(cx, window, "wiz-discord-howto");
         assert!(!shows(cx, window, step));
+    }
+
+    #[gpui::test]
+    fn the_wizard_has_a_scrollbar_that_scrolls_the_page(cx: &mut TestAppContext) {
+        // Arrange: twenty playlist rows make the Playlists step taller than the window.
+        let mut config = first_run_config();
+        config["playlists"] = (0..20)
+            .map(|n| json!({ "id": format!("PLlist{n:02}") }))
+            .collect();
+        let (_, window, _, view) = open_wizard(cx, config);
+        next(cx, window);
+        let bar = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("wizard-scrollbar").bounds()
+            })
+            .unwrap();
+        let viewport = cx
+            .update_window(window, |_, window, _| window.viewport_size())
+            .unwrap();
+
+        // Act: click the track near the bottom of the right edge, below the thumb.
+        cx.update_window(window, |_, window, cx| {
+            window.click_at(
+                "wizard-scrollbar",
+                point(bar.right() - px(4.), bar.bottom() - px(20.)),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        // Assert
+        assert_eq!(
+            bar.size, viewport,
+            "the scrollbar runs along the whole window"
+        );
+        assert!(
+            view.read_with(cx, |v, _| v.scroll_offset()) > px(0.),
+            "clicking the scrollbar scrolled the page"
+        );
     }
 
     /// Presses `key` once per stop and checks that each gets the focus and is in view.
