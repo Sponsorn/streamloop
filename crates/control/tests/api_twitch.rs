@@ -37,6 +37,7 @@ fn signed_in_as(rig: &Rig, login: &str) {
         user_id: "42".into(),
         refresh_token_protected: "sealed:R".into(),
         seen_live: true,
+        not_seen_warned: false,
         lapsed: false,
         saved_at: "2026-12-01T10:00:00.000Z".into(),
     };

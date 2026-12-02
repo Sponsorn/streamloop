@@ -459,6 +459,7 @@ async fn a_config_save_keeps_the_twitch_sign_in() {
         user_id: "42".into(),
         refresh_token_protected: streamloop_common::secret::protect("refresh").unwrap(),
         seen_live: true,
+        not_seen_warned: false,
         lapsed: false,
         saved_at: "2026-12-01T10:00:00.000Z".into(),
     };

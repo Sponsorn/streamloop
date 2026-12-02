@@ -14,6 +14,9 @@ pub struct StoredSignIn {
     pub refresh_token_protected: String,
     #[serde(default)]
     pub seen_live: bool,
+    /// The not-seen-live warning went out for this sign-in.
+    #[serde(default)]
+    pub not_seen_warned: bool,
     #[serde(default)]
     pub lapsed: bool,
     /// RFC 3339.

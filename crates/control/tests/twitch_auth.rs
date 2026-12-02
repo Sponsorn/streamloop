@@ -89,6 +89,7 @@ fn stored(login: &str) -> StoredSignIn {
         user_id: "7".into(),
         refresh_token_protected: "sealed:OLD".into(),
         seen_live: true,
+        not_seen_warned: false,
         lapsed: false,
         saved_at: "2026-12-01T10:00:00.000Z".into(),
     }
@@ -1325,7 +1326,7 @@ async fn seen_live_is_saved_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_not_seen_warning_is_given_once() {
+async fn the_not_seen_warning_is_given_once_per_account() {
     // Arrange
     let r = Rig::new(json!({}), None);
     r.sign_in_as("mychannel").await;
@@ -1333,13 +1334,67 @@ async fn the_not_seen_warning_is_given_once() {
     // Act
     let first = r.auth.take_not_seen_warning();
     let second = r.auth.take_not_seen_warning();
-    r.sign_in_as("mychannel").await;
-    let after_a_new_sign_in = r.auth.take_not_seen_warning();
+    r.approve_as("mychannel");
+    r.validate.set(vec![account("mychannel", "43")]);
+    r.auth.connect().await.unwrap();
+    r.pass(10).await;
+    let after_another_account = r.auth.take_not_seen_warning();
 
     // Assert
     assert!(first);
     assert!(!second);
-    assert!(after_a_new_sign_in);
+    assert_eq!(r.stored().unwrap().user_id, "43");
+    assert!(after_another_account);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_not_seen_warning_is_not_given_again_after_a_restart() {
+    // Arrange
+    let r = Rig::new(json!({}), Some(StoredSignIn { seen_live: false, ..stored("mychannel") }));
+    let first = r.auth.take_not_seen_warning();
+
+    // Act
+    let restarted = r.restart();
+    let after_the_restart = restarted.take_not_seen_warning();
+
+    // Assert
+    assert!(first);
+    assert!(r.stored().unwrap().not_seen_warned);
+    assert!(!after_the_restart);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnecting_the_same_account_keeps_what_was_seen() {
+    // Arrange: account 42's sign-in lapsed after it had been seen live and warned about
+    let lapsed = StoredSignIn { user_id: "42".into(), seen_live: true, not_seen_warned: true, lapsed: true, ..stored("mychannel") };
+    let r = Rig::new(json!({}), Some(lapsed));
+
+    // Act
+    r.sign_in_as("mychannel").await;
+
+    // Assert
+    let saved = r.stored().unwrap();
+    assert!(!saved.lapsed);
+    assert!(saved.seen_live);
+    assert!(saved.not_seen_warned);
+    assert!(r.auth.seen_live());
+    assert!(!r.auth.take_not_seen_warning());
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_account_starts_unseen_and_unwarned() {
+    // Arrange: account 7 was seen live and warned about
+    let r = Rig::new(json!({}), Some(StoredSignIn { not_seen_warned: true, ..stored("mychannel") }));
+
+    // Act: account 42 signs in
+    r.sign_in_as("mychannel").await;
+
+    // Assert
+    let saved = r.stored().unwrap();
+    assert_eq!(saved.user_id, "42");
+    assert!(!saved.seen_live);
+    assert!(!saved.not_seen_warned);
+    assert!(!r.auth.seen_live());
 }
 
 #[tokio::test(start_paused = true)]

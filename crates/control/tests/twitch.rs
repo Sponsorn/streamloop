@@ -764,6 +764,7 @@ fn sign_in(helix: &Helix, seen_live: bool, lapsed: bool) -> SignIn {
         user_id: "42".into(),
         refresh_token_protected: "sealed:OLD".into(),
         seen_live,
+        not_seen_warned: false,
         lapsed,
         saved_at: "2026-12-01T10:00:00.000Z".into(),
     };

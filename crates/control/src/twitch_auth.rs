@@ -130,8 +130,6 @@ struct State {
     poll: Option<JoinHandle<()>>,
     /// The stored sign-in's access token, kept in memory only.
     access_token: Option<Token>,
-    /// The not-seen-live warning went out for this sign-in.
-    not_seen_warned: bool,
 }
 
 impl State {
@@ -227,8 +225,7 @@ impl TwitchAuth {
     /// Starts from the file: signed in, lapsed or signed out. A code that was out before a restart is gone.
     pub fn new(deps: AuthDeps) -> Arc<Self> {
         let file = store::load(&deps.file);
-        let state =
-            State { file, flow: Flow::Idle, error: None, generation: 0, poll: None, access_token: None, not_seen_warned: false };
+        let state = State { file, flow: Flow::Idle, error: None, generation: 0, poll: None, access_token: None };
         Arc::new(Self { deps, state: Mutex::new(state), refreshing: tokio::sync::Mutex::new(()), keep_alive: Mutex::new(None) })
     }
 
@@ -280,13 +277,15 @@ impl TwitchAuth {
         }
     }
 
-    /// True once per sign-in in this process.
+    /// True once per stored sign-in. The flag is saved with it, so a restart does not warn again.
     pub fn take_not_seen_warning(&self) -> bool {
         let mut st = self.state.lock().unwrap();
-        if st.working().is_none() || st.not_seen_warned {
+        if !st.working().is_some_and(|s| !s.not_seen_warned) {
             return false;
         }
-        st.not_seen_warned = true;
+        if let Err(e) = self.change_stored(&mut st, |s| s.not_seen_warned = true) {
+            tracing::warn!(error = %e, "StreamLoop could not save that the not-seen-live warning went out");
+        }
         true
     }
 
@@ -472,10 +471,7 @@ impl TwitchAuth {
     fn keep(&self, st: &mut State, approved: &Approved) -> Result<(), String> {
         let kept = self.write_sign_in(st, approved);
         match &kept {
-            Ok(()) => {
-                st.access_token = Some(Token { value: approved.access_token.clone(), expires_at: approved.expires_at });
-                st.not_seen_warned = false;
-            }
+            Ok(()) => st.access_token = Some(Token { value: approved.access_token.clone(), expires_at: approved.expires_at }),
             Err(why) => st.error = Some(why.clone()),
         }
         kept
@@ -485,11 +481,17 @@ impl TwitchAuth {
         let sealed = (self.deps.protect)(&approved.refresh_token)
             .map_err(|e| format!("StreamLoop could not protect the Twitch sign-in: {}", scrub(&e, &[&approved.refresh_token])))?;
         let mut file = st.file.clone();
+        // Reconnecting the same account, after a lapse most often, keeps what the check learned about it.
+        let (seen_live, not_seen_warned) = match &file.channel {
+            Some(old) if old.user_id == approved.user_id => (old.seen_live, old.not_seen_warned),
+            _ => (false, false),
+        };
         file.channel = Some(StoredSignIn {
             login: approved.login.clone(),
             user_id: approved.user_id.clone(),
             refresh_token_protected: sealed,
-            seen_live: false,
+            seen_live,
+            not_seen_warned,
             lapsed: false,
             saved_at: iso(epoch_ms(self.deps.clock.now())),
         });

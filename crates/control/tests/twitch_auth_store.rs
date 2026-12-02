@@ -6,6 +6,7 @@ fn sign_in() -> StoredSignIn {
         user_id: "123".into(),
         refresh_token_protected: "BLOB".into(),
         seen_live: true,
+        not_seen_warned: true,
         lapsed: false,
         saved_at: "2026-12-02T10:00:00Z".into(),
     }
@@ -50,6 +51,23 @@ fn an_unreadable_file_reads_as_no_sign_in() {
 
     // Assert
     assert_eq!(back, AuthFile::default());
+}
+
+#[test]
+fn a_file_from_before_the_warning_flag_loads_unwarned() {
+    // Arrange
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("twitch-auth.json");
+    let older = r#"{"channel":{"login":"streamer","userId":"123","refreshTokenProtected":"BLOB","seenLive":true,"savedAt":"2026-12-02T10:00:00Z"}}"#;
+    std::fs::write(&path, older).unwrap();
+
+    // Act
+    let back = load(&path);
+
+    // Assert
+    let channel = back.channel.expect("the sign-in loads");
+    assert!(channel.seen_live);
+    assert!(!channel.not_seen_warned);
 }
 
 #[test]
