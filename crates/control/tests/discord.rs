@@ -6,9 +6,12 @@ use serde_json::json;
 use streamloop_common::config::ordered::Value as Json;
 use streamloop_common::config::{self, Discord};
 use streamloop_control::clock::TestClock;
-use streamloop_control::discord::{render_template, DiscordNotifier, EmbedField, Level, Notifier};
+use streamloop_control::discord::{render_template, DiscordNotifier, EmbedField, HeldBack, Level, Notifier};
 use streamloop_control::events::{Alert, AlertLevel, DiscordKind};
 use streamloop_control::http::{FakeHttp, Http, HttpError, HttpRequest, HttpResponse};
+
+mod support;
+use support::FlakyNetwork;
 
 const HOOK: &str = "https://discord.com/api/webhooks/test";
 
@@ -379,6 +382,284 @@ async fn a_message_after_a_429_wait_goes_out_as_a_new_batch() {
     assert_eq!(body(&http, 1)["embeds"][0]["description"], "kept");
 }
 
+// Alerts held back while Discord cannot be reached.
+
+const T0: u64 = 1_792_929_600;
+
+fn clock_at_t0() -> Arc<TestClock> {
+    Arc::new(TestClock::new(UNIX_EPOCH + Duration::from_secs(T0)))
+}
+
+fn notifier_on(d: Discord, net: &FlakyNetwork, clock: &Arc<TestClock>, held: &HeldBack) -> Arc<DiscordNotifier> {
+    Arc::new(DiscordNotifier::new_sharing(d, "1.0.0", Arc::new(|| 3_600_000), net.http.clone(), clock.clone(), held.clone()))
+}
+
+/// Moves the notifier's clock and tokio's time on together.
+async fn later(clock: &TestClock, d: Duration) {
+    clock.advance(d);
+    pass(d).await;
+}
+
+fn description(net: &FlakyNetwork, i: usize) -> String {
+    body(&net.http, i)["embeds"][0]["description"].as_str().unwrap().to_string()
+}
+
+/// Discord's time stamp, shown in each reader's own time zone.
+fn stamp(secs: u64) -> String {
+    format!("<t:{secs}:T>")
+}
+
+const TAIL: &str = "See the timeline in StreamLoop.";
+
+#[tokio::test(start_paused = true)]
+async fn alerts_that_could_not_reach_discord_go_out_as_one_summary_once_it_answers() {
+    // Arrange: the box's outage of 1 Dec 2026, a drop and a restart in one batch, then the critical
+    let net = FlakyNetwork::down();
+    let clock = clock_at_t0();
+    let n = notifier_on(hooked(json!({ "rolePing": "123" })), &net, &clock, &HeldBack::default());
+    n.send("Stream stopped unexpectedly", Level::Warn, None).await;
+    later(&clock, Duration::from_secs(2)).await;
+    n.send("Stream restarted", Level::Info, None).await;
+    later(&clock, Duration::from_secs(3)).await;
+    later(&clock, Duration::from_secs(3)).await;
+    n.notify_critical("The encoder has stopped 3 times in a row.").await;
+    let failed = net.posts();
+    // Act
+    net.up();
+    later(&clock, Duration::from_secs(30)).await;
+    // Assert
+    assert_eq!((failed, net.posts()), (2, 3));
+    let b = body(&net.http, 2);
+    let expected = [
+        format!("StreamLoop could not reach Discord from {} to {}, so it held back these alerts:", stamp(T0 + 5), stamp(T0 + 8)),
+        format!("\u{26A0}\u{FE0F} {} Stream stopped unexpectedly", stamp(T0)),
+        format!("\u{2139}\u{FE0F} {} Stream restarted", stamp(T0 + 2)),
+        format!("\u{1F6A8} {} **CRITICAL:** The encoder has stopped 3 times in a row.", stamp(T0 + 8)),
+    ]
+    .join("\n");
+    assert_eq!(b["embeds"][0]["description"], expected);
+    assert_eq!(b["embeds"][0]["title"], "\u{1F6A8} StreamLoop");
+    assert_eq!(b["embeds"][0]["color"], 15_158_332);
+    assert_eq!(b["embeds"][0]["footer"]["text"], "3 events | Uptime: 1h 0m | v1.0.0");
+    assert!(b["embeds"][0].get("fields").is_none());
+    assert_eq!(b["content"], "<@&123>");
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_back_alerts_are_tried_again_after_30_s_1_min_2_min_and_then_every_5_min() {
+    // Arrange
+    let net = FlakyNetwork::down();
+    let clock = clock_at_t0();
+    let n = notifier_on(hooked(json!({})), &net, &clock, &HeldBack::default());
+    n.notify_critical("down").await;
+    // Act
+    let mut posts = Vec::new();
+    for wait in [29, 1, 59, 1, 119, 1, 299, 1, 299, 1] {
+        later(&clock, Duration::from_secs(wait)).await;
+        posts.push(net.posts());
+    }
+    // Assert
+    assert_eq!(posts, [1, 2, 2, 3, 3, 4, 4, 5, 5, 6]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_retries_stop_once_the_held_back_alerts_are_delivered() {
+    // Arrange
+    let net = FlakyNetwork::down();
+    let clock = clock_at_t0();
+    let n = notifier_on(hooked(json!({})), &net, &clock, &HeldBack::default());
+    n.notify_critical("down").await;
+    net.up();
+    later(&clock, Duration::from_secs(30)).await;
+    let delivered = net.posts();
+    // Act
+    later(&clock, Duration::from_secs(3600)).await;
+    // Assert
+    assert_eq!((delivered, net.posts()), (2, 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_alert_after_an_outage_follows_the_summary_of_the_held_back_one() {
+    // Arrange
+    let net = FlakyNetwork::down();
+    let clock = clock_at_t0();
+    let n = notifier_on(hooked(json!({})), &net, &clock, &HeldBack::default());
+    n.notify_critical("first").await;
+    later(&clock, Duration::from_secs(10)).await;
+    net.up();
+    // Act
+    n.notify_critical("second").await;
+    // Assert
+    assert_eq!(net.posts(), 3);
+    let summary = format!("StreamLoop could not reach Discord at {}, so it held back this alert:\n\u{1F6A8} {} **CRITICAL:** first", stamp(T0), stamp(T0));
+    assert_eq!(description(&net, 1), summary);
+    assert_eq!(description(&net, 2), "**CRITICAL:** second");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_alert_discord_refuses_is_not_held_back() {
+    // Arrange
+    let net = FlakyNetwork::answering(400);
+    let clock = clock_at_t0();
+    let n = notifier_on(hooked(json!({})), &net, &clock, &HeldBack::default());
+    n.notify_critical("refused").await;
+    net.up();
+    // Act
+    later(&clock, Duration::from_secs(3600)).await;
+    // Assert
+    assert_eq!(net.posts(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_alert_that_failed_for_a_reason_other_than_the_network_is_not_held_back() {
+    // Arrange
+    let http = Arc::new(FakeHttp::new());
+    let calls = Arc::new(Mutex::new(0));
+    let seen = calls.clone();
+    http.route("https://", move |_| {
+        let mut n = seen.lock().unwrap();
+        *n += 1;
+        if *n == 1 {
+            Err(HttpError::other("builder error"))
+        } else {
+            Ok(HttpResponse::new(200, ""))
+        }
+    });
+    let n = notifier_with(hooked(json!({})), &http);
+    n.notify_critical("not the network").await;
+    // Act
+    pass(Duration::from_secs(3600)).await;
+    // Assert
+    assert_eq!(http.requests().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_alert_discord_answered_with_a_server_error_is_held_back() {
+    // Arrange
+    let net = FlakyNetwork::answering(503);
+    let clock = clock_at_t0();
+    let n = notifier_on(hooked(json!({})), &net, &clock, &HeldBack::default());
+    n.notify_critical("discord is down").await;
+    net.up();
+    // Act
+    later(&clock, Duration::from_secs(30)).await;
+    // Assert
+    assert_eq!(net.posts(), 2);
+    assert!(description(&net, 1).ends_with("**CRITICAL:** discord is down"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_alert_whose_post_timed_out_is_held_back() {
+    // Arrange
+    let net = FlakyNetwork::down();
+    net.time_out();
+    let clock = clock_at_t0();
+    let n = notifier_on(hooked(json!({})), &net, &clock, &HeldBack::default());
+    n.notify_critical("timed out").await;
+    net.up();
+    // Act
+    later(&clock, Duration::from_secs(30)).await;
+    // Assert
+    assert_eq!(net.posts(), 2);
+    assert!(description(&net, 1).ends_with("**CRITICAL:** timed out"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn holds_back_the_first_25_alerts_and_counts_the_rest() {
+    // Arrange
+    let net = FlakyNetwork::down();
+    let clock = clock_at_t0();
+    let n = notifier_on(hooked(json!({})), &net, &clock, &HeldBack::default());
+    for i in 1..=30 {
+        n.notify_critical(&format!("alert #{i:02}")).await;
+    }
+    net.up();
+    // Act
+    later(&clock, Duration::from_secs(30)).await;
+    // Assert
+    let last = net.posts() - 1;
+    let d = description(&net, last);
+    assert!(d.contains("alert #25") && !d.contains("alert #26"), "{d}");
+    assert!(d.ends_with(&format!("\n\u{2026}and 5 more. {TAIL}")), "{d}");
+    assert!(body(&net.http, last)["embeds"][0]["footer"]["text"].as_str().unwrap().starts_with("30 events |"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_summary_stays_within_discords_4096_characters_and_counts_what_did_not_fit() {
+    // Arrange
+    let net = FlakyNetwork::down();
+    let clock = clock_at_t0();
+    let n = notifier_on(hooked(json!({})), &net, &clock, &HeldBack::default());
+    for i in 1..=20 {
+        n.notify_critical(&format!("alert #{i:02} {}", "x".repeat(400))).await;
+    }
+    net.up();
+    // Act
+    later(&clock, Duration::from_secs(30)).await;
+    // Assert
+    let d = description(&net, net.posts() - 1);
+    let shown = d.matches("alert #").count();
+    assert!(shown > 0 && shown < 20, "{shown} shown");
+    assert!(d.encode_utf16().count() <= 4096, "{} long", d.encode_utf16().count());
+    assert!(d.ends_with(&format!("\u{2026}and {} more. {TAIL}", 20 - shown)), "{d}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_back_alerts_survive_a_settings_save() {
+    // Arrange
+    let held = HeldBack::default();
+    let net = FlakyNetwork::down();
+    let clock = clock_at_t0();
+    let before = notifier_on(hooked(json!({})), &net, &clock, &held);
+    before.notify_critical("before the save").await;
+    // Act
+    let after = notifier_on(hooked(json!({ "webhookUrl": "https://discord.com/api/webhooks/saved" })), &net, &clock, &held);
+    drop(before);
+    net.up();
+    later(&clock, Duration::from_secs(30)).await;
+    // Assert
+    assert_eq!(net.posts(), 2);
+    assert_eq!(net.http.requests()[1].url, "https://discord.com/api/webhooks/saved");
+    assert!(description(&net, 1).ends_with("**CRITICAL:** before the save"));
+    drop(after);
+}
+
+#[tokio::test(start_paused = true)]
+async fn turning_discord_off_drops_the_held_back_alerts() {
+    // Arrange
+    let held = HeldBack::default();
+    let net = FlakyNetwork::down();
+    let clock = clock_at_t0();
+    let before = notifier_on(hooked(json!({})), &net, &clock, &held);
+    before.notify_critical("held").await;
+    let off = notifier_on(discord(json!({})), &net, &clock, &held);
+    drop(before);
+    net.up();
+    later(&clock, Duration::from_secs(30)).await;
+    let on_again = notifier_on(hooked(json!({})), &net, &clock, &held);
+    drop(off);
+    // Act
+    on_again.notify_critical("after").await;
+    // Assert
+    assert_eq!(net.posts(), 2);
+    assert_eq!(description(&net, 1), "**CRITICAL:** after");
+}
+
+#[tokio::test(start_paused = true)]
+async fn flush_sends_the_held_back_alerts_at_once() {
+    // Arrange
+    let net = FlakyNetwork::down();
+    let clock = clock_at_t0();
+    let n = notifier_on(hooked(json!({})), &net, &clock, &HeldBack::default());
+    n.notify_critical("before the exit").await;
+    net.up();
+    // Act
+    n.flush().await;
+    // Assert
+    assert_eq!(net.posts(), 2);
+    assert!(description(&net, 1).ends_with("**CRITICAL:** before the exit"));
+}
+
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<u8>>>);
 
@@ -442,7 +723,7 @@ async fn the_webhook_url_never_reaches_a_log_line() {
     assert!(!logged.contains("SECRETTOKEN") && !logged.contains("discord.example"));
 }
 
-// ---------------------------------------------------------------- the recorded Node cases
+// The recorded Node cases.
 
 fn discord_kind(name: &str) -> DiscordKind {
     [

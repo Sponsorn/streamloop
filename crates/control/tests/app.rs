@@ -17,7 +17,7 @@ use streamloop_common::time::local_date;
 use streamloop_common::version::VERSION;
 use streamloop_control::app::{self, opens_window, App, EnvVars, ExitSwitch, Wiring, QUIT_LINE};
 use streamloop_control::clock::SystemClock;
-use streamloop_control::http::FakeHttp;
+use streamloop_control::http::{FakeHttp, HttpError};
 use streamloop_control::landing::LandedRecord;
 use streamloop_control::launcher::{SpawnHandle, Spawner, StartKind};
 use streamloop_control::autostart_store::AutostartStore;
@@ -443,6 +443,32 @@ async fn saving_config_rebuilds_discord_and_twitch_but_keeps_the_restart_clock()
     let hooks: Vec<String> = rig.http.requests().iter().map(|r| r.url.clone()).collect();
     assert!(hooks.iter().any(|u| u == NEW_HOOK), "the window's critical goes to the new webhook: {hooks:?}");
     assert!(!hooks.iter().any(|u| u == OLD_HOOK), "nothing goes to the old webhook: {hooks:?}");
+    drop(app);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alert_held_back_before_a_config_save_goes_out_through_the_new_notifier() {
+    // Arrange: the old webhook cannot be reached when the window's critical tries it
+    let rig = Rig::new("PLrealplaylist001");
+    rig.http.route(OLD_HOOK, |_| Err(HttpError::connect("ECONNECT", "connection failed")));
+    let app = rig.start().await;
+    app.twitch().handle_frozen().await;
+    app.twitch().handle_frozen().await;
+    rig.wait_until("the critical is tried", || !rig.discord_posts().is_empty()).await;
+    let to_new_hook = || -> Vec<String> {
+        rig.http.requests().iter().filter(|r| r.url == NEW_HOOK).map(|r| String::from_utf8_lossy(r.body.as_deref().unwrap_or_default()).into_owned()).collect()
+    };
+
+    // Act
+    let saved = rig.post("/api/config", json!({ "discord": { "webhookUrl": NEW_HOOK } })).await;
+    rig.post("/api/discord/test", json!({})).await;
+    rig.wait_for(Duration::from_secs(10), "the test notification goes out", || to_new_hook().len() >= 2).await;
+
+    // Assert
+    assert_eq!(saved.status(), 200);
+    let posts = to_new_hook();
+    assert!(posts[0].contains("held back") && posts[0].contains("frozen picture"), "{}", posts[0]);
+    assert!(posts[1].contains("Test notification"), "{}", posts[1]);
     drop(app);
 }
 

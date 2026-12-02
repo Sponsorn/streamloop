@@ -1,8 +1,9 @@
-//! The Discord webhook notifier: templates, the 5 s batch window, criticals sent at once, the 429 wait.
+//! The Discord webhook notifier: templates, the 5 s batch window, criticals sent at once, the 429 wait, and the
+//! alerts held back while Discord cannot be reached, sent as one summary once it answers.
 //! The webhook URL is a secret, so nothing here puts it in a log line or an error message.
 
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use streamloop_common::config::ordered::Value as Json;
@@ -21,6 +22,12 @@ const BATCH_WINDOW: Duration = Duration::from_secs(5);
 const RATE_LIMIT_DEFAULT_WAIT: Duration = Duration::from_secs(10);
 const RATE_LIMIT_MAX_WAIT: Duration = Duration::from_secs(30);
 const POST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Held-back alerts the summary keeps; later ones are only counted.
+const HELD_MAX: usize = 25;
+/// Discord's limit on an embed's description, counted in UTF-16 units, never fewer than Discord's own count.
+const DESCRIPTION_MAX: usize = 4096;
+/// The waits between tries of the held-back summary; the last one repeats.
+const HELD_RETRY: [Duration; 4] = [Duration::from_secs(30), Duration::from_secs(60), Duration::from_secs(120), Duration::from_secs(300)];
 
 const COLOR_INFO: f64 = 3_447_003.0;
 const COLOR_WARN: f64 = 16_776_960.0;
@@ -41,7 +48,7 @@ pub trait Notifier: Send + Sync {
     async fn notify_twitch_mismatch(&self, channel: &str);
     async fn notify_twitch_restart(&self, channel: &str);
     async fn send(&self, content: &str, level: Level, fields: Option<Vec<EmbedField>>);
-    /// Sends whatever is batched now and waits for the post to finish.
+    /// Sends the held-back summary, if any, and whatever is batched now, and waits for the posts to finish.
     async fn flush(&self);
 }
 
@@ -139,6 +146,14 @@ fn priority(l: Level) -> u8 {
         Level::Info => 0,
         Level::Warn => 1,
         Level::Error => 2,
+    }
+}
+
+fn higher(a: Level, b: Level) -> Level {
+    if priority(b) > priority(a) {
+        b
+    } else {
+        a
     }
 }
 
@@ -250,6 +265,8 @@ struct Queued {
     content: String,
     level: Level,
     fields: Option<Vec<EmbedField>>,
+    /// When it was queued, the time the summary shows for a held-back alert.
+    at_ms: u64,
 }
 
 #[derive(Default)]
@@ -267,12 +284,62 @@ struct Inner {
     http: Arc<dyn Http>,
     clock: Arc<dyn Clock>,
     batch: Mutex<Batch>,
-    /// Held across a post and its 429 wait, so `flush` waits for a send already under way.
+    /// Held across a post and its 429 wait, so `flush` waits for a send already under way. Every change to the
+    /// held-back alerts happens under it too.
     sending: tokio::sync::Mutex<()>,
+    held: HeldBack,
 }
 
 pub struct DiscordNotifier {
     inner: Arc<Inner>,
+}
+
+/// Alerts whose post got no answer, kept in memory for one summary once Discord answers.
+/// A config save's new notifier takes over the same store.
+#[derive(Clone, Default)]
+pub struct HeldBack(Arc<Mutex<Held>>);
+
+#[derive(Default)]
+struct Held {
+    alerts: Vec<Queued>,
+    /// Alerts past `HELD_MAX`: counted, not kept.
+    more: usize,
+    /// The highest level held, the counted alerts included.
+    highest: Option<Level>,
+    first_failed_ms: u64,
+    last_failed_ms: u64,
+    /// The newest notifier on this store, which the retries post through.
+    owner: Weak<Inner>,
+    retrying: bool,
+}
+
+impl Held {
+    fn is_empty(&self) -> bool {
+        self.alerts.is_empty() && self.more == 0
+    }
+
+    fn clear(&mut self) {
+        self.alerts.clear();
+        self.more = 0;
+        self.highest = None;
+    }
+}
+
+impl HeldBack {
+    fn lock(&self) -> MutexGuard<'_, Held> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Posted {
+    Delivered,
+    /// No answer (no connection, a timeout) or Discord's own server error: worth trying again.
+    Unavailable,
+    /// A 429, after its wait.
+    RateLimited,
+    /// Discord refused it, or the request failed another way: the same post would fail again.
+    Refused,
 }
 
 impl DiscordNotifier {
@@ -283,9 +350,82 @@ impl DiscordNotifier {
         http: Arc<dyn Http>,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        let inner = Inner { discord, version: version.into(), uptime_ms, http, clock, batch: Mutex::new(Batch::default()), sending: tokio::sync::Mutex::new(()) };
-        Self { inner: Arc::new(inner) }
+        Self::new_sharing(discord, version, uptime_ms, http, clock, HeldBack::default())
     }
+
+    /// A notifier on `held`, which it takes over from the one before it.
+    pub fn new_sharing(
+        discord: Discord,
+        version: &str,
+        uptime_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+        http: Arc<dyn Http>,
+        clock: Arc<dyn Clock>,
+        held: HeldBack,
+    ) -> Self {
+        let inner = Arc::new(Inner {
+            discord,
+            version: version.into(),
+            uptime_ms,
+            http,
+            clock,
+            batch: Mutex::new(Batch::default()),
+            sending: tokio::sync::Mutex::new(()),
+            held: held.clone(),
+        });
+        held.lock().owner = Arc::downgrade(&inner);
+        Self { inner }
+    }
+}
+
+/// Retries the held-back summary through the store's newest notifier until nothing is held.
+async fn retry_held(held: HeldBack) {
+    for step in 0.. {
+        tokio::time::sleep(HELD_RETRY[step.min(HELD_RETRY.len() - 1)]).await;
+        let owner = held.lock().owner.upgrade();
+        if let Some(owner) = owner {
+            let _sending = owner.sending.lock().await;
+            owner.send_now(Vec::new()).await;
+        }
+        let mut h = held.lock();
+        if h.is_empty() || h.owner.strong_count() == 0 {
+            h.retrying = false;
+            return;
+        }
+    }
+}
+
+fn stamp(ms: u64) -> String {
+    format!("<t:{}:T>", ms / 1000)
+}
+
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+fn cut_line(n: usize) -> String {
+    format!("\n\u{2026}and {n} more. See the timeline in StreamLoop.")
+}
+
+/// One line per alert with its time, cut to Discord's limit, and a last line counting what was cut.
+fn summary_text(alerts: &[Queued], total: usize, first_ms: u64, last_ms: u64) -> String {
+    let when = if first_ms / 1000 == last_ms / 1000 { format!("at {}", stamp(first_ms)) } else { format!("from {} to {}", stamp(first_ms), stamp(last_ms)) };
+    let what = if total == 1 { "this alert" } else { "these alerts" };
+    let mut text = format!("StreamLoop could not reach Discord {when}, so it held back {what}:");
+    let mut shown = 0;
+    for a in alerts {
+        let line = format!("\n{} {} {}", emoji(a.level), stamp(a.at_ms), a.content);
+        let after = total - shown - 1;
+        let room = if after > 0 { utf16_len(&cut_line(after)) } else { 0 };
+        if utf16_len(&text) + utf16_len(&line) + room > DESCRIPTION_MAX {
+            break;
+        }
+        text.push_str(&line);
+        shown += 1;
+    }
+    if shown < total {
+        text.push_str(&cut_line(total - shown));
+    }
+    text
 }
 
 impl Inner {
@@ -304,14 +444,13 @@ impl Inner {
         }
     }
 
-    /// The webhook body in Node's key order.
+    fn now_ms(&self) -> u64 {
+        self.clock.now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+    }
+
+    /// The webhook body of a batch.
     fn body(&self, messages: &[Queued]) -> Json {
-        let highest = messages.iter().map(|m| m.level).fold(Level::Info, |max, l| if priority(l) > priority(max) { l } else { max });
-        let color = match highest {
-            Level::Info => COLOR_INFO,
-            Level::Warn => COLOR_WARN,
-            Level::Error => COLOR_ERROR,
-        };
+        let highest = messages.iter().map(|m| m.level).fold(Level::Info, higher);
         let batched = messages.len() > 1;
         let description = messages
             .iter()
@@ -319,16 +458,32 @@ impl Inner {
             .collect::<Vec<_>>()
             .join("\n\n");
         let footer_extra = batched.then(|| format!("{} events", messages.len()));
-        let now_ms = self.clock.now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let fields = messages.first().filter(|_| !batched).and_then(|m| m.fields.as_ref());
+        self.embed_body(highest, description, footer_extra, fields)
+    }
 
+    /// The webhook body of the held-back summary.
+    fn summary_body(&self, alerts: &[Queued], more: usize, highest: Level, first_ms: u64, last_ms: u64) -> Json {
+        let total = alerts.len() + more;
+        let footer_extra = (total > 1).then(|| format!("{total} events"));
+        self.embed_body(highest, summary_text(alerts, total, first_ms, last_ms), footer_extra, None)
+    }
+
+    /// The webhook body in Node's key order.
+    fn embed_body(&self, highest: Level, description: String, footer_extra: Option<String>, fields: Option<&Vec<EmbedField>>) -> Json {
+        let color = match highest {
+            Level::Info => COLOR_INFO,
+            Level::Warn => COLOR_WARN,
+            Level::Error => COLOR_ERROR,
+        };
         let mut embed = vec![
             ("title".to_string(), Json::String(format!("{} StreamLoop", emoji(highest)))),
             ("description".into(), Json::String(description)),
             ("color".into(), Json::Number(color)),
-            ("timestamp".into(), Json::String(iso(now_ms))),
+            ("timestamp".into(), Json::String(iso(self.now_ms()))),
             ("footer".into(), Json::Object(vec![("text".into(), Json::String(self.footer_text(footer_extra)))])),
         ];
-        if let Some(fields) = messages.first().filter(|_| !batched).and_then(|m| m.fields.as_ref()) {
+        if let Some(fields) = fields {
             embed.push(("fields".into(), Json::Array(fields.iter().map(field_json).collect())));
         }
 
@@ -345,6 +500,40 @@ impl Inner {
         Json::Object(body)
     }
 
+    async fn post(&self, body: Json) -> Posted {
+        let req = HttpRequest {
+            method: "POST".into(),
+            url: self.discord.webhook_url.clone(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: Some(body.to_compact().into_bytes()),
+            timeout: Some(POST_TIMEOUT),
+        };
+        match self.http.send(req).await {
+            Ok(res) if res.status == 429 => {
+                let wait = retry_wait(res.header("retry-after"));
+                tracing::warn!(retry_after_ms = wait.as_millis() as u64, "Discord rate limited, waiting");
+                tokio::time::sleep(wait).await;
+                Posted::RateLimited
+            }
+            Ok(res) if (200..300).contains(&res.status) => Posted::Delivered,
+            Ok(res) => {
+                tracing::error!(status = res.status, "Discord webhook failed");
+                if res.status >= 500 {
+                    Posted::Unavailable
+                } else {
+                    Posted::Refused
+                }
+            }
+            Err(e) => {
+                tracing::error!(cause = failure_kind(&e), "Discord webhook error");
+                match e.kind {
+                    HttpErrorKind::Timeout | HttpErrorKind::Connect { .. } => Posted::Unavailable,
+                    HttpErrorKind::Other => Posted::Refused,
+                }
+            }
+        }
+    }
+
     async fn flush(&self) {
         let _sending = self.sending.lock().await;
         let messages = {
@@ -353,25 +542,79 @@ impl Inner {
             b.timer_armed = false;
             std::mem::take(&mut b.queue)
         };
+        self.send_now(messages).await;
+    }
+
+    /// The held-back summary first, then `messages`, which are held untried while the summary fails. Called under `sending`.
+    async fn send_now(&self, messages: Vec<Queued>) {
+        if !self.enabled() {
+            self.held.lock().clear();
+            return;
+        }
+        let holding = !self.held.lock().is_empty();
+        if holding && !self.deliver_held().await {
+            self.hold(messages);
+            return;
+        }
         if messages.is_empty() {
             return;
         }
-        let req = HttpRequest {
-            method: "POST".into(),
-            url: self.discord.webhook_url.clone(),
-            headers: vec![("Content-Type".into(), "application/json".into())],
-            body: Some(self.body(&messages).to_compact().into_bytes()),
-            timeout: Some(POST_TIMEOUT),
+        if self.post(self.body(&messages)).await == Posted::Unavailable {
+            self.hold(messages);
+        }
+    }
+
+    /// Posts the held-back summary. False when the alerts are still held: Discord did not answer, or rate limited it.
+    async fn deliver_held(&self) -> bool {
+        let (alerts, more, highest, first_ms, last_ms) = {
+            let mut h = self.held.lock();
+            (std::mem::take(&mut h.alerts), h.more, h.highest.unwrap_or(Level::Info), h.first_failed_ms, h.last_failed_ms)
         };
-        match self.http.send(req).await {
-            Ok(res) if res.status == 429 => {
-                let wait = retry_wait(res.header("retry-after"));
-                tracing::warn!(retry_after_ms = wait.as_millis() as u64, "Discord rate limited, waiting");
-                tokio::time::sleep(wait).await;
+        let posted = self.post(self.summary_body(&alerts, more, highest, first_ms, last_ms)).await;
+        let count = alerts.len() + more;
+        let mut h = self.held.lock();
+        match posted {
+            Posted::Delivered | Posted::Refused => {
+                if posted == Posted::Delivered {
+                    tracing::info!(alerts = count, "Sent the Discord alerts held back while Discord could not be reached");
+                } else {
+                    tracing::warn!(alerts = count, "Discord refused the held-back alerts, so they are dropped");
+                }
+                h.clear();
+                true
             }
-            Ok(res) if !(200..300).contains(&res.status) => tracing::error!(status = res.status, "Discord webhook failed"),
-            Ok(_) => {}
-            Err(e) => tracing::error!(cause = failure_kind(&e), "Discord webhook error"),
+            Posted::Unavailable | Posted::RateLimited => {
+                h.alerts = alerts;
+                if posted == Posted::Unavailable {
+                    h.last_failed_ms = self.now_ms();
+                }
+                false
+            }
+        }
+    }
+
+    /// Keeps `messages` for the summary, and starts the retries unless they run already.
+    fn hold(&self, messages: Vec<Queued>) {
+        if messages.is_empty() {
+            return;
+        }
+        let now = self.now_ms();
+        let mut h = self.held.lock();
+        if h.is_empty() {
+            h.first_failed_ms = now;
+        }
+        h.last_failed_ms = now;
+        for m in messages {
+            h.highest = Some(h.highest.map_or(m.level, |l| higher(l, m.level)));
+            if h.alerts.len() < HELD_MAX {
+                h.alerts.push(m);
+            } else {
+                h.more += 1;
+            }
+        }
+        if !h.retrying {
+            h.retrying = true;
+            tokio::spawn(retry_held(self.held.clone()));
         }
     }
 
@@ -381,7 +624,7 @@ impl Inner {
         }
         let arm = {
             let mut b = self.batch.lock().unwrap();
-            b.queue.push(Queued { content: content.into(), level, fields });
+            b.queue.push(Queued { content: content.into(), level, fields, at_ms: self.now_ms() });
             if level == Level::Error || b.timer_armed {
                 None
             } else {
