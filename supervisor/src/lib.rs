@@ -1508,25 +1508,43 @@ impl Ctl {
     /// A video whose download or size lookup failed is tried again later, sooner as its turn comes; until then it
     /// plays from its URL if it airs. Returns the wait in seconds.
     fn retry_download_later(&mut self, index: usize) -> u64 {
-        let (view, pos, _) = self.view();
+        let (view, pos, _) = self.cache_view();
         let durations: Vec<Option<f64>> = self.videos.iter().map(|v| v.entry.duration).collect();
         let wait = rules::download_retry_s(rules::until_needed_s(view, pos, index, &durations));
         self.videos[index].dl_retry_at = Some(Instant::now() + Duration::from_secs(wait));
         wait
     }
 
-    /// What the look-ahead walks over: each video's size (on disk, else as looked up), whether it is
-    /// on disk, whether it is stepped over (skipped or failed), and the budget in bytes.
+    /// What the look-ahead walks over: each video's size (on disk, else as looked up, else estimated once a
+    /// lookup gave none), whether it is on disk, whether it is stepped over, and the budget in bytes.
     fn look_ahead_inputs(&self) -> (Vec<Option<u64>>, Vec<bool>, Vec<bool>, u64) {
-        let sizes = self.videos.iter().map(|v| if v.on_disk { Some(v.disk_bytes) } else { v.bytes }).collect();
+        let files: Vec<(u64, Option<f64>)> = self.videos.iter().filter(|v| v.on_disk).map(|v| (v.disk_bytes, v.entry.duration)).collect();
+        let size = |v: &Video| match (v.on_disk, v.bytes) {
+            (true, _) => Some(v.disk_bytes),
+            (false, Some(b)) => Some(b),
+            (false, None) => v.looked_up.then(|| rules::estimated_bytes(v.entry.duration, &files)).flatten(),
+        };
+        let sizes = self.videos.iter().map(size).collect();
         let on_disk = self.videos.iter().map(|v| v.on_disk).collect();
         let stepped = self.videos.iter().map(|v| v.skipped || v.dl_failed).collect();
         (sizes, on_disk, stepped, self.settings.cache_budget_mb * 1_048_576)
     }
 
+    /// Where the look-ahead starts: the video on air, or while a slate airs, the video it leads into, since
+    /// the cold-start slate carries index 0.
+    fn cache_view(&self) -> (usize, f64, Source) {
+        let (i, pos, source) = self.view();
+        if source != Source::Slate {
+            return (i, pos, source);
+        }
+        let next = self.live.as_ref().filter(|f| !f.filler).map(|f| (f.index, f.start_pos)).or(self.target.as_ref().map(|t| (t.index, t.pos)));
+        let (i, pos) = next.unwrap_or((i, pos));
+        (i, pos, source)
+    }
+
     fn window(&self) -> Vec<usize> {
         let (sizes, on_disk, stepped, budget) = self.look_ahead_inputs();
-        rules::window(self.view().0, &sizes, &on_disk, &stepped, budget)
+        rules::window(self.cache_view().0, &sizes, &on_disk, &stepped, budget)
     }
 
     /// The video on air from its URL, or about to be: downloaded first and never deleted.
@@ -1569,7 +1587,7 @@ impl Ctl {
             }
         }
         let win = self.window();
-        let view = self.view().0;
+        let view = self.cache_view().0;
         let fed = self.live.as_ref().filter(|f| !f.filler).map(|f| f.index);
         let url_fed = self.live.as_ref().filter(|f| f.source == Source::Url && !f.filler).map(|f| f.index);
         let target = self.target.as_ref().map(|t| t.index);
@@ -2367,7 +2385,7 @@ impl Ctl {
         if self.videos.is_empty() {
             return report;
         }
-        let (view, pos, source) = self.view();
+        let (view, pos, source) = self.cache_view();
         let rows = rules::look_ahead(view, &sizes, &on_disk, &stepped, budget);
         let durations: Vec<Option<f64>> = self.videos.iter().map(|v| v.entry.duration).collect();
         let downloading = self.downloading.as_ref().map(|d| d.0);
@@ -5307,6 +5325,47 @@ mod tests {
 
         assert!(ctl.file_of(2).exists() && ctl.file_of(3).exists());
         assert!(ctl.deletions.is_empty(), "{:?}", ctl.deletions.iter().map(|d| (&d.id, d.reason)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_video_youtube_gives_no_size_for_is_not_downloaded_when_its_estimate_does_not_fit() {
+        // a, b and c (10 MiB for 100 s each) fill 30 of the 35 MB budget; d's lookup gave no size, as for HLS.
+        let mut ctl = test_ctl("estimate-no-room", &["a", "b", "c", "d", "e"]);
+        ctl.settings.cache_budget_mb = 35;
+        std::fs::create_dir_all(&ctl.cache).unwrap();
+        for i in [0, 1, 2] {
+            std::fs::write(ctl.file_of(i), [0u8; 8]).unwrap();
+            (ctl.videos[i].on_disk, ctl.videos[i].disk_bytes) = (true, MB10);
+        }
+        ctl.videos[3].looked_up = true;
+        on_air(&mut ctl, 0, 0.0);
+
+        ctl.cache_work();
+
+        assert_eq!(ctl.downloading.as_ref().map(|d| d.0), None);
+        assert_eq!(states(&ctl.cache_report())[3], ("d".to_string(), "waiting-for-room".to_string()));
+    }
+
+    #[test]
+    fn a_resume_from_a_cached_file_keeps_the_files_ahead_of_it_while_the_slate_airs() {
+        // The cold-start slate (index 0) is still on air; e resumes from its file, f and g are cached behind it.
+        let mut ctl = test_ctl("resume-keeps-ahead", &["a", "b", "c", "d", "e", "f", "g"]);
+        ctl.settings.cache_budget_mb = 45;
+        std::fs::create_dir_all(&ctl.cache).unwrap();
+        for i in [4, 5, 6] {
+            std::fs::write(ctl.file_of(i), [0u8; 8]).unwrap();
+            let v = &mut ctl.videos[i];
+            (v.on_disk, v.disk_bytes, v.bytes) = (true, MB10, Some(MB10));
+        }
+        let resumed_at = BASE + ticks(20.0);
+        ctl.seams = vec![Seam { offset: BASE, index: 0, source: Source::Slate, start_pos: 0.0 }, Seam { offset: resumed_at, index: 4, source: Source::File, start_pos: 30.0 }];
+        ctl.live = Some(Feeder { seq: 1, child: Arc::new(Mutex::new(exited_child())), index: 4, source: Source::File, start_pos: 30.0, offset: resumed_at, started: Instant::now(), filler: false, expire: None });
+
+        ctl.cache_work();
+
+        assert!(ctl.file_of(5).exists() && ctl.file_of(6).exists());
+        assert!(ctl.deletions.is_empty(), "{:?}", ctl.deletions.iter().map(|d| (&d.id, d.reason)).collect::<Vec<_>>());
+        assert_eq!(ctl.window().first(), Some(&4));
     }
 
     #[test]

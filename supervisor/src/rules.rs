@@ -519,6 +519,13 @@ pub fn look_ahead(view: usize, sizes: &[Option<u64>], on_disk: &[bool], stepped:
     out
 }
 
+/// The size of a video YouTube gives none for (HLS): its duration at the rate of the fastest-filling file
+/// on disk, so the look-ahead errs high. `files` are (bytes, duration) of the files on disk.
+pub fn estimated_bytes(duration: Option<f64>, files: &[(u64, Option<f64>)]) -> Option<u64> {
+    let rate = files.iter().filter_map(|&(bytes, d)| d.filter(|d| *d > 0.0).map(|d| bytes as f64 / d)).reduce(f64::max)?;
+    duration.filter(|d| *d > 0.0).map(|d| (rate * d).ceil() as u64)
+}
+
 /// Videos worth having on disk: the look-ahead's `Window` entries.
 pub fn window(view: usize, sizes: &[Option<u64>], on_disk: &[bool], skipped: &[bool], budget: u64) -> Vec<usize> {
     look_ahead(view, sizes, on_disk, skipped, budget).into_iter().filter(|r| r.1 == Ahead::Window).map(|r| r.0).collect()
@@ -1205,6 +1212,22 @@ mod tests {
         let rows = look_ahead(0, &[None, Some(10), Some(10)], &[false, true, true], &[false; 3], 100);
 
         assert_eq!(rows, [(0, Ahead::Window), (1, Ahead::Window)]);
+    }
+
+    #[test]
+    fn an_unknown_size_is_estimated_from_the_file_on_disk_that_fills_fastest() {
+        // 300 bytes and 500 bytes for 100 s each, and one file of unknown length: 5 bytes a second.
+        let files = [(300, Some(100.0)), (500, Some(100.0)), (900, None)];
+
+        assert_eq!(estimated_bytes(Some(60.0), &files), Some(300));
+    }
+
+    #[test]
+    fn there_is_no_estimate_without_a_duration_or_a_file_of_known_length() {
+        let files = [(500, Some(100.0))];
+
+        assert_eq!(estimated_bytes(None, &files), None);
+        assert_eq!(estimated_bytes(Some(60.0), &[(900, None), (5, Some(0.0))]), None);
     }
 
     #[test]
