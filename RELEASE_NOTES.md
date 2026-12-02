@@ -1,3 +1,21 @@
+## v3.2.1
+
+A prerelease for trial, not marked latest. 3.1.x and 3.2.0 installs get it through the update in the app, at the next planned break or with Update Now. No full ZIP is needed: the update installs the new `streamloop.exe`. The token server fix from 3.2.0 still arrives only with the full ZIP. 3.0 installs move to it with the full ZIP by hand, as described for 3.1.0.
+
+- **Videos are no longer downloaded twice.** YouTube gives no size for web_embedded's 1080p format, so StreamLoop counted such a video as taking no room in the cache. It downloaded the video, deleted it the moment it finished because it did not fit, and downloaded it again once there was room. On the box that came to 11 videos, about 118 GB, in three days. A video YouTube gives no size for now counts at its length times the rate of the fastest-filling file in the cache, so it waits until there is room.
+- **A restart no longer throws away cached videos.** While the slate aired at a start, the cache counted from the first video of the list instead of the one StreamLoop resumed, and deleted the files cached after it. At 3.2.0's own start that was three videos, 25 GB, downloaded again within hours. The cache now counts from the resumed video.
+- **A missing format now says why.** When downloads fail with yt-dlp's "Requested format is not available", the timeline and Discord say why in plain words and what fixes it. When YouTube ships a new player that yt-dlp cannot read yet, for example, the message says a yt-dlp update fixes it.
+- **Discord gets the alerts it missed.** When StreamLoop cannot reach Discord (no connection, a timeout or a Discord server error), it keeps the alerts and sends them as one summary once Discord answers, each with the time it happened. Before, those alerts were lost. They are kept in memory, so a restart of StreamLoop in the meantime drops them.
+- **Discord reports the restart that brought the stream back.** A stream restart reaches Discord only once the restarted encoder has stayed up for 30 seconds. Before, a restart that failed again within seconds was reported as a success, and the restart that brought the stream back was never reported.
+- **The window has a scrollbar.** The dashboard and the first-run wizard show one at all times.
+- **Settings, Playback and Webhooks save from a bar at the bottom of the window.** Discard sits beside Save, and a dot on the tab marks unsaved changes.
+- **The update banner stays at the top while the page scrolls.** Later hides an update until a newer version comes out. Update Now in Settings now looks like the buttons beside it.
+- **A playlist switch shows that it is loading.** Picking another playlist on Monitor clears the old list and shows a spinner above the table until the new one has loaded.
+- **The tray icon shows how long the stream has been on air.** Its tooltip reads, for example, "StreamLoop: Live" and "On air for 31h 12m".
+- **The wizard's Discord steps match how Discord makes a webhook today.** Its Check step's buttons sit in the same order as elsewhere: Run checks again, then Use these settings on the right.
+
+---
+
 ## v3.2.0
 
 A prerelease for trial, not marked latest. 3.1.x installs get it through the update in the app, at the next planned break or with Update Now. `START.bat` has not changed, so the update works without the full ZIP, but one fix in the token server arrives only with it (see the last point). 3.0 installs move to it with the full ZIP by hand, as described for 3.1.0.
