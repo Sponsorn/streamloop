@@ -344,7 +344,10 @@
         "message": "Encoder stopped (x); restarting in 5s"
       },
       {
-        "message": "Encoder restarted (restart 20)",
+        "message": "Encoder restarted (restart 20)"
+      },
+      {
+        "message": "",
         "discord": {
           "kind": "streamRestart",
           "vars": {
@@ -397,12 +400,13 @@
         "restarts": 4
       },
       {
-        "ts": "2026-10-25T10:00:00Z",
+        "ts": "2026-10-25T10:00:31Z",
         "level": "warn",
         "kind": "encoder-exit",
         "why": "x",
         "failures": 1,
-        "restartInS": 1
+        "restartInS": 1,
+        "uptimeS": 31
       }
     ],
     "output": [
@@ -434,7 +438,10 @@
         "message": "Encoder stopped (x); restarting in 1s"
       },
       {
-        "message": "Encoder restarted (restart 4)",
+        "message": "Encoder restarted (restart 4)"
+      },
+      {
+        "message": "",
         "discord": {
           "kind": "streamRestart",
           "vars": {
@@ -484,7 +491,7 @@
         "restarts": 0
       },
       {
-        "ts": "2026-10-25T10:00:00Z",
+        "ts": "2026-10-25T10:00:31Z",
         "level": "critical",
         "kind": "encoder-spawn-failed",
         "error": "e"
@@ -508,7 +515,10 @@
         "message": "The encoder could not start: e"
       },
       {
-        "message": "Encoder started",
+        "message": "Encoder started"
+      },
+      {
+        "message": "",
         "discord": {
           "kind": "streamRestart",
           "vars": {
@@ -613,7 +623,10 @@
         }
       },
       {
-        "message": "Encoder restarted (restart 4)",
+        "message": "Encoder restarted (restart 4)"
+      },
+      {
+        "message": "",
         "discord": {
           "kind": "streamRestart",
           "vars": {
@@ -1007,7 +1020,10 @@
         }
       },
       {
-        "message": "Encoder restarted (restart 1)",
+        "message": "Encoder restarted (restart 1)"
+      },
+      {
+        "message": "",
         "discord": {
           "kind": "streamRestart",
           "vars": {
@@ -1074,7 +1090,10 @@
         "message": "The encoder could not start: e"
       },
       {
-        "message": "Encoder restarted (restart 2)",
+        "message": "Encoder restarted (restart 2)"
+      },
+      {
+        "message": "",
         "discord": {
           "kind": "streamRestart",
           "vars": {

@@ -5,13 +5,13 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
 use streamloop_common::config::Playlist;
 use streamloop_common::events::events_file;
-use streamloop_common::time::{iso, local_date};
+use streamloop_common::time::{iso, local_date, parse_iso};
 
 use crate::clock::Clock;
 use crate::setup_check::{FFMPEG_MISSING, NO_ENCODER, OBS_RUNNING};
@@ -454,13 +454,26 @@ pub fn describe(e: &SupervisorEvent) -> Described {
     }
 }
 
+/// A restarted encoder that runs this long with no exit has held. The supervisor uses the same 30 s: an encoder
+/// that ran longer counts its next exit as a first failure again.
+const RESTART_HELD_MS: u64 = 30_000;
+
+/// The restart alert of an outage, kept back until its encoder has held.
+#[derive(Debug)]
+struct HeldRestart {
+    alert: Alert,
+    /// The encoder-start's time in ms since 1970; 0 when its time does not read, so the next poll sends it.
+    since_ms: u64,
+}
+
 /// `describe` plus once-per-streak gating, so a long outage sends one alert, not one per retry.
-/// Every event still gets its timeline message; only the Discord part is dropped.
+/// Every event still gets its timeline message; only the Discord part is dropped, or held for a restart until its encoder stays up.
 #[derive(Debug, Default)]
 pub struct AlertGate {
-    /// An encoder alert went out since the last encoder-start.
+    /// An encoder alert went out and no restart has held since.
     encoder_alerted: bool,
     spawn_alerted: bool,
+    held: Option<HeldRestart>,
     token_alerted: bool,
     /// A config-refused alert went out since the last supervisor start.
     config_alerted: bool,
@@ -469,11 +482,34 @@ pub struct AlertGate {
 }
 
 impl AlertGate {
+    /// A held restart whose encoder held before this event was written, so Discord reads in order, then the event's own.
+    pub fn handle(&mut self, e: &SupervisorEvent) -> (Option<Alert>, Described) {
+        let released = parse_iso(&e.ts).and_then(|ms| self.release(ms));
+        (released, self.describe(e))
+    }
+
+    /// The held restart alert, once its encoder has run `RESTART_HELD_MS` by `now` with no exit.
+    pub fn due(&mut self, now: SystemTime) -> Option<Alert> {
+        self.release(now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64))
+    }
+
+    fn release(&mut self, now_ms: u64) -> Option<Alert> {
+        if self.held.as_ref()?.since_ms.saturating_add(RESTART_HELD_MS) > now_ms {
+            return None;
+        }
+        // The outage is over: the next exit or spawn failure starts a new one.
+        self.encoder_alerted = false;
+        self.spawn_alerted = false;
+        self.held.take().map(|h| h.alert)
+    }
+
     pub fn describe(&mut self, e: &SupervisorEvent) -> Described {
         let d = describe(e);
         let drop = |d: &Described| plain(d.message.clone());
         match e.kind.as_str() {
             "encoder-exit" => {
+                // The held restart's encoder stopped before it held: the outage goes on.
+                self.held = None;
                 let failures = num(e, "failures");
                 // 1 is the drop, 3 the critical; 2 and everything past 3 are timeline only.
                 if failures != 1.0 && failures != 3.0 {
@@ -486,6 +522,7 @@ impl AlertGate {
                 d
             }
             "encoder-spawn-failed" => {
+                self.held = None;
                 if self.spawn_alerted {
                     return drop(&d);
                 }
@@ -494,18 +531,13 @@ impl AlertGate {
                 d
             }
             "encoder-start" => {
-                let alerted = self.encoder_alerted;
-                self.encoder_alerted = false;
-                self.spawn_alerted = false;
-                if !alerted {
+                if !self.encoder_alerted {
                     return drop(&d);
                 }
                 // A first start after failed spawns has restarts 0, which describe() treats as a plain start.
-                if d.discord.is_some() {
-                    d
-                } else {
-                    alert(d.message, DiscordKind::StreamRestart, vec![("attempts", 1.into())], AlertLevel::Info)
-                }
+                let alert = d.discord.unwrap_or_else(|| Alert { kind: DiscordKind::StreamRestart, vars: vec![("attempts".into(), 1.into())], level: AlertLevel::Info });
+                self.held = Some(HeldRestart { alert, since_ms: parse_iso(&e.ts).unwrap_or(0) });
+                plain(d.message)
             }
             "config-refused" => {
                 if self.config_alerted {

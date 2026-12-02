@@ -235,11 +235,22 @@ impl EventSink {
             (self.update_ytdlp)();
         }
         let named = with_playlist_names(e, &read(&self.config).playlists);
-        let d = lock(&self.gate).describe(&named);
+        let (held, d) = lock(&self.gate).handle(&named);
         if !d.message.is_empty() {
             self.timeline.add(&d.message);
         }
-        if let Some(alert) = d.discord {
+        for alert in held.into_iter().chain(d.discord) {
+            let _ = self.alerts.send(alert);
+        }
+    }
+
+    /// The time is taken before the read, so an exit written by then is handled before a held restart can go.
+    fn read_events(&self, events: &mut SupervisorEvents) {
+        let read_at = self.clock.now();
+        for e in events.poll() {
+            self.handle(e);
+        }
+        if let Some(alert) = lock(&self.gate).due(read_at) {
             let _ = self.alerts.send(alert);
         }
     }
@@ -403,9 +414,7 @@ impl Control {
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
                 ticks.tick().await;
-                for e in events.poll() {
-                    sink.handle(e);
-                }
+                sink.read_events(&mut events);
             }
         }));
     }
