@@ -7,10 +7,11 @@ use gpui::{
 use gpui_kit::{
     base::TestSupportExt,
     component::{
-        Selectable, Sizable,
+        Disableable, Selectable, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
         label::Label,
         select::{Select, SelectEvent, SelectItem, SelectState},
+        spinner::Spinner,
     },
 };
 
@@ -84,6 +85,10 @@ pub struct VideoList {
     page: u32,
     /// `#video-list-status`; `None` hides it.
     status_line: Option<SharedString>,
+    /// A page is on its way: "Loading playlist..." shows above the table and the rows' ▶ wait for it.
+    loading: bool,
+    /// Counts page loads, so only the last one ends `loading`.
+    loads: usize,
     /// `lastHighlightedIndex`: the row marked as on air.
     highlighted: Option<u32>,
 }
@@ -111,8 +116,10 @@ impl VideoList {
             rows: Vec::new(),
             pages: 0,
             page: 0,
-            // index.html shows it until the first page answers.
-            status_line: Some(LOADING.into()),
+            status_line: None,
+            // Until the first page answers, as index.html.
+            loading: true,
+            loads: 0,
             highlighted: None,
         }
     }
@@ -171,7 +178,7 @@ impl VideoList {
         self.playing = playing_list_index(&self.playlists, Some(id));
         if following && self.browsed != self.playing {
             self.browsed = self.playing;
-            self.load_page(1, cx);
+            self.load_list(cx);
         }
         self.show_options(window, cx);
         cx.notify();
@@ -192,6 +199,14 @@ impl VideoList {
             return;
         }
         self.browsed = index;
+        self.load_list(cx);
+    }
+
+    /// Page 1 of the browsed list, which is another list than the rows show, so they go at once.
+    fn load_list(&mut self, cx: &mut Context<MonitorView>) {
+        self.rows.clear();
+        self.pages = 0;
+        self.highlighted = None;
         self.load_page(1, cx);
     }
 
@@ -216,7 +231,10 @@ impl VideoList {
     /// admin.js `loadVideoList`. The table stays until the answer; one for a list no longer browsed is dropped.
     fn load_page(&mut self, page: u32, cx: &mut Context<MonitorView>) {
         let which = self.browsed;
-        self.status_line = Some(LOADING.into());
+        self.loads += 1;
+        let load = self.loads;
+        self.loading = true;
+        self.status_line = None;
         cx.notify();
         let client = self.app.client.clone();
         cx.spawn(async move |monitor, cx| {
@@ -225,7 +243,7 @@ impl VideoList {
                 .await;
             monitor
                 .update(cx, |monitor, cx| {
-                    monitor.videos.page_loaded(which, answer, cx)
+                    monitor.videos.page_loaded(which, load, answer, cx)
                 })
                 .ok();
         })
@@ -235,11 +253,15 @@ impl VideoList {
     fn page_loaded(
         &mut self,
         which: usize,
+        load: usize,
         answer: Result<VideoPage, ApiError>,
         cx: &mut Context<MonitorView>,
     ) {
         if which != self.browsed {
             return;
+        }
+        if load == self.loads {
+            self.loading = false;
         }
         match answer {
             Ok(page) => self.show_page(page),
@@ -297,11 +319,25 @@ impl VideoList {
             )
     }
 
-    /// Below the transport buttons: the browsing hint, the table, the page buttons and the status line.
+    /// Below the transport buttons: the browsing hint, the loading line, the table, the page buttons and the
+    /// status line.
     pub fn render_list(&self, busy: &Busy, cx: &mut Context<MonitorView>) -> Div {
         div()
             .when(self.browsed != self.playing, |d| {
                 d.child(Label::new(HINT).my(px(8.)).text_color(rgb(YELLOW)))
+            })
+            .when(self.loading, |d| {
+                d.child(
+                    div()
+                        .id("video-loading")
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .py(px(8.))
+                        .child(Spinner::new().small().color(rgb(MUTED).into()))
+                        .child(Label::new(LOADING).text_color(rgb(MUTED)))
+                        .test_support(),
+                )
             })
             .child(self.render_table(busy, cx))
             .when(self.pages > 1, |d| d.child(self.render_pages(cx)))
@@ -328,12 +364,15 @@ impl VideoList {
             .role(Role::Table)
             .w_full()
             .text_size(px(13.))
+            // The rows of the page before, until the next one answers.
+            .when(self.loading, |d| d.opacity(0.5))
             .child(header)
             .children(
                 self.rows
                     .iter()
                     .map(|video| self.render_row(video, busy, cx)),
             )
+            .test_support()
     }
 
     fn render_row(&self, video: &Video, busy: &Busy, cx: &mut Context<MonitorView>) -> AnyElement {
@@ -351,6 +390,7 @@ impl VideoList {
             .h(px(26.))
             .px(px(10.))
             .accessibility_label(format!("Play video {}", index + 1))
+            .when(self.loading, |play| play.disabled(true))
             .on_click(cx.listener(move |monitor, _, window, cx| {
                 play(monitor, index, id.clone(), window, cx)
             }));
@@ -951,6 +991,74 @@ mod tests {
         assert!(!shows(cx, window, "Loading playlist..."));
         assert!(shows(cx, window, "List 0 video 1"));
         assert_eq!(chosen(cx, window).as_deref(), Some("Main VODs (playing)"));
+    }
+
+    /// The loading line's bounds and the table's, or `None` while no load is under way.
+    fn loading_above(cx: &mut TestAppContext, window: AnyWindowHandle) -> Option<bool> {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let line = window.try_find("video-loading")?.bounds();
+            Some(line.bottom() <= window.find("video-table").bounds().top())
+        })
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn choosing_another_list_clears_the_old_rows_and_says_loading_above_the_table(
+        cx: &mut TestAppContext,
+    ) {
+        // Arrange
+        let fake = scripted(TWO);
+        let window = open(cx, &fake);
+        assert!(shows(cx, window, "List 0 video 1"));
+
+        // Act: the list's first page has not answered yet
+        choose(cx, window, "down");
+
+        // Assert
+        assert!(!shows(cx, window, "List 0 video 1"), "the old list's rows are gone");
+        assert!(shows(cx, window, "Loading playlist..."));
+        assert_eq!(loading_above(cx, window), Some(true));
+        cx.run_until_parked();
+        assert!(shows(cx, window, "List 1 video 1"));
+        assert_eq!(loading_above(cx, window), None);
+        assert!(!shows(cx, window, "Loading playlist..."));
+    }
+
+    #[gpui::test]
+    fn a_page_change_holds_the_rows_play_buttons_until_the_page_answers(cx: &mut TestAppContext) {
+        // Arrange
+        let fake = scripted(TWO);
+        fake.reply("GET", &page_path(0, 1), Ok(page_json(0, 1, 120, Some(2))));
+        fake.reply("GET", &page_path(0, 3), Ok(page_json(0, 3, 120, Some(2))));
+        let window = open(cx, &fake);
+        scroll_dashboard(cx, window, "btn-next", -5000.);
+
+        // Act: page 3 has not answered yet
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("page", 3u32), cx);
+        })
+        .unwrap();
+        let held = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find(("play", 0u32)).disabled()
+            })
+            .unwrap();
+
+        // Assert
+        assert_eq!(held, Some(true), "a row of the old page cannot be played");
+        assert_eq!(loading_above(cx, window), Some(true));
+        cx.run_until_parked();
+        let page_3 = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find(("video", 50u32)).is_some()
+            })
+            .unwrap();
+        assert!(page_3, "page 3 starts at video 51");
+        assert_eq!(loading_above(cx, window), None);
     }
 
     #[gpui::test]

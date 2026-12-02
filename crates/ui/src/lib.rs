@@ -476,6 +476,19 @@ fn remember(window: &Window, cx: &mut App) {
 }
 
 /// A state that cannot be written stays in memory for the run.
+/// The version the update banner's Later put off.
+pub(crate) fn update_put_off(cx: &App) -> Option<String> {
+    cx.try_global::<MainWindow>()?.state.update_later.clone()
+}
+
+/// Puts the update banner for `version` off, in `window.json` too.
+pub(crate) fn put_off_update(version: String, cx: &mut App) {
+    if let Some(main) = main_window(cx) {
+        main.state.update_later = Some(version);
+    }
+    write_state(cx);
+}
+
 fn write_state(cx: &App) {
     if let Some(main) = cx.try_global::<MainWindow>()
         && let Some(path) = &main.shell.state_path
@@ -528,6 +541,7 @@ mod tests {
         AnyWindowHandle, Bounds, Pixels, TestAppContext, VisualTestContext, WindowBounds, point,
         px, size,
     };
+    use serde_json::json;
 
     use super::*;
     use crate::{
@@ -567,6 +581,7 @@ mod tests {
             height: Some(700.),
             maximized: false,
             tray_hint_shown: true,
+            update_later: None,
         };
         window_state::save(&path, &before).unwrap();
         let shell = saving_to(fake.clone(), &path);
@@ -814,6 +829,32 @@ mod tests {
 
         // Assert
         assert_eq!(tray.borrow().notes.len(), 1);
+    }
+
+    #[gpui::test]
+    fn the_tray_says_how_long_the_stream_has_been_on_air_while_the_window_is_closed(
+        cx: &mut TestAppContext,
+    ) {
+        // Arrange
+        let fake = FakeApi::new();
+        answer_polls(&fake);
+        let shell = test_support::shell(fake.clone());
+        let tray = record_tray(&shell);
+        let (_, window) = open_shell(cx, &shell, None);
+        close(cx, window);
+        let mut live = status_json("live", false);
+        live["supervisor"]["encoder"]["uptimeS"] = json!(3725);
+
+        // Act
+        fake.reply("GET", "/api/status", Ok(live));
+        cx.executor().advance_clock(CLOSED_POLL_EVERY);
+
+        // Assert
+        assert_eq!(
+            tray.borrow().now(),
+            (TrayColour::Green, "StreamLoop: Live
+On air for 1h 2m")
+        );
     }
 
     #[gpui::test]

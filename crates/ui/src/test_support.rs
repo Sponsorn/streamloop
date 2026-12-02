@@ -190,6 +190,40 @@ pub fn close(cx: &mut TestAppContext, window: AnyWindowHandle) {
     cx.run_until_parked();
 }
 
+/// Scrolls the dashboard's page so `id` sits in its middle, with the wheel over the first of `landmarks` the page
+/// shows: the window draws only part of a tab. A control in the save bar is in view already.
+pub fn reveal_in_page(
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+    id: &ElementId,
+    landmarks: impl IntoIterator<Item = ElementId>,
+) {
+    window.render_frame(cx);
+    let target = window.find(id.clone());
+    if target.path().contains(&ElementId::from("save-bar")) {
+        return;
+    }
+    let page = window.find("dashboard-scrollbar").bounds();
+    let in_page = |y: gpui::Pixels| y > page.top() && y < page.bottom();
+    let dy = page.center().y - target.bounds().center().y;
+    let on_screen = landmarks
+        .into_iter()
+        .find(|c| {
+            window
+                .try_find(c.clone())
+                .is_some_and(|e| in_page(e.bounds().center().y))
+        })
+        .expect("a control on screen");
+    window.scroll(
+        on_screen,
+        gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), dy)),
+        cx,
+    );
+    window.render_frame(cx);
+    let y = window.find(id.clone()).bounds().center().y;
+    assert!(in_page(y), "{id:?} on screen after the scroll");
+}
+
 /// Draws a frame and returns the text it painted inside the window, in paint order.
 pub fn painted(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String> {
     cx.update_window(window, |_, window, cx| {
@@ -207,18 +241,22 @@ pub fn shows(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) -> bo
     painted(cx, window).iter().any(|t| t == text)
 }
 
-/// The update banner's own text, then its Node notice, without the button's label; empty while
+/// The update banner's own text, then its Node notice, without the buttons' labels; empty while
 /// the banner is hidden.
 pub fn banner_texts(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String> {
-    let (banner, button) = (
+    let (banner, buttons) = (
         ElementId::from("update-banner"),
-        ElementId::from("update-btn"),
+        [ElementId::from("update-btn"), ElementId::from("update-later")],
     );
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         texts(window)
             .into_iter()
-            .filter(|t| t.visible() && t.path().contains(&banner) && !t.path().contains(&button))
+            .filter(|t| {
+                t.visible()
+                    && t.path().contains(&banner)
+                    && !buttons.iter().any(|button| t.path().contains(button))
+            })
             .map(|t| t.text().to_string())
             .collect()
     })

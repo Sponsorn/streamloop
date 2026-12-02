@@ -34,8 +34,8 @@ use crate::{
     },
     widgets::{
         FollowFocus, Followed, PAGE_LINE_HEIGHT, PlaylistRowIds, PlaylistRows, Run, btn,
-        form_group, hint, list_item, put_text, reload_warning, reveal_on_focus, rich,
-        summary_button, text_input, text_of, toggle_row,
+        form_group, hint, list_item, page_scrollbar, put_text, reload_warning, reveal_on_focus,
+        rich, summary_button, text_input, text_of, toggle_row,
     },
 };
 
@@ -874,10 +874,11 @@ impl WizardView {
                         Strong("Integrations"),
                         Plain(", then "),
                         Strong("Webhooks"),
+                        Plain(". Discord makes a new webhook for you. If it lists webhooks you already have, click "),
+                        Strong("New Webhook"),
                     ],
-                    &[Plain("Click "), Strong("New Webhook")],
                     &[Plain(
-                        "Choose a channel for notifications and give it a name",
+                        "Open the new webhook, choose the channel for notifications and give it a name",
                     )],
                     &[
                         Plain("Click "),
@@ -969,10 +970,12 @@ impl WizardView {
                     .flex()
                     .flex_wrap()
                     .items_center()
+                    .justify_end()
                     .gap(px(12.))
                     .mb(px(12.))
-                    .children(use_settings.map(reveal_on_focus))
-                    .child(reveal_on_focus(run)),
+                    // Run checks again first, as on Playback, and the main button on the right, as Continue.
+                    .child(reveal_on_focus(run))
+                    .children(use_settings.map(reveal_on_focus)),
             )
             .when(self.apply_shown, |d| {
                 d.child(hint("Continue also saves these settings."))
@@ -1067,6 +1070,11 @@ impl WizardView {
 impl WizardView {
     fn step(&self) -> usize {
         self.step
+    }
+
+    /// How far the column is scrolled down.
+    fn scroll_offset(&self) -> gpui::Pixels {
+        -self.scroll.offset().y
     }
 
     fn rows(&self) -> Entity<PlaylistRows> {
@@ -1264,7 +1272,11 @@ impl Render for WizardView {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .child(div().w_full().flex().justify_center().child(card));
-        FollowFocus::new(column, &self.scroll, &self.followed)
+        div()
+            .size_full()
+            .relative()
+            .child(FollowFocus::new(column, &self.scroll, &self.followed))
+            .child(page_scrollbar("wizard-scrollbar", &self.scroll))
     }
 }
 
@@ -1272,7 +1284,7 @@ impl Render for WizardView {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
-    use gpui::{AnyWindowHandle, ElementId, TestAppContext, px};
+    use gpui::{AnyWindowHandle, ElementId, TestAppContext, point, px};
     use gpui_kit::test::TestWindowExt;
     use serde_json::{Value, json};
 
@@ -2373,7 +2385,7 @@ mod tests {
     fn the_discord_how_to_opens_and_closes(cx: &mut TestAppContext) {
         let (_, window, _, view) = open_wizard(cx, first_run_config());
         walk_to_extras(cx, window, &view);
-        let step = "Choose a channel for notifications and give it a name";
+        let step = "Open the new webhook, choose the channel for notifications and give it a name";
         assert!(shows(cx, window, "How do I create a Discord webhook?"));
         assert!(shows(cx, window, "Run on Windows startup"));
         assert!(shows(cx, window, "Start StreamLoop when Windows starts"));
@@ -2388,6 +2400,90 @@ mod tests {
         ));
         click(cx, window, "wiz-discord-howto");
         assert!(!shows(cx, window, step));
+    }
+
+    #[gpui::test]
+    fn the_discord_how_to_says_discord_makes_the_webhook_itself(cx: &mut TestAppContext) {
+        // Arrange
+        let (_, window, _, view) = open_wizard(cx, first_run_config());
+        walk_to_extras(cx, window, &view);
+
+        // Act
+        click(cx, window, "wiz-discord-howto");
+
+        // Assert
+        let text = painted(cx, window);
+        assert!(
+            text.iter().any(|t| t
+                == "Click Integrations, then Webhooks. Discord makes a new webhook for you. If it lists webhooks you already have, click New Webhook"),
+            "{text:?}"
+        );
+        assert!(!text.iter().any(|t| t == "Click New Webhook"), "{text:?}");
+    }
+
+    #[gpui::test]
+    fn the_check_step_puts_its_main_button_on_the_right_as_continue_is(cx: &mut TestAppContext) {
+        // Arrange
+        let (_, window, _, view) = open_wizard(cx, first_run_config());
+
+        // Act
+        walk_to_check(cx, window, &view);
+        cx.run_until_parked();
+
+        // Assert
+        let (run, apply, next) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                (
+                    window.find("wiz-setup-run").bounds(),
+                    window.find("wiz-setup-use").bounds(),
+                    window.find("wiz-next").bounds(),
+                )
+            })
+            .unwrap();
+        assert!(run.right() < apply.left(), "Run checks again comes first, as on Playback");
+        assert_eq!(apply.right(), next.right(), "Use these settings lines up with Continue");
+    }
+
+    #[gpui::test]
+    fn the_wizard_has_a_scrollbar_that_scrolls_the_page(cx: &mut TestAppContext) {
+        // Arrange: twenty playlist rows make the Playlists step taller than the window.
+        let mut config = first_run_config();
+        config["playlists"] = (0..20)
+            .map(|n| json!({ "id": format!("PLlist{n:02}") }))
+            .collect();
+        let (_, window, _, view) = open_wizard(cx, config);
+        next(cx, window);
+        let bar = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("wizard-scrollbar").bounds()
+            })
+            .unwrap();
+        let viewport = cx
+            .update_window(window, |_, window, _| window.viewport_size())
+            .unwrap();
+
+        // Act: click the track near the bottom of the right edge, below the thumb.
+        cx.update_window(window, |_, window, cx| {
+            window.click_at(
+                "wizard-scrollbar",
+                point(bar.right() - px(4.), bar.bottom() - px(20.)),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        // Assert
+        assert_eq!(
+            bar.size, viewport,
+            "the scrollbar runs along the whole window"
+        );
+        assert!(
+            view.read_with(cx, |v, _| v.scroll_offset()) > px(0.),
+            "clicking the scrollbar scrolled the page"
+        );
     }
 
     /// Presses `key` once per stop and checks that each gets the focus and is in view.
@@ -2473,8 +2569,8 @@ mod tests {
             cx,
             window,
             &[
-                "wiz-setup-use".into(),
                 "wiz-setup-run".into(),
+                "wiz-setup-use".into(),
                 "wiz-back".into(),
                 "wiz-next".into(),
             ],
@@ -2485,8 +2581,8 @@ mod tests {
             window,
             &[
                 "wiz-back".into(),
-                "wiz-setup-run".into(),
                 "wiz-setup-use".into(),
+                "wiz-setup-run".into(),
                 "wiz-cache".into(),
                 "wiz-encoder".into(),
             ],

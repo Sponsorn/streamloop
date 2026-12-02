@@ -54,6 +54,8 @@ pub struct UpdateFlow {
     text: SharedString,
     /// The label and whether it is enabled; None while the banner shows no button.
     button: Option<(SharedString, bool)>,
+    /// The version an offer names, while the banner offers one waiting to install; Later puts it off.
+    offer: Option<String>,
     node_notice: Option<SharedString>,
     /// From Update Now until the apply is refused or the update stops on `error`.
     running: bool,
@@ -78,6 +80,7 @@ impl UpdateFlow {
             shown: false,
             text: "A new version is available.".into(),
             button: Some(("Update Now".into(), true)),
+            offer: None,
             node_notice: None,
             running: false,
             progress: None,
@@ -132,17 +135,37 @@ impl UpdateFlow {
             .clone()
             .filter(|notice| !notice.is_empty())
             .map(Into::into);
+        let waiting = !self.running
+            && !update_running(status.progress.as_ref())
+            && !matches!(
+                status.status.as_str(),
+                "downloading" | "extracting" | "ready" | "error"
+            );
         match update_banner(status, now_ms, self.stream_state.as_deref()) {
             Some(banner) => {
-                self.shown = true;
+                let enabled = banner.button.as_ref().is_some_and(|(_, enabled)| *enabled);
+                self.offer = status.latest_version.clone().filter(|_| waiting && enabled);
+                self.shown = self.offer.is_none() || self.offer != crate::update_put_off(cx);
                 self.text = banner.text.into();
                 self.button = banner
                     .button
                     .map(|(label, enabled)| (label.into(), enabled));
             }
-            None => self.shown = false,
+            None => {
+                self.shown = false;
+                self.offer = None;
+            }
         }
         cx.notify();
+    }
+
+    /// Hides the offer until a newer version is listed.
+    fn put_off(&mut self, cx: &mut Context<Self>) {
+        if let Some(version) = self.offer.clone() {
+            crate::put_off_update(version, cx);
+            self.shown = false;
+            cx.notify();
+        }
     }
 
     /// admin.js `pollOnce`'s catch after two failed polls: while a full update runs, Node is down
@@ -160,6 +183,7 @@ impl UpdateFlow {
             return;
         }
         self.running = true;
+        self.offer = None;
         self.button = Some(("Starting...".into(), false));
         cx.notify();
         let client = self.app.client.clone();
@@ -251,6 +275,7 @@ impl UpdateFlow {
         self.text = update_progress_text(progress, &self.swap_log, now_ms(cx)).into();
         self.shown = true;
         self.button = None;
+        self.offer = None;
         if update_running(Some(progress)) {
             cx.emit(LastStep(self.text.clone()));
         }
@@ -259,6 +284,7 @@ impl UpdateFlow {
 
     fn offer_retry(&mut self, cx: &mut Context<Self>) {
         self.running = false;
+        self.offer = None;
         self.button = Some(("Retry".into(), true));
         cx.notify();
     }
@@ -326,6 +352,12 @@ impl Render for UpdateFlow {
                 });
                 reveal_on_focus(control)
             });
+            let later = self.offer.is_some().then(|| {
+                reveal_on_focus(
+                    update_button("update-later", "Later", true, cx)
+                        .on_click(cx.listener(|flow, _, _, cx| flow.put_off(cx))),
+                )
+            });
             let gradient = linear_gradient(
                 135.,
                 linear_color_stop(rgb(ACCENT), 0.),
@@ -335,13 +367,13 @@ impl Render for UpdateFlow {
                 .w_full()
                 .flex()
                 .justify_center()
-                .px_4()
                 .py(px(12.))
                 .bg(gradient)
                 .child(
                     div()
                         .w_full()
                         .max_w(px(MAX_WIDTH))
+                        .px_4()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -363,7 +395,8 @@ impl Render for UpdateFlow {
                                     Label::new(notice).text_size(px(13.)).text_color(rgb(WHITE))
                                 })),
                         )
-                        .children(control),
+                        .children(control)
+                        .children(later),
                 )
         });
         div().id("update-banner").children(banner)
@@ -387,10 +420,11 @@ mod tests {
         app::{AppView, POLL_EVERY, Screen, now_ms},
         logic::format_elapsed,
         test_support::{
-            UPDATE_RUNNING, answer_polls, banner_text, banner_texts, config_json, count,
-            full_offer_json, offered_json, open_app, progress_json, shows, status_json,
-            update_json,
+            StateDir, UPDATE_RUNNING, answer_polls, banner_text, banner_texts, config_json, count,
+            full_offer_json, offered_json, open_app, open_shell, progress_json, saving_to, shows,
+            status_json, update_json,
         },
+        window_state::{self, WindowState},
     };
 
     const NOTICE: &str = "This release bundles Node 22.24.0. Install the full ZIP to get it.";
@@ -489,6 +523,127 @@ mod tests {
 
     fn screen(cx: &mut TestAppContext, app: &Entity<AppView>) -> Screen {
         app.read_with(cx, |app, _| app.screen())
+    }
+
+    #[gpui::test]
+    fn the_banner_stays_in_view_when_the_page_scrolls(cx: &mut TestAppContext) {
+        // Arrange
+        let (_, window, _) = open(cx, offered_json("idle"));
+        click(cx, window, "tab-settings");
+
+        // Act
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let down = ScrollDelta::Pixels(point(px(0.), px(-2000.)));
+            window.scroll("tab-settings", down, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        // Assert
+        let top = text_bounds(cx, window, "Version 3.0.6 is available (current: 3.0.5)").top();
+        assert!(top >= px(0.), "the banner is at the top of the window: {top:?}");
+    }
+
+    #[gpui::test]
+    fn the_banner_lines_up_with_the_page_under_it(cx: &mut TestAppContext) {
+        // Arrange
+        let (_, window, _) = open(cx, offered_json("idle"));
+
+        // Act
+        let title = text_bounds(cx, window, "Version 3.0.6 is available (current: 3.0.5)");
+        let (later, tab, page) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                (
+                    window.find("update-later").bounds(),
+                    window.find("tab-monitor").bounds(),
+                    window.find("dashboard-scrollbar").bounds(),
+                )
+            })
+            .unwrap();
+
+        // Assert
+        assert!(page.size.width > px(crate::theme::MAX_WIDTH), "the window is wider than the page column");
+        assert_eq!(title.left(), tab.left());
+        assert_eq!(later.right() - page.left(), page.right() - tab.left());
+    }
+
+    #[gpui::test]
+    fn later_hides_the_offer_until_a_newer_version_is_listed(cx: &mut TestAppContext) {
+        // Arrange
+        let (fake, window, _) = open(cx, offered_json("idle"));
+        banner_is(cx, window, "Version 3.0.6 is available (current: 3.0.5)");
+
+        // Act
+        click(cx, window, "update-later");
+        cx.executor().advance_clock(POLL_EVERY);
+        let after_later = banner_text(cx, window);
+        let mut newer = offered_json("idle");
+        newer["latestVersion"] = json!("3.0.7");
+        fake.reply("GET", "/api/update/status", Ok(newer));
+        cx.executor().advance_clock(POLL_EVERY);
+
+        // Assert
+        assert_eq!(after_later, None);
+        banner_is(cx, window, "Version 3.0.7 is available (current: 3.0.5)");
+    }
+
+    #[gpui::test]
+    fn later_shows_only_beside_an_update_waiting_to_install(cx: &mut TestAppContext) {
+        // Arrange
+        let (fake, window, _) = open(cx, offered_json("idle"));
+        let later = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("update-later").is_some()
+            })
+            .unwrap()
+        };
+        let offered = later(cx);
+
+        // Act
+        let mut shown = Vec::new();
+        for status in ["downloading", "ready", "error"] {
+            fake.reply("GET", "/api/update/status", Ok(offered_json(status)));
+            cx.executor().advance_clock(POLL_EVERY);
+            shown.push(later(cx));
+        }
+
+        // Assert
+        assert!(offered);
+        assert_eq!(shown, [false, false, false]);
+    }
+
+    #[gpui::test]
+    fn a_version_put_off_stays_put_off_across_starts(cx: &mut TestAppContext) {
+        // Arrange: an earlier run put 3.0.6 off
+        let dir = StateDir::new("update-later");
+        let state = WindowState {
+            update_later: Some("3.0.6".into()),
+            ..WindowState::default()
+        };
+        window_state::save(&dir.file(), &state).unwrap();
+        let fake = FakeApi::new();
+        answer_polls(&fake);
+        fake.reply("GET", "/api/update/status", Ok(offered_json("idle")));
+        fake.reply("GET", "/api/config", Ok(config_json()));
+
+        // Act
+        let (_, window) = open_shell(cx, &saving_to(fake.clone(), &dir.file()), None);
+        let hidden = banner_text(cx, window);
+        let mut newer = offered_json("idle");
+        newer["latestVersion"] = json!("3.0.7");
+        fake.reply("GET", "/api/update/status", Ok(newer));
+        cx.executor().advance_clock(POLL_EVERY);
+        click(cx, window, "update-later");
+
+        // Assert
+        assert_eq!(hidden, None);
+        assert_eq!(
+            window_state::load(&dir.file()).update_later.as_deref(),
+            Some("3.0.7")
+        );
     }
 
     #[gpui::test]
@@ -1082,7 +1237,11 @@ mod tests {
         let (_, window, _) = open(cx, offered_json("idle"));
 
         // The banner draws the button's white focus ring itself, only while it has the focus.
-        for (id, ring) in [("update-btn", true), ("tab-monitor", false)] {
+        for (id, ring) in [
+            ("update-btn", true),
+            ("update-later", false),
+            ("tab-monitor", false),
+        ] {
             cx.update_window(window, |_, window, cx| {
                 window.press("tab", cx);
                 window.render_frame(cx);

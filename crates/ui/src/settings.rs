@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, Div, Entity, FontWeight, HighlightStyle,
+    AnyElement, App, AppContext, ClipboardItem, Context, Div, Entity, FontWeight, HighlightStyle,
     IntoElement, Render, SharedString, Subscription, Window, div, prelude::*, px, relative, rgb,
 };
 use gpui_kit::component::{
@@ -21,16 +21,18 @@ use crate::{
     app::{AppHandle, ToastKind},
     dashboard::TabView,
     logic::{
-        admin::{check_update_result, stream_key_state, without_blanks},
+        admin::{
+            PlaylistEntry, check_update_result, collect_playlists, stream_key_state, without_blanks,
+        },
         autostart_label, changed_fields,
     },
     quit,
     theme::{ACCENT, BG, BORDER, MONO_FONT, MUTED, TEXT},
-    update::{UpdateFlow, update_button},
+    update::UpdateFlow,
     widgets::{
         ActionView, Busy, PlaylistRowIds, PlaylistRows, RestartNote, Run, SAVE_RESET, btn,
-        form_group, hint, list_item, put_text, reload_warning, reveal_on_focus, rich, section,
-        settings_panel, summary_button, text_input, text_of, toggle_row,
+        form_group, hint, list_item, put_text, reload_warning, reveal_on_focus, rich, save_bar,
+        section, settings_panel, summary_button, text_input, text_of, toggle_row,
     },
 };
 
@@ -297,15 +299,7 @@ impl SettingsView {
                 .toast("Add at least one playlist.", ToastKind::Error, cx);
             return;
         }
-        let edited = json!({
-            "playlists": playlists,
-            "supervisor": without_blanks(json!({ "ingestUrl": text_of(&self.ingest, cx).trim() })),
-            "twitchLivenessEnabled": self.twitch_enabled,
-            "twitchClientId": text_of(&self.client_id, cx).trim(),
-            "twitchClientSecret": text_of(&self.client_secret, cx),
-            "twitchChannel": text_of(&self.channel, cx).trim(),
-        });
-        let body = changed_fields(&self.loaded, &edited);
+        let body = changed_fields(&self.loaded, &self.edited(playlists, cx));
         self.save_disabled = true;
         if body.as_object().is_none_or(|b| b.is_empty()) {
             self.save_label = "No changes";
@@ -343,6 +337,38 @@ impl SettingsView {
             .ok();
         })
         .detach();
+    }
+
+    /// The form as a save measures it against the loaded config.
+    fn edited(&self, playlists: Vec<PlaylistEntry>, cx: &App) -> Value {
+        json!({
+            "playlists": playlists,
+            "supervisor": without_blanks(json!({ "ingestUrl": text_of(&self.ingest, cx).trim() })),
+            "twitchLivenessEnabled": self.twitch_enabled,
+            "twitchClientId": text_of(&self.client_id, cx).trim(),
+            "twitchClientSecret": text_of(&self.client_secret, cx),
+            "twitchChannel": text_of(&self.channel, cx).trim(),
+        })
+    }
+
+    /// The form differs from the loaded config, as a save would find it. A playlist row that would not save
+    /// counts as a change.
+    fn has_changes(&self, cx: &App) -> bool {
+        if !self.form_loaded {
+            return false;
+        }
+        let Ok(playlists) = collect_playlists(&self.playlists.read(cx).texts(cx)) else {
+            return true;
+        };
+        let changed = changed_fields(&self.loaded, &self.edited(playlists, cx));
+        changed.as_object().is_some_and(|fields| !fields.is_empty())
+    }
+
+    /// The form again from the loaded config.
+    fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form_loaded && !self.save_disabled {
+            self.fill(self.loaded.clone(), window, cx);
+        }
     }
 
     fn reset_save_button(&mut self, cx: &mut Context<Self>) {
@@ -813,7 +839,7 @@ impl SettingsView {
             .disabled(self.checking))
         .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(cx)));
         let update_now = self.update_now_shown.then(|| {
-            update_button("settings-update-btn", "Update Now", true, cx).on_click(
+            btn(Button::new("settings-update-btn").primary().label("Update Now")).on_click(
                 cx.listener(|this, _, _, cx| this.flow.update(cx, |flow, cx| flow.apply(cx))),
             )
         });
@@ -886,21 +912,33 @@ impl TabView for SettingsView {
             self.load_form(window, cx);
         }
     }
+
+    fn unsaved(&self, cx: &App) -> bool {
+        self.has_changes(cx)
+    }
+
+    fn save_bar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let unsaved = self.has_changes(cx);
+        if !unsaved && self.save_label == SAVE_LABEL {
+            return None;
+        }
+        let discard = Button::new("set-discard")
+            .disabled(self.save_disabled)
+            .on_click(cx.listener(|this, _, window, cx| this.discard(window, cx)));
+        let save = Button::new("set-btn")
+            .label(self.save_label)
+            .disabled(self.save_disabled)
+            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
+        Some(save_bar(unsaved, discard, save).into_any_element())
+    }
 }
 
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let save = btn(Button::new("set-btn")
-            .primary()
-            .label(self.save_label)
-            .disabled(self.save_disabled))
-        .on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
         div()
             .child(section("Playlists").child(self.render_playlists()))
             .child(section("Stream").child(self.render_stream(cx)))
             .child(self.render_twitch(cx))
-            // As wide as its label, as the inline button in index.html.
-            .child(div().flex().child(reveal_on_focus(save)))
             .children(NOTE.render(&self.app, &self.busy, cx))
             .child(self.render_startup(cx))
             .child(self.render_updates(cx))
@@ -941,7 +979,7 @@ fn action_row(buttons: impl IntoIterator<Item = Button>, result: SharedString) -
 mod tests {
     use std::{sync::Arc, time::Duration};
 
-    use gpui::{AnyWindowHandle, ElementId, ScrollDelta, TestAppContext, point, px};
+    use gpui::{AnyWindowHandle, ElementId, TestAppContext, px};
     use gpui_kit::test::TestWindowExt;
     use serde_json::{Value, json};
 
@@ -952,9 +990,10 @@ mod tests {
         dashboard::Tab,
         quit::{QUIT_DETAIL, QUIT_TITLE},
         test_support::{
-            UPDATE_RUNNING, answer_polls, config_json, count, open_app, painted, saved_json, shows,
+            UPDATE_RUNNING, answer_polls, config_json, count, open_app, painted, reveal_in_page,
+            saved_json, shows,
         },
-        widgets::SAVE_RESET,
+        widgets::{SAVE_RESET, UNSAVED},
     };
 
     const VIDEO_URL: &str = "That looks like a single video URL. Paste a playlist URL or a playlist ID (starts with PL).";
@@ -1057,25 +1096,7 @@ mod tests {
     fn reveal(cx: &mut TestAppContext, window: AnyWindowHandle, id: impl Into<ElementId>) {
         let id = id.into();
         cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            let height = window.viewport_size().height;
-            let dy = height / 2. - window.find(id.clone()).bounds().center().y;
-            let on_screen = LANDMARKS
-                .into_iter()
-                .find(|c| {
-                    window.try_find(*c).is_some_and(|e| {
-                        let y = e.bounds().center().y;
-                        y > px(0.) && y < height
-                    })
-                })
-                .expect("a control on screen");
-            window.scroll(on_screen, ScrollDelta::Pixels(point(px(0.), dy)), cx);
-            window.render_frame(cx);
-            let y = window.find(id.clone()).bounds().center().y;
-            assert!(
-                y > px(0.) && y < height,
-                "{id:?} on screen after the scroll"
-            );
+            reveal_in_page(window, cx, &id, LANDMARKS.map(ElementId::from))
         })
         .unwrap();
     }
@@ -1178,6 +1199,99 @@ mod tests {
     /// How many times `text` is painted, as several toasts of one text are.
     fn painted_count(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) -> usize {
         painted(cx, window).iter().filter(|t| *t == text).count()
+    }
+
+    #[gpui::test]
+    fn the_save_bar_shows_while_a_setting_differs_from_the_saved_one(cx: &mut TestAppContext) {
+        // Arrange
+        let (_, window, _) = open_settings(cx, config_json());
+        let before = (
+            present(cx, window, "save-bar"),
+            present(cx, window, "tab-settings-unsaved"),
+        );
+
+        // Act
+        type_into(cx, window, "set-ingest", "rtmp://ingest.test/app");
+        let edited = (
+            present(cx, window, "save-bar"),
+            present(cx, window, "tab-settings-unsaved"),
+            shows(cx, window, UNSAVED),
+            button(cx, window, "set-btn"),
+        );
+        type_into(cx, window, "set-ingest", "rtmp://live.twitch.tv/app");
+        let typed_back = present(cx, window, "save-bar");
+
+        // Assert
+        assert_eq!(before, (false, false));
+        assert_eq!(
+            edited,
+            (true, true, true, (Some("Save Settings".into()), false))
+        );
+        assert!(!typed_back, "the form matches the saved settings again");
+    }
+
+    #[gpui::test]
+    fn discard_puts_the_saved_settings_back(cx: &mut TestAppContext) {
+        // Arrange
+        let (fake, window, app) = open_settings(cx, config_json());
+        let view = settings(cx, &app);
+        type_into(cx, window, "set-twitch-channel", "otherchannel");
+
+        // Act
+        click(cx, window, "set-discard");
+
+        // Assert
+        assert_eq!(view.read_with(cx, |v, cx| v.values(cx))[3], "");
+        assert!(!present(cx, window, "save-bar"));
+        assert!(config_posts(&fake).is_empty());
+    }
+
+    #[gpui::test]
+    fn the_save_bar_sits_under_the_page_at_the_bottom_of_the_window(cx: &mut TestAppContext) {
+        // Arrange
+        let (_, window, _) = open_settings(cx, config_json());
+
+        // Act
+        type_into(cx, window, "set-ingest", "rtmp://ingest.test/app");
+
+        // Assert
+        let (bar, page, height) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                (
+                    window.find("save-bar").bounds(),
+                    window.find("dashboard-scrollbar").bounds(),
+                    window.viewport_size().height,
+                )
+            })
+            .unwrap();
+        assert_eq!(bar.bottom(), height);
+        assert_eq!(page.bottom(), bar.top());
+    }
+
+    #[gpui::test]
+    fn the_save_bar_lines_up_with_the_page_above_it(cx: &mut TestAppContext) {
+        // Arrange
+        let (_, window, _) = open_settings(cx, config_json());
+
+        // Act
+        type_into(cx, window, "set-ingest", "rtmp://ingest.test/app");
+
+        // Assert
+        let (note, save, tab, page) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                (
+                    window.find("save-bar-note").bounds(),
+                    window.find("set-btn").bounds(),
+                    window.find("tab-monitor").bounds(),
+                    window.find("dashboard-scrollbar").bounds(),
+                )
+            })
+            .unwrap();
+        assert!(page.size.width > px(crate::theme::MAX_WIDTH), "the window is wider than the page column");
+        assert_eq!(note.left(), tab.left());
+        assert_eq!(save.right() - page.left(), page.right() - tab.left());
     }
 
     #[gpui::test]
@@ -1304,18 +1418,20 @@ mod tests {
         type_into(cx, window, ("set-pl-id", key), "PLnew");
         cx.executor().advance_clock(TOAST_FOR);
         let reads = count(&fake, "GET", "/api/config");
+        let bar = present(cx, window, "save-bar");
 
-        save(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |view, cx| view.save(window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
 
         // A blank form measured against nothing would blank every saved setting.
+        assert!(!bar, "nothing to measure the form against");
         assert!(config_posts(&fake).is_empty());
         let toast = format!("Could not load settings: {why}");
         assert_eq!(painted_count(cx, window, &toast), 1);
         assert_eq!(count(&fake, "GET", "/api/config"), reads);
-        assert_eq!(
-            button(cx, window, "set-btn"),
-            (Some("Save Settings".into()), false)
-        );
 
         // With no load error to show, Save loads the form again instead.
         fake.reply("GET", "/api/config", Ok(config_json()));
@@ -1428,31 +1544,16 @@ mod tests {
             ]})]
         );
         assert_eq!(button(cx, window, "set-btn"), (Some("Saved".into()), true));
-        cx.executor().advance_clock(SAVE_RESET);
-        assert_eq!(
-            button(cx, window, "set-btn"),
-            (Some("Save Settings".into()), false)
-        );
+        cx.executor()
+            .advance_clock(SAVE_RESET - Duration::from_millis(1));
+        assert_eq!(button(cx, window, "set-btn"), (Some("Saved".into()), true));
+        cx.executor().advance_clock(Duration::from_millis(1));
+        assert!(!present(cx, window, "save-bar"), "the form matches the save");
 
         // A blank ingest field keeps the saved URL, and the masked secret was not touched.
         type_into(cx, window, "set-ingest", "");
-        save(cx, window);
-        assert_eq!(
-            button(cx, window, "set-btn"),
-            (Some("No changes".into()), true)
-        );
+        assert!(!present(cx, window, "save-bar"));
         assert_eq!(config_posts(&fake).len(), 1);
-        cx.executor()
-            .advance_clock(SAVE_RESET - Duration::from_millis(1));
-        assert_eq!(
-            button(cx, window, "set-btn"),
-            (Some("No changes".into()), true)
-        );
-        cx.executor().advance_clock(Duration::from_millis(1));
-        assert_eq!(
-            button(cx, window, "set-btn"),
-            (Some("Save Settings".into()), false)
-        );
 
         type_into(cx, window, "set-ingest", " rtmp://ingest.test/app ");
         type_into(cx, window, "set-twitch-client-id", " myclient ");
@@ -2021,7 +2122,6 @@ mod tests {
             "set-twitch-client-id".into(),
             "set-twitch-client-secret".into(),
             "set-twitch-channel".into(),
-            "set-btn".into(),
             "autostart-toggle".into(),
             "auto-start-stream-toggle".into(),
             "check-update-btn".into(),
@@ -2072,6 +2172,30 @@ mod tests {
                 })
             })
             .unwrap()
+        }
+
+        #[gpui::test]
+        fn update_now_looks_like_the_buttons_beside_it(cx: &mut TestAppContext) {
+            // Arrange
+            let (fake, window, _) = open_settings(cx, config_json());
+            reveal(cx, window, "check-update-btn");
+            answer_check(&fake, Ok(offered_json("idle")));
+
+            // Act
+            click(cx, window, "check-update-btn");
+            cx.run_until_parked();
+
+            // Assert
+            let (check, update) = cx
+                .update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    (
+                        window.find("check-update-btn").bounds(),
+                        window.find("settings-update-btn").bounds(),
+                    )
+                })
+                .unwrap();
+            assert_eq!(update.size.height, check.size.height);
         }
 
         #[gpui::test]
@@ -2164,7 +2288,6 @@ mod tests {
             click(cx, window, "set-twitch-channel");
 
             let stops: Vec<ElementId> = vec![
-                "set-btn".into(),
                 "autostart-toggle".into(),
                 "auto-start-stream-toggle".into(),
                 "check-update-btn".into(),

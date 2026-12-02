@@ -57,6 +57,9 @@ pub struct Encoder {
     pub speed: Option<f64>,
     #[serde(deserialize_with = "lenient")]
     pub restarts: u32,
+    /// Whole seconds since the encoder started.
+    #[serde(deserialize_with = "lenient")]
+    pub uptime_s: Option<u64>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
