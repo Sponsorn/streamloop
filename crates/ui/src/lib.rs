@@ -528,6 +528,7 @@ mod tests {
         AnyWindowHandle, Bounds, Pixels, TestAppContext, VisualTestContext, WindowBounds, point,
         px, size,
     };
+    use serde_json::json;
 
     use super::*;
     use crate::{
@@ -814,6 +815,32 @@ mod tests {
 
         // Assert
         assert_eq!(tray.borrow().notes.len(), 1);
+    }
+
+    #[gpui::test]
+    fn the_tray_says_how_long_the_stream_has_been_on_air_while_the_window_is_closed(
+        cx: &mut TestAppContext,
+    ) {
+        // Arrange
+        let fake = FakeApi::new();
+        answer_polls(&fake);
+        let shell = test_support::shell(fake.clone());
+        let tray = record_tray(&shell);
+        let (_, window) = open_shell(cx, &shell, None);
+        close(cx, window);
+        let mut live = status_json("live", false);
+        live["supervisor"]["encoder"]["uptimeS"] = json!(3725);
+
+        // Act
+        fake.reply("GET", "/api/status", Ok(live));
+        cx.executor().advance_clock(CLOSED_POLL_EVERY);
+
+        // Assert
+        assert_eq!(
+            tray.borrow().now(),
+            (TrayColour::Green, "StreamLoop: Live
+On air for 1h 2m")
+        );
     }
 
     #[gpui::test]

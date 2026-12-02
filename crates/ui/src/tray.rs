@@ -11,7 +11,7 @@ use gpui::{App, AppContext, Task};
 use crate::{
     api::{ApiError, client::Client, types::Status},
     app,
-    logic::{Level, StreamLine, status_line},
+    logic::{Level, StreamLine, admin::format_duration, status_line},
     start::{self, HINT_AFTER, RETRYING, StartedBat},
 };
 
@@ -53,11 +53,16 @@ pub fn colour(line: Option<&StreamLine>, reachable: bool, hint: Option<&str>) ->
     }
 }
 
-/// "StreamLoop: WORD", then a line break and the reason when there is one. Windows shows at most 127
-/// UTF-16 units, so a longer reason is cut at its last space that leaves room for "…", and "…" is added.
-/// Before the first answer "StreamLoop", or below it Connecting's `hint` once it is due, cut the same way; when
-/// StreamLoop does not answer, Connecting's retry line.
-pub fn tooltip(line: Option<&StreamLine>, reachable: bool, hint: Option<&str>) -> String {
+/// "StreamLoop: WORD", then "On air for" the encoder's uptime `on_air_ms` when it runs, then the reason when
+/// there is one, each on its own line. Windows shows at most 127 UTF-16 units, so a longer reason is cut at its
+/// last space that leaves room for "…", and "…" is added. Before the first answer "StreamLoop", or below it
+/// Connecting's `hint` once it is due, cut the same way; when StreamLoop does not answer, Connecting's retry line.
+pub fn tooltip(
+    line: Option<&StreamLine>,
+    on_air_ms: Option<u64>,
+    reachable: bool,
+    hint: Option<&str>,
+) -> String {
     if let (None, Some(hint)) = (line, hint) {
         let room = TOOLTIP_UNITS.saturating_sub(units(NAME) + 1);
         return format!("{NAME}\n{}", fit(hint, room));
@@ -68,7 +73,11 @@ pub fn tooltip(line: Option<&StreamLine>, reachable: bool, hint: Option<&str>) -
     let Some(line) = line else {
         return NAME.to_string();
     };
-    let head = format!("{NAME}: {}", line.word);
+    let mut head = format!("{NAME}: {}", line.word);
+    if let Some(ms) = on_air_ms {
+        head = format!("{head}
+On air for {}", format_duration(ms));
+    }
     match line.reason.as_deref().filter(|reason| !reason.is_empty()) {
         Some(reason) => {
             let room = TOOLTIP_UNITS.saturating_sub(units(&head) + 1);
@@ -117,6 +126,13 @@ pub enum TrayEvent {
     Quit,
 }
 
+/// The encoder's uptime while it runs, which the tooltip shows as the time on air.
+pub fn on_air_ms(status: &Status) -> Option<u64> {
+    let encoder = status.supervisor.as_ref()?.encoder.as_ref()?;
+    let uptime_s = encoder.uptime_s.filter(|_| encoder.alive)?;
+    Some(uptime_s * 1000)
+}
+
 /// What the app asks of its tray icon. `Tray` is the real one; the UI tests record the calls.
 pub trait TrayOutput {
     /// Shows `colour` with `tooltip`, which `tooltip()` has kept within Windows' limit.
@@ -134,6 +150,7 @@ pub struct TrayFeed(Rc<RefCell<Feed>>);
 struct Feed {
     output: Option<Box<dyn TrayOutput>>,
     line: Option<StreamLine>,
+    on_air_ms: Option<u64>,
     unreachable: bool,
     closed_poll: Option<Task<()>>,
     /// Connecting's hint, once it is due with no answer yet this run.
@@ -146,7 +163,8 @@ impl Feed {
         let reachable = !self.unreachable;
         let (line, hint) = (self.line.as_ref(), self.hint.as_deref());
         if let Some(output) = &mut self.output {
-            output.show(colour(line, reachable, hint), &tooltip(line, reachable, hint));
+            let tip = tooltip(line, self.on_air_ms, reachable, hint);
+            output.show(colour(line, reachable, hint), &tip);
         }
     }
 }
@@ -193,11 +211,13 @@ impl TrayFeed {
         self.0.borrow_mut().hint_due = Some(due);
     }
 
-    /// StreamLoop answered, and its stream shows as `line`. The first answer ends Connecting's hint.
-    pub fn answered(&self, line: StreamLine) {
+    /// StreamLoop answered, and its stream shows as `line`, on air for `on_air_ms`. The first answer ends
+    /// Connecting's hint.
+    pub fn answered(&self, line: StreamLine, on_air_ms: Option<u64>) {
         let hint_due = {
             let mut feed = self.0.borrow_mut();
             feed.line = Some(line);
+            feed.on_air_ms = on_air_ms;
             feed.unreachable = false;
             feed.hint = None;
             feed.show();
@@ -267,7 +287,7 @@ impl TrayFeed {
     /// One closed-window poll: any failure counts as StreamLoop not answering.
     fn take(&self, status: Result<Status, ApiError>) {
         match status {
-            Ok(status) => self.answered(status_line(&status)),
+            Ok(status) => self.answered(status_line(&status), on_air_ms(&status)),
             Err(_) => self.unreachable(),
         }
     }
@@ -495,6 +515,8 @@ mod real {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
 
     fn line(word: &'static str, level: Level, reason: Option<&str>) -> StreamLine {
@@ -536,7 +558,7 @@ mod tests {
     fn grey_before_the_first_answer() {
         // Act
         let (waiting, failing) = (colour(None, true, None), colour(None, false, None));
-        let tip = tooltip(None, true, None);
+        let tip = tooltip(None, None, true, None);
 
         // Assert
         assert_eq!((waiting, failing), (TrayColour::Grey, TrayColour::Grey));
@@ -550,7 +572,7 @@ mod tests {
 
         // Act
         let shown = colour(Some(&live), false, None);
-        let tips = [tooltip(Some(&live), false, None), tooltip(None, false, None)];
+        let tips = [tooltip(Some(&live), None, false, None), tooltip(None, None, false, None)];
 
         // Assert
         assert_eq!(shown, TrayColour::Red);
@@ -564,7 +586,7 @@ mod tests {
 
         // Act
         let shown = colour(None, false, Some(hint));
-        let tip = tooltip(None, false, Some(hint));
+        let tip = tooltip(None, None, false, Some(hint));
 
         // Assert
         assert_eq!(shown, TrayColour::Red);
@@ -580,8 +602,8 @@ mod tests {
         let (live, hint) = (line("Live", Level::Ok, None), "StreamLoop did not start.");
 
         // Act
-        let answered = (colour(Some(&live), true, Some(hint)), tooltip(Some(&live), true, Some(hint)));
-        let lost = (colour(Some(&live), false, Some(hint)), tooltip(Some(&live), false, Some(hint)));
+        let answered = (colour(Some(&live), true, Some(hint)), tooltip(Some(&live), None, true, Some(hint)));
+        let lost = (colour(Some(&live), false, Some(hint)), tooltip(Some(&live), None, false, Some(hint)));
 
         // Assert
         assert_eq!(answered, (TrayColour::Green, "StreamLoop: Live".to_string()));
@@ -596,10 +618,72 @@ mod tests {
         ));
 
         // Act
-        let tip = tooltip(None, false, Some(&hint));
+        let tip = tooltip(None, None, false, Some(&hint));
 
         // Assert
         assert_cut_at_a_word(&tip, &format!("StreamLoop\n{hint}"));
+    }
+
+    #[test]
+    fn the_tooltip_says_how_long_the_stream_has_been_on_air() {
+        // Arrange: 31 h 12 min of encoder uptime
+        let live = line("Live", Level::Ok, None);
+        let on_air = Some(112_320_000);
+
+        // Act
+        let tip = tooltip(Some(&live), on_air, true, None);
+
+        // Assert
+        assert_eq!(tip, "StreamLoop: Live
+On air for 31h 12m");
+    }
+
+    #[test]
+    fn the_reason_follows_the_on_air_line_within_127_characters() {
+        // Arrange
+        let short = line("Recovering", Level::Warn, Some("Recovering the current video."));
+        let reason = "YouTube is blocking requests. Next try at 14:05. The slate is on air until the                       playlist loads again, and the encoder keeps the connection to Twitch open.";
+        let long = line("Recovering", Level::Warn, Some(reason));
+
+        // Act
+        let tips = [short, long].map(|l| tooltip(Some(&l), Some(7_500_000), true, None));
+
+        // Assert
+        assert_eq!(
+            tips[0],
+            "StreamLoop: Recovering
+On air for 2h 5m
+Recovering the current video."
+        );
+        assert_cut_at_a_word(
+            &tips[1],
+            &format!("StreamLoop: Recovering
+On air for 2h 5m
+{reason}"),
+        );
+    }
+
+    #[test]
+    fn on_air_time_comes_from_a_live_encoder_only() {
+        // Arrange
+        let status = |alive: bool, uptime: Value| -> Status {
+            serde_json::from_value(serde_json::json!({
+                "stream": { "state": "live" },
+                "supervisor": { "encoder": { "alive": alive, "uptimeS": uptime } }
+            }))
+            .unwrap()
+        };
+
+        // Act
+        let times = [
+            on_air_ms(&status(true, 3725.into())),
+            on_air_ms(&status(false, 3725.into())),
+            on_air_ms(&status(true, Value::Null)),
+            on_air_ms(&Status::default()),
+        ];
+
+        // Assert
+        assert_eq!(times, [Some(3_725_000), None, None, None]);
     }
 
     #[test]
@@ -609,7 +693,7 @@ mod tests {
         let off_air = line("Off air", Level::Err, Some("The encoder is not running."));
 
         // Act
-        let tips = [tooltip(Some(&live), true, None), tooltip(Some(&off_air), true, None)];
+        let tips = [tooltip(Some(&live), None, true, None), tooltip(Some(&off_air), None, true, None)];
 
         // Assert
         assert_eq!(
@@ -653,7 +737,7 @@ mod tests {
         ];
 
         // Act
-        let tips = lines.each_ref().map(|l| tooltip(Some(l), true, None));
+        let tips = lines.each_ref().map(|l| tooltip(Some(l), None, true, None));
 
         // Assert
         assert_cut_at_a_word(&tips[0], &format!("StreamLoop: Off air\n{plain}"));
@@ -674,7 +758,7 @@ mod tests {
         let off_air = line("Off air", Level::Err, Some(&long_word));
 
         // Act
-        let tip = tooltip(Some(&off_air), true, None);
+        let tip = tooltip(Some(&off_air), None, true, None);
 
         // Assert
         assert_eq!(tip.encode_utf16().count(), 127);

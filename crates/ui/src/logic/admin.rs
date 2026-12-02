@@ -667,6 +667,7 @@ mod tests {
                 alive,
                 speed,
                 restarts,
+                ..Default::default()
             }),
             ..Default::default()
         };

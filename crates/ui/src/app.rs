@@ -25,7 +25,7 @@ use crate::{
         BG, ERROR_TEXT, FONT, GREEN, MUTED, TEXT, TOAST_ERROR_BG, TOAST_ERROR_BORDER,
         TOAST_SUCCESS_BG, TOAST_SUCCESS_BORDER,
     },
-    tray::TrayFeed,
+    tray::{TrayFeed, on_air_ms},
     widgets::{PAGE_LINE_HEIGHT, RestartNote},
     wizard::WizardView,
 };
@@ -360,7 +360,7 @@ impl AppView {
                 let api = client.clone();
                 match cx.background_spawn(async move { api.status() }).await {
                     Ok(status) => {
-                        tray.answered(status_line(&status));
+                        tray.answered(status_line(&status), on_air_ms(&status));
                         cx.update_window(window, |_, window, cx| {
                             this.update(cx, |app, cx| {
                                 app.starting = None;
@@ -449,7 +449,7 @@ impl AppView {
         });
         // The stream card's line, so an update running shows as Updating.
         if let Some(line) = dashboard.read(cx).tray_line(cx) {
-            self.tray.answered(line);
+            self.tray.answered(line, on_air_ms(&status));
         }
     }
 
@@ -722,6 +722,31 @@ mod tests {
             "StreamLoop\nCan't reach StreamLoop. Retrying..."
         );
         assert_eq!(tray.borrow().now(), (TrayColour::Green, "StreamLoop: Live"));
+    }
+
+    #[gpui::test]
+    fn the_tray_says_how_long_the_stream_has_been_on_air_while_the_window_is_open(
+        cx: &mut TestAppContext,
+    ) {
+        // Arrange
+        let fake = FakeApi::new();
+        answer_polls(&fake);
+        let shell = test_support::shell(fake.clone());
+        let tray = record_tray(&shell);
+        open_shell(cx, &shell, None);
+        let mut live = status_json("live", false);
+        live["supervisor"]["encoder"]["uptimeS"] = json!(171_000);
+
+        // Act
+        fake.reply("GET", "/api/status", Ok(live));
+        cx.executor().advance_clock(POLL_EVERY);
+
+        // Assert
+        assert_eq!(
+            tray.borrow().now(),
+            (TrayColour::Green, "StreamLoop: Live
+On air for 47h 30m")
+        );
     }
 
     #[gpui::test]
