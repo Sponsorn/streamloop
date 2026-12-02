@@ -34,7 +34,7 @@ fn layout_covers_every_path_the_layout_struct_names() {
     let named = [
         &l.ffmpeg, &l.ytdlp, &l.deno, &l.plugins, &l.token_server, &l.slate, &l.data, &l.exe,
         &l.app_dir, &l.config_example, &l.stopped_marker, &l.rolled_back, &l.setup_report,
-        &l.waiting_for_start, &l.update_state,
+        &l.waiting_for_start, &l.update_state, &l.twitch_auth,
     ];
     let layout = full_layout();
 

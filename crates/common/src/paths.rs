@@ -31,6 +31,8 @@ pub struct Layout {
     pub waiting_for_start: PathBuf,
     /// The update's progress for the dashboard, written while a landing runs.
     pub update_state: PathBuf,
+    /// The channel's Twitch sign-in; the refresh token in it is a DPAPI blob.
+    pub twitch_auth: PathBuf,
 }
 
 /// The token server an install runs.
@@ -90,6 +92,7 @@ impl Layout {
             setup_report: at("data/setup-check.json"),
             waiting_for_start: at("data/waiting-for-start"),
             update_state: at("data/update-state.json"),
+            twitch_auth: at("data/twitch-auth.json"),
         }
     }
 }
@@ -323,6 +326,7 @@ mod tests {
         let l = Layout::new(root);
         // Assert
         assert_eq!(l.update_state, root.join("data").join("update-state.json"));
+        assert_eq!(l.twitch_auth, root.join("data").join("twitch-auth.json"));
     }
 
     #[test]
