@@ -1,8 +1,8 @@
 //! The dashboard (index.html `#view-dashboard`): the banners, the header and the five tabs.
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext, Context, Entity, FontWeight, Hsla, IntoElement, Render,
-    ScrollHandle, Window, div, prelude::*, px, relative, rgb, transparent_black,
+    AnyElement, AnyView, App, AppContext, Context, Div, Entity, FontWeight, Hsla, IntoElement,
+    Render, ScrollHandle, Window, div, prelude::*, px, relative, rgb, transparent_black,
 };
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::component::{
@@ -19,13 +19,15 @@ use crate::{
     monitor::MonitorView,
     playback::PlaybackView,
     settings::SettingsView,
-    theme::{BORDER, MAX_WIDTH, MUTED, RED, SURFACE, SURFACE_HOVER, TEXT, WHITE, YELLOW},
+    theme::{BG, BORDER, MAX_WIDTH, MUTED, RED, SURFACE, SURFACE_HOVER, TEXT, WHITE, YELLOW},
+    twitch_signin::LAPSED,
     update::UpdateFlow,
     webhooks::WebhooksView,
     widgets::{FollowFocus, Followed, PAGE_LINE_HEIGHT, page_scrollbar, reveal_on_focus},
 };
 
 const LOST_TEXT: &str = "Can't reach the server. The dashboard may be out of date.";
+const LAPSED_TEXT: &str = "The Twitch sign-in ended. Open Settings and press Connect Twitch.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -196,6 +198,8 @@ pub struct DashboardView {
     selected: Tab,
     uptime_ms: Option<u64>,
     connection_lost: bool,
+    /// The last poll that answered found the Twitch sign-in lapsed.
+    twitch_lapsed: bool,
     scroll: ScrollHandle,
     followed: Followed,
 }
@@ -231,6 +235,7 @@ impl DashboardView {
             selected: Tab::Monitor,
             uptime_ms: None,
             connection_lost: false,
+            twitch_lapsed: false,
             scroll: ScrollHandle::new(),
             followed: Followed::default(),
         }
@@ -287,6 +292,11 @@ impl DashboardView {
         if !update_running(self.flow.read(cx).progress()) {
             self.uptime_ms = Some(status.uptime_ms);
         }
+        self.twitch_lapsed = status
+            .twitch
+            .as_ref()
+            .and_then(|twitch| twitch.sign_in.as_ref())
+            .is_some_and(|sign_in| sign_in.state == LAPSED);
         for (_, tab) in &self.tabs {
             tab.poll(status, events, update, now, window, cx);
         }
@@ -405,18 +415,27 @@ fn unsaved_dot(tab: Tab) -> impl IntoElement {
 }
 
 fn lost_banner() -> impl IntoElement {
+    banner(LOST_TEXT, RED, WHITE)
+}
+
+/// Until a poll finds the sign-in working again or gone.
+fn lapsed_banner() -> impl IntoElement {
+    banner(LAPSED_TEXT, YELLOW, BG).id("twitch-lapse-banner")
+}
+
+fn banner(text: &'static str, colour: u32, text_colour: u32) -> Div {
     div()
         .w_full()
         .flex()
         .justify_center()
         .px_4()
         .py(px(10.))
-        .bg(rgb(RED))
+        .bg(rgb(colour))
         .child(
-            Label::new(LOST_TEXT)
+            Label::new(text)
                 .text_size(px(14.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(WHITE)),
+                .text_color(rgb(text_colour)),
         )
 }
 
@@ -448,6 +467,7 @@ impl Render for DashboardView {
             .flex()
             .flex_col()
             .when(self.connection_lost, |d| d.child(lost_banner()))
+            .when(self.twitch_lapsed, |d| d.child(lapsed_banner()))
             .child(self.flow.clone())
             .child(
                 div()
@@ -463,7 +483,7 @@ impl Render for DashboardView {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::RefCell, rc::Rc, sync::Arc};
 
     use gpui::{AppContext, TestAppContext, WindowOptions, point};
     use gpui_kit::test::TestWindowExt;
@@ -471,8 +491,29 @@ mod tests {
     use super::*;
     use crate::{
         api::fake::FakeApi,
-        test_support::{answer_polls, config_json, open_app},
+        app::POLL_EVERY,
+        test_support::{
+            answer_polls, banner_texts, config_json, open_app, sign_in_json, status_json,
+        },
     };
+
+    const LAPSED_BANNER: &str = "The Twitch sign-in ended. Open Settings and press Connect Twitch.";
+
+    /// A live dashboard whose status carries a Twitch sign-in in `state`, or none, as from a control process
+    /// older than the sign-in.
+    fn signed_in(state: Option<&str>) -> Arc<FakeApi> {
+        let fake = FakeApi::new();
+        answer_polls(&fake);
+        let mut status = status_json("live", false);
+        match state {
+            Some(state) => status["twitch"]["signIn"] = sign_in_json(state, Some("mychannel")),
+            None => {
+                status["twitch"].as_object_mut().unwrap().remove("signIn");
+            }
+        }
+        fake.reply("GET", "/api/status", Ok(status));
+        fake
+    }
 
     struct Recorder {
         tab: Tab,
@@ -677,6 +718,61 @@ mod tests {
             dashboard.read_with(cx, |d, _| d.scroll_offset()) > px(0.),
             "clicking the scrollbar scrolled the page"
         );
+    }
+
+    #[gpui::test]
+    fn a_lapsed_sign_in_shows_a_banner(cx: &mut TestAppContext) {
+        // Arrange
+        let fake = signed_in(Some("lapsed"));
+
+        // Act
+        let (_, window) = open_app(cx, fake);
+
+        // Assert
+        assert_eq!(banner_texts(cx, window), [LAPSED_BANNER]);
+    }
+
+    #[gpui::test]
+    fn no_banner_while_signed_in(cx: &mut TestAppContext) {
+        // Arrange
+        let fake = signed_in(Some("signed-in"));
+
+        // Act
+        let (_, window) = open_app(cx, fake);
+
+        // Assert
+        assert!(banner_texts(cx, window).is_empty());
+    }
+
+    #[gpui::test]
+    fn no_banner_from_a_control_process_without_the_sign_in(cx: &mut TestAppContext) {
+        // Arrange
+        let fake = signed_in(None);
+
+        // Act
+        let (_, window) = open_app(cx, fake);
+
+        // Assert
+        assert!(banner_texts(cx, window).is_empty());
+    }
+
+    #[gpui::test]
+    fn the_banner_goes_once_a_poll_finds_the_sign_in_working(cx: &mut TestAppContext) {
+        // Arrange
+        let fake = signed_in(Some("lapsed"));
+        let (_, window) = open_app(cx, fake.clone());
+        let lapsed = banner_texts(cx, window);
+        let mut status = status_json("live", false);
+        status["twitch"]["signIn"] = sign_in_json("signed-in", Some("mychannel"));
+        fake.reply("GET", "/api/status", Ok(status));
+
+        // Act
+        cx.executor().advance_clock(POLL_EVERY);
+        cx.run_until_parked();
+
+        // Assert
+        assert_eq!(lapsed, [LAPSED_BANNER]);
+        assert!(banner_texts(cx, window).is_empty());
     }
 
     #[test]

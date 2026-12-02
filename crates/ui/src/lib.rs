@@ -23,6 +23,7 @@ pub mod start;
 mod test_support;
 pub mod theme;
 pub mod tray;
+pub mod twitch_signin;
 pub mod ui_log;
 pub mod update;
 pub mod videos;

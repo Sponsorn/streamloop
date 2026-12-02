@@ -1,11 +1,9 @@
 //! The Settings tab (index.html `#panel-settings`): playlists, the stream, the Twitch check,
 //! startup, updates and Quit StreamLoop.
 
-use std::time::Duration;
-
 use gpui::{
-    AnyElement, App, AppContext, ClipboardItem, Context, Div, Entity, FontWeight, HighlightStyle,
-    IntoElement, Render, SharedString, Subscription, Window, div, prelude::*, px, relative, rgb,
+    AnyElement, App, AppContext, Context, Div, Entity, FontWeight, HighlightStyle, IntoElement,
+    Render, SharedString, Subscription, Window, div, prelude::*, px, rgb,
 };
 use gpui_kit::component::{
     Disableable, Sizable,
@@ -27,12 +25,13 @@ use crate::{
         autostart_label, changed_fields,
     },
     quit,
-    theme::{ACCENT, BG, BORDER, MONO_FONT, MUTED, TEXT},
+    theme::MUTED,
+    twitch_signin::{SignInEvent, TwitchSignInView},
     update::UpdateFlow,
     widgets::{
         ActionView, Busy, PlaylistRowIds, PlaylistRows, RestartNote, Run, SAVE_RESET, btn,
-        form_group, hint, list_item, put_text, reload_warning, reveal_on_focus, rich, save_bar,
-        section, settings_panel, summary_button, text_input, text_of, toggle_row,
+        form_group, hint, put_text, reload_warning, reveal_on_focus, rich, save_bar, section,
+        settings_panel, summary_button, text_input, text_of, toggle_row,
     },
 };
 
@@ -55,11 +54,9 @@ const INGEST_HINT: &str =
     "The default is rtmp://live.twitch.tv/app. A blank field keeps the saved URL.";
 const TWITCH_LABEL: &str = "Check that Twitch is receiving the stream";
 const TWITCH_DESC: &str = "Restart the stream when the encoder runs but the channel is offline, or when the picture on Twitch stops moving (for example after Twitch's 48-hour disconnect)";
-const HOWTO: &str = "How do I get Twitch API credentials?";
-const CONSOLE_URL: &str = "https://dev.twitch.tv/console/apps";
-const REDIRECT_URL: &str = "https://localhost";
-/// admin.js `copyRedirectUrl` shows "Copied" this long.
-const COPIED_FOR: Duration = Duration::from_secs(2);
+const OWN_APP: &str = "Use your own Twitch app instead";
+/// The config fields a Twitch sign-in saves.
+const SIGN_IN_FIELDS: [&str; 2] = ["twitchLivenessEnabled", "twitchChannel"];
 const AUTOSTART_LABEL: &str = "Run on Windows startup";
 const AUTO_START_LABEL: &str = "Start the stream when StreamLoop starts";
 const AUTO_START_DESC: &str = "When off, StreamLoop comes up without streaming and waits for Start";
@@ -82,14 +79,13 @@ pub struct SettingsView {
     /// Masked. It shows what the server sent, `********` for a saved secret.
     client_secret: Entity<InputState>,
     channel: Entity<InputState>,
+    sign_in: Entity<TwitchSignInView>,
     /// `supervisor.streamKeySet`: the state line, Set or Replace, and the key's placeholder.
     key_set: bool,
     key_saving: bool,
     twitch_enabled: bool,
-    howto_open: bool,
-    /// Copy reads "Copied" while set. Each copy counts up, so only the last one's timer clears it.
-    copied: bool,
-    copies: usize,
+    /// The fields of an install's own Twitch app show.
+    own_app_open: bool,
     /// `settingsConfig`: the config the form was filled from, which a save is measured against.
     loaded: Value,
     /// `settingsLoaded`.
@@ -112,6 +108,7 @@ pub struct SettingsView {
     ytdlp_updating: bool,
     ytdlp_result: SharedString,
     _notes: Subscription,
+    _sign_in_changed: Subscription,
 }
 
 impl SettingsView {
@@ -122,6 +119,12 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let playlists = cx.new(|_| PlaylistRows::new(app.clone(), ROW_IDS));
+        let sign_in = cx.new(|_| TwitchSignInView::new(app.clone()));
+        let sign_in_changed = cx.subscribe_in(
+            &sign_in,
+            window,
+            |this, _, SignInEvent::Changed, window, cx| this.reload_sign_in_fields(window, cx),
+        );
         let (_, _, key_placeholder) = stream_key_state(false);
         let input = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
@@ -144,12 +147,11 @@ impl SettingsView {
                     .placeholder("Your Twitch application Client Secret")
             }),
             channel: input("Your Twitch channel name (lowercase)", window, cx),
+            sign_in,
             key_set: false,
             key_saving: false,
             twitch_enabled: false,
-            howto_open: false,
-            copied: false,
-            copies: 0,
+            own_app_open: false,
             loaded: Value::Null,
             form_loaded: false,
             form_loads: 0,
@@ -166,6 +168,7 @@ impl SettingsView {
             ytdlp_updating: false,
             ytdlp_result: SharedString::default(),
             _notes: RestartNote::observe(cx),
+            _sign_in_changed: sign_in_changed,
         }
     }
 
@@ -222,6 +225,39 @@ impl SettingsView {
         self.loaded = config;
         self.form_loaded = true;
         cx.notify();
+    }
+
+    /// A sign-in saved the Twitch check's switch and channel. Both come from the server again, as saved, and
+    /// the rest of the form keeps what was typed.
+    fn reload_sign_in_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.form_loaded {
+            self.load_form(window, cx);
+            return;
+        }
+        let client = self.app.client.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = cx.background_spawn(async move { client.config() }).await;
+            this.update_in(cx, |this, window, cx| match answer {
+                Ok(config) if this.form_loaded => {
+                    let settings = Config::from_value(&config);
+                    this.twitch_enabled = settings.twitch_liveness_enabled;
+                    put_text(&this.channel, &settings.twitch_channel, window, cx);
+                    for field in SIGN_IN_FIELDS {
+                        this.loaded[field] = config[field].clone();
+                    }
+                    cx.notify();
+                }
+                // A save's own reload since then fills the whole form.
+                Ok(_) => {}
+                Err(err) => this.app.toast(
+                    format!("Could not load settings: {err}"),
+                    ToastKind::Error,
+                    cx,
+                ),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// admin.js `renderStreamKeyState`.
@@ -378,26 +414,6 @@ impl SettingsView {
                 this.save_label = SAVE_LABEL;
                 this.save_disabled = false;
                 cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// admin.js `copyRedirectUrl`.
-    fn copy_redirect_url(&mut self, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(REDIRECT_URL.to_string()));
-        self.copies += 1;
-        let copy = self.copies;
-        self.copied = true;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(COPIED_FOR).await;
-            this.update(cx, |this, cx| {
-                if this.copies == copy {
-                    this.copied = false;
-                    cx.notify();
-                }
             })
             .ok();
         })
@@ -589,6 +605,29 @@ impl SettingsView {
                 this.twitch_enabled = *checked;
                 cx.notify();
             }));
+        section("Twitch Liveness Check")
+            .child(toggle_row(TWITCH_LABEL, &[TWITCH_DESC.into()], toggle))
+            .child(self.sign_in.clone())
+            .child(self.render_own_app(cx))
+    }
+
+    /// The fields of an install's own Twitch app, folded under their summary: for an install whose
+    /// bundled app stops working. The save bar saves them.
+    fn render_own_app(&self, cx: &mut Context<Self>) -> Div {
+        let summary = summary_button("set-twitch-own-app", OWN_APP, self.own_app_open).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.own_app_open = !this.own_app_open;
+                cx.notify();
+            }),
+        );
+        div()
+            .mt(px(8.))
+            .child(div().flex().py(px(4.)).child(reveal_on_focus(summary)))
+            .when(self.own_app_open, |d| d.child(self.render_own_app_fields()))
+    }
+
+    /// admin.css `.twitch-fields`.
+    fn render_own_app_fields(&self) -> Div {
         let channel_hint = rich(
             &[
                 Run::Plain("The channel name from your Twitch URL: twitch.tv/"),
@@ -599,201 +638,47 @@ impl SettingsView {
                 ..HighlightStyle::default()
             },
         );
-        section("Twitch Liveness Check")
-            .child(toggle_row(TWITCH_LABEL, &[TWITCH_DESC.into()], toggle))
-            .child(self.render_howto(cx))
+        settings_panel()
+            .mt(px(4.))
+            .child(form_group(
+                "Twitch Client ID",
+                text_input(
+                    &self.client_id,
+                    "set-twitch-client-id",
+                    "Twitch Client ID",
+                    false,
+                ),
+                None,
+            ))
+            .child(form_group(
+                "Twitch Client Secret",
+                text_input(
+                    &self.client_secret,
+                    "set-twitch-client-secret",
+                    "Twitch Client Secret",
+                    false,
+                ),
+                None,
+            ))
             .child(
-                // admin.css `.twitch-fields`.
-                settings_panel()
-                    .mt(px(12.))
-                    .child(form_group(
-                        "Twitch Client ID",
-                        text_input(
-                            &self.client_id,
-                            "set-twitch-client-id",
-                            "Twitch Client ID",
-                            false,
-                        ),
-                        None,
-                    ))
-                    .child(form_group(
-                        "Twitch Client Secret",
-                        text_input(
-                            &self.client_secret,
-                            "set-twitch-client-secret",
-                            "Twitch Client Secret",
-                            false,
-                        ),
-                        None,
-                    ))
-                    .child(
-                        form_group(
-                            "Twitch Channel Name",
-                            text_input(
-                                &self.channel,
-                                "set-twitch-channel",
-                                "Twitch Channel Name",
-                                false,
-                            ),
-                            None,
-                        )
-                        .child(
-                            div()
-                                .mt(px(2.))
-                                .text_size(px(11.))
-                                .text_color(rgb(MUTED))
-                                .child(channel_hint),
-                        ),
+                form_group(
+                    "Twitch Channel Name",
+                    text_input(
+                        &self.channel,
+                        "set-twitch-channel",
+                        "Twitch Channel Name",
+                        false,
                     ),
-            )
-    }
-
-    /// index.html's `details.wiz-collapsible`: the summary opens and closes the steps.
-    fn render_howto(&self, cx: &mut Context<Self>) -> Div {
-        let summary = summary_button("set-twitch-howto", HOWTO, self.howto_open).on_click(
-            cx.listener(|this, _, _, cx| {
-                this.howto_open = !this.howto_open;
-                cx.notify();
-            }),
-        );
-        div()
-            .mt(px(8.))
-            .child(div().flex().py(px(4.)).child(reveal_on_focus(summary)))
-            .when(self.howto_open, |d| d.child(self.render_steps(cx)))
-    }
-
-    /// index.html's `ol.wiz-instructions`, with its bold and italic words.
-    fn render_steps(&self, cx: &mut Context<Self>) -> Div {
-        use Run::{Em, Plain, Strong};
-        let strong = HighlightStyle {
-            color: Some(rgb(TEXT).into()),
-            font_weight: Some(FontWeight::MEDIUM),
-            ..HighlightStyle::default()
-        };
-        let line = |runs: &[Run]| rich(runs, strong);
-        let link = Button::new("set-twitch-console-link")
-            .link()
-            .accessibility_label("dev.twitch.tv/console/apps")
-            .child(
-                Label::new("dev.twitch.tv/console/apps")
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(TEXT)),
-            )
-            .on_click(|_, _, cx| cx.open_url(CONSOLE_URL));
-        // A space's width between the link and the words around it.
-        let first = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(3.5))
-            .child(line(&[Plain("Go to")]))
-            .child(reveal_on_focus(link))
-            .child(line(&[
-                Plain("and log in with "),
-                Strong("the Twitch account you stream from"),
-            ]));
-        let form = div().child(line(&[Plain("Fill in the form:")])).child(
-            // admin.css `.wiz-sublist`.
-            div()
-                .my(px(6.))
-                .child(bullet(line(&[
-                    Strong("Name"),
-                    Plain(": anything you like (e.g. "),
-                    Em("StreamLoop"),
-                    Plain(")"),
-                ])))
-                .child(bullet(
+                    None,
+                )
+                .child(
                     div()
-                        .child(line(&[
-                            Strong("OAuth Redirect URLs"),
-                            Plain(": copy the value below, paste it in, and click "),
-                            Strong("Add"),
-                            Plain(". Twitch requires it; StreamLoop doesn't use it."),
-                        ]))
-                        .child(self.render_copy_row(cx)),
-                ))
-                .child(bullet(line(&[
-                    Strong("Category"),
-                    Plain(": select "),
-                    Strong("Application Integration"),
-                ])))
-                .child(bullet(line(&[
-                    Strong("Client Type"),
-                    Plain(": select "),
-                    Strong("Confidential"),
-                ]))),
-        );
-        let steps: [AnyElement; 7] = [
-            first.into_any_element(),
-            line(&[Plain("Click "), Strong("Register Your Application")]).into_any_element(),
-            form.into_any_element(),
-            line(&[Plain("Click "), Strong("Create")]).into_any_element(),
-            line(&[
-                Plain("Back in the app list, click "),
-                Strong("Manage"),
-                Plain(" on your new app."),
-            ])
-            .into_any_element(),
-            line(&[
-                Plain("Copy the "),
-                Strong("Client ID"),
-                Plain(" and paste it below"),
-            ])
-            .into_any_element(),
-            line(&[
-                Plain("Click "),
-                Strong("New Secret"),
-                Plain(", confirm, then copy the "),
-                Strong("Client Secret"),
-                Plain(" and paste it below. Twitch shows it only once."),
-            ])
-            .into_any_element(),
-        ];
-        // admin.css `.wiz-instructions`.
-        div()
-            .mt(px(8.))
-            .text_size(px(13.))
-            .text_color(rgb(MUTED))
-            .line_height(relative(1.7))
-            .children(
-                steps
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, step)| list_item(format!("{}.", index + 1), step)),
-            )
-    }
-
-    /// admin.css `.wiz-copy-row`: the redirect URL and Copy, which turns green as "Copied".
-    fn render_copy_row(&self, cx: &mut Context<Self>) -> Div {
-        let copy = Button::new("copy-redirect-btn")
-            .label(if self.copied { "Copied" } else { "Copy" })
-            .small()
-            .h(px(28.))
-            .px(px(12.))
-            // admin.css `.btn-copied`, through the theme's success button.
-            .when(self.copied, |button| button.success())
-            .on_click(cx.listener(|this, _, _, cx| this.copy_redirect_url(cx)));
-        div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .mt(px(6.))
-            .px(px(12.))
-            .py(px(8.))
-            .bg(rgb(BG))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .rounded(px(8.))
-            .child(
-                div().flex_1().min_w_0().child(
-                    Label::new(REDIRECT_URL)
-                        .font_family(MONO_FONT)
-                        .text_size(px(13.))
-                        .text_color(rgb(ACCENT)),
+                        .mt(px(2.))
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .child(channel_hint),
                 ),
             )
-            .child(reveal_on_focus(copy))
     }
 
     fn render_startup(&self, cx: &mut Context<Self>) -> Div {
@@ -906,11 +791,17 @@ impl TabView for SettingsView {
         self.load_autostart(cx);
     }
 
-    /// admin.js `switchTab('settings')`: the form again only when it is not loaded.
+    /// admin.js `switchTab('settings')`: the form again only when it is not loaded. The Twitch sign-in is
+    /// read each time.
     fn on_tab_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.form_loaded && !self.form_loading {
             self.load_form(window, cx);
         }
+        self.sign_in.update(cx, |sign_in, cx| sign_in.load(cx));
+    }
+
+    fn on_tab_hidden(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.sign_in.update(cx, |sign_in, _| sign_in.stop());
     }
 
     fn unsaved(&self, cx: &App) -> bool {
@@ -946,21 +837,6 @@ impl Render for SettingsView {
     }
 }
 
-/// One `<li>` of `.wiz-sublist`: a disc in its 16 px margin.
-fn bullet(content: impl IntoElement) -> Div {
-    div()
-        .flex()
-        .child(
-            div()
-                .w(px(16.))
-                .flex_shrink_0()
-                .flex()
-                .justify_center()
-                .child("•"),
-        )
-        .child(div().flex_1().min_w_0().child(content))
-}
-
 /// admin.css `.action-row`: its buttons, then the `.result-line`.
 fn action_row(buttons: impl IntoIterator<Item = Button>, result: SharedString) -> Div {
     div()
@@ -986,12 +862,12 @@ mod tests {
     use super::*;
     use crate::{
         api::{ApiError, fake::FakeApi},
-        app::{AppView, TOAST_FOR},
+        app::{AppView, POLL_EVERY, TOAST_FOR},
         dashboard::Tab,
         quit::{QUIT_DETAIL, QUIT_TITLE},
         test_support::{
             UPDATE_RUNNING, answer_polls, config_json, count, open_app, painted, reveal_in_page,
-            saved_json, shows,
+            saved_json, shows, sign_in_json,
         },
         widgets::{SAVE_RESET, UNSAVED},
     };
@@ -1013,8 +889,8 @@ mod tests {
         open_settings_with(cx, Ok(config), autostart_json(false, None, false))
     }
 
-    /// Opens the dashboard on `config` and `autostart`, then the Settings tab. Every POST the tab
-    /// sends answers as Node does when it works.
+    /// Opens the dashboard on `config` and `autostart`, then the Settings tab, with no Twitch sign-in. Every
+    /// POST the tab sends answers as Node does when it works.
     fn open_settings_with(
         cx: &mut TestAppContext,
         config: Result<Value, ApiError>,
@@ -1037,6 +913,11 @@ mod tests {
             Ok(json!({ "ok": true, "version": "2026.11.01" })),
         );
         fake.reply("POST", "/api/quit", Ok(json!({ "ok": true })));
+        fake.reply(
+            "GET",
+            "/api/twitch/auth",
+            Ok(sign_in_json("signed-out", None)),
+        );
         let (app, window) = open_app(cx, fake.clone());
         click(cx, window, "tab-settings");
         cx.run_until_parked();
@@ -1074,14 +955,15 @@ mod tests {
     }
 
     /// Controls the wheel can be sent to: the window draws only part of the tab.
-    const LANDMARKS: [&str; 15] = [
+    const LANDMARKS: [&str; 16] = [
         "tab-settings",
         "set-add-playlist",
         "set-ingest",
         "set-stream-key",
         "set-stream-key-btn",
         "twitch-enabled-toggle",
-        "set-twitch-howto",
+        "twitch-connect",
+        "set-twitch-own-app",
         "set-twitch-client-id",
         "set-twitch-client-secret",
         "set-twitch-channel",
@@ -1235,6 +1117,7 @@ mod tests {
         // Arrange
         let (fake, window, app) = open_settings(cx, config_json());
         let view = settings(cx, &app);
+        click(cx, window, "set-twitch-own-app");
         type_into(cx, window, "set-twitch-channel", "otherchannel");
 
         // Act
@@ -1332,6 +1215,7 @@ mod tests {
         }
         assert_eq!(checked(cx, window, "twitch-enabled-toggle"), Some(true));
         assert_eq!(checked(cx, window, "autostart-toggle"), Some(true));
+        click(cx, window, "set-twitch-own-app");
         reveal(cx, window, "set-twitch-channel");
         assert!(shows(
             cx,
@@ -1556,6 +1440,8 @@ mod tests {
         assert_eq!(config_posts(&fake).len(), 1);
 
         type_into(cx, window, "set-ingest", " rtmp://ingest.test/app ");
+        // The own app's fields, under their fold, still save.
+        click(cx, window, "set-twitch-own-app");
         type_into(cx, window, "set-twitch-client-id", " myclient ");
         type_into(cx, window, "set-twitch-client-secret", " new secret ");
         type_into(cx, window, "set-twitch-channel", " loopchannel ");
@@ -1792,68 +1678,114 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_credentials_link_opens_the_twitch_console(cx: &mut TestAppContext) {
-        let (fake, window, _) = open_settings(cx, config_json());
-        assert_eq!(
-            button(cx, window, "set-twitch-howto").0.as_deref(),
-            Some("How do I get Twitch API credentials?")
-        );
-        assert!(!present(cx, window, "set-twitch-console-link"));
-        assert!(!shows(cx, window, "Click Register Your Application"));
+    fn the_seven_steps_are_gone(cx: &mut TestAppContext) {
+        // Arrange
+        let (_, window, _) = open_settings(cx, config_json());
 
-        click(cx, window, "set-twitch-howto");
+        // Act
+        reveal(cx, window, "twitch-enabled-toggle");
 
-        assert!(shows(cx, window, "Click Register Your Application"));
-        assert!(shows(
-            cx,
-            window,
-            "Name: anything you like (e.g. StreamLoop)"
-        ));
-        click(cx, window, "set-twitch-console-link");
-        assert_eq!(
-            cx.opened_url().as_deref(),
-            Some("https://dev.twitch.tv/console/apps")
-        );
-        assert!(fake.posts().is_empty());
-
-        click(cx, window, "set-twitch-howto");
-        assert!(!present(cx, window, "set-twitch-console-link"));
+        // Assert
+        assert!(!present(cx, window, "set-twitch-howto"));
+        assert!(!shows(cx, window, "How do I get Twitch API credentials?"));
+        assert!(!shows(cx, window, "Register Your Application"));
     }
 
     #[gpui::test]
-    fn copy_puts_the_redirect_url_on_the_clipboard(cx: &mut TestAppContext) {
+    fn the_own_app_fields_are_folded_away(cx: &mut TestAppContext) {
+        // Arrange
         let (_, window, _) = open_settings(cx, config_json());
-        click(cx, window, "set-twitch-howto");
-        assert!(shows(cx, window, "https://localhost"));
-        assert_eq!(
-            button(cx, window, "copy-redirect-btn"),
-            (Some("Copy".into()), false)
-        );
+        let fields = [
+            "set-twitch-client-id",
+            "set-twitch-client-secret",
+            "set-twitch-channel",
+        ];
+        let folded = fields.map(|id| present(cx, window, id));
 
-        click(cx, window, "copy-redirect-btn");
+        // Act
+        click(cx, window, "set-twitch-own-app");
 
+        // Assert
+        assert_eq!(folded, [false; 3]);
         assert_eq!(
-            cx.read_from_clipboard()
-                .and_then(|item| item.text())
-                .as_deref(),
-            Some("https://localhost")
+            button(cx, window, "set-twitch-own-app").0.as_deref(),
+            Some("Use your own Twitch app instead")
         );
-        assert_eq!(
-            button(cx, window, "copy-redirect-btn").0.as_deref(),
-            Some("Copied")
+        assert_eq!(fields.map(|id| present(cx, window, id)), [true; 3]);
+    }
+
+    /// Settings with Connect pressed, the code out, and the server about to answer that the sign-in finished
+    /// and saved `mychannel` with the check on.
+    fn waiting_for_approval(
+        cx: &mut TestAppContext,
+    ) -> (Arc<FakeApi>, AnyWindowHandle, Entity<SettingsView>) {
+        let (fake, window, app) = open_settings(cx, config_json());
+        fake.reply(
+            "POST",
+            "/api/twitch/connect",
+            Ok(sign_in_json("waiting", None)),
         );
-        cx.executor().advance_clock(Duration::from_millis(1000));
-        // A second copy starts the two seconds again.
-        click(cx, window, "copy-redirect-btn");
-        cx.executor().advance_clock(Duration::from_millis(1999));
-        assert_eq!(
-            button(cx, window, "copy-redirect-btn").0.as_deref(),
-            Some("Copied")
+        fake.reply("GET", "/api/twitch/auth", Ok(sign_in_json("waiting", None)));
+        click(cx, window, "twitch-connect");
+        cx.run_until_parked();
+        let mut saved = config_json();
+        saved["twitchLivenessEnabled"] = json!(true);
+        saved["twitchChannel"] = json!("mychannel");
+        fake.reply("GET", "/api/config", Ok(saved));
+        (fake, window, settings(cx, &app))
+    }
+
+    /// Twitch approves the code, and the next poll reads it.
+    fn approve(cx: &mut TestAppContext, fake: &FakeApi) {
+        fake.reply(
+            "GET",
+            "/api/twitch/auth",
+            Ok(sign_in_json("signed-in", Some("mychannel"))),
         );
-        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.executor().advance_clock(POLL_EVERY);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_finished_sign_in_reloads_the_form(cx: &mut TestAppContext) {
+        // Arrange
+        let (fake, window, view) = waiting_for_approval(cx);
+        let reads = count(&fake, "GET", "/api/config");
+
+        // Act
+        approve(cx, &fake);
+
+        // Assert
+        assert_eq!(count(&fake, "GET", "/api/config"), reads + 1);
         assert_eq!(
-            button(cx, window, "copy-redirect-btn").0.as_deref(),
-            Some("Copy")
+            view.read_with(cx, |view, cx| view.values(cx))[3],
+            "mychannel"
+        );
+        assert_eq!(checked(cx, window, "twitch-enabled-toggle"), Some(true));
+        assert!(
+            !present(cx, window, "save-bar"),
+            "the form matches what the server saved"
+        );
+    }
+
+    #[gpui::test]
+    fn a_finished_sign_in_keeps_unsaved_edits(cx: &mut TestAppContext) {
+        // Arrange
+        let (fake, window, view) = waiting_for_approval(cx);
+        type_into(cx, window, "set-ingest", "rtmp://ingest.test/app");
+
+        // Act
+        approve(cx, &fake);
+        let edited = view.read_with(cx, |view, cx| view.values(cx));
+        save(cx, window);
+
+        // Assert
+        assert_eq!(edited[0], "rtmp://ingest.test/app");
+        assert_eq!(edited[3], "mychannel");
+        assert_eq!(
+            config_posts(&fake),
+            [json!({ "supervisor": { "ingestUrl": "rtmp://ingest.test/app" } })],
+            "the sign-in's fields count as saved"
         );
     }
 
@@ -2118,10 +2050,8 @@ mod tests {
             "set-stream-key".into(),
             "set-stream-key-btn".into(),
             "twitch-enabled-toggle".into(),
-            "set-twitch-howto".into(),
-            "set-twitch-client-id".into(),
-            "set-twitch-client-secret".into(),
-            "set-twitch-channel".into(),
+            "twitch-connect".into(),
+            "set-twitch-own-app".into(),
             "autostart-toggle".into(),
             "auto-start-stream-toggle".into(),
             "check-update-btn".into(),
@@ -2130,21 +2060,22 @@ mod tests {
         ];
         walk(cx, window, &stops, "tab");
 
-        // Back up to the how-to, open it with Enter, and its link and Copy join the order.
+        // Back up to the own app's summary, open it with Enter, and its fields join the order.
         let back: Vec<ElementId> = stops[..stops.len() - 1]
             .iter()
             .rev()
-            .take_while(|id| **id != ElementId::from("set-twitch-client-id"))
+            .take_while(|id| **id != ElementId::from("set-twitch-own-app"))
             .cloned()
-            .chain(["set-twitch-client-id".into(), "set-twitch-howto".into()])
+            .chain(["set-twitch-own-app".into()])
             .collect();
         walk(cx, window, &back, "shift-tab");
         cx.update_window(window, |_, window, cx| window.press("enter", cx))
             .unwrap();
         let opened: Vec<ElementId> = vec![
-            "set-twitch-console-link".into(),
-            "copy-redirect-btn".into(),
             "set-twitch-client-id".into(),
+            "set-twitch-client-secret".into(),
+            "set-twitch-channel".into(),
+            "autostart-toggle".into(),
         ];
         walk(cx, window, &opened, "tab");
     }
@@ -2285,6 +2216,7 @@ mod tests {
             click(cx, window, "check-update-btn");
             cx.run_until_parked();
             // A click focuses an input, never a button.
+            click(cx, window, "set-twitch-own-app");
             click(cx, window, "set-twitch-channel");
 
             let stops: Vec<ElementId> = vec![

@@ -7,7 +7,7 @@ use super::{
     Api, ApiError,
     types::{
         AutostartStatus, CacheReply, DiscordDefaults, Event, LogFile, SaveResult, SetupReport,
-        Status, UpdateStatus, VideoPage, YtdlpUpdate,
+        SignIn, Status, UpdateStatus, VideoPage, YtdlpUpdate,
     },
 };
 
@@ -185,6 +185,29 @@ impl Client {
     /// The control process answers first, then stops the stream and exits.
     pub fn quit(&self) -> Result<(), ApiError> {
         self.send("/api/quit", None)
+    }
+
+    pub fn twitch_auth(&self) -> Result<SignIn, ApiError> {
+        self.get("/api/twitch/auth")
+    }
+
+    /// Asks Twitch for a code; the answer is `waiting` with the code.
+    pub fn twitch_connect(&self) -> Result<SignIn, ApiError> {
+        self.send_for("/api/twitch/connect", None)
+    }
+
+    /// Back to the state before Connect, so a stored sign-in stays.
+    pub fn twitch_cancel(&self) -> Result<SignIn, ApiError> {
+        self.send_for("/api/twitch/cancel", None)
+    }
+
+    /// In `confirm`: `use_it` checks the new login's channel, otherwise the new sign-in is dropped.
+    pub fn twitch_confirm(&self, use_it: bool) -> Result<SignIn, ApiError> {
+        self.send_for("/api/twitch/confirm", Some(json!({ "use": use_it })))
+    }
+
+    pub fn twitch_disconnect(&self) -> Result<SignIn, ApiError> {
+        self.send_for("/api/twitch/disconnect", None)
     }
 }
 

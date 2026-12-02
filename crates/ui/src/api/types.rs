@@ -83,6 +83,29 @@ pub struct Twitch {
     #[serde(deserialize_with = "lenient")]
     pub mismatch_threshold: u32,
     pub readback: Option<Readback>,
+    /// `None` from a control process older than the sign-in.
+    #[serde(deserialize_with = "lenient")]
+    pub sign_in: Option<SignIn>,
+}
+
+/// `GET /api/twitch/auth`, the answer of every `/api/twitch/*` POST, and `twitch.signIn` in `/api/status`.
+/// `state` is `signed-out`, `waiting`, `confirm`, `signed-in` or `lapsed`.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SignIn {
+    pub state: String,
+    pub login: Option<String>,
+    /// `confirm` only: the channel the config checks now.
+    pub channel: Option<String>,
+    /// `waiting` only.
+    pub user_code: Option<String>,
+    /// `waiting` only.
+    pub verification_uri: Option<String>,
+    /// `waiting` only: when the code expires, in ms since the epoch.
+    pub expires_at: Option<u64>,
+    pub seen_live: bool,
+    /// Why the last Connect ended without a sign-in.
+    pub error: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]

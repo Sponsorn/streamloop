@@ -241,11 +241,14 @@ pub fn shows(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) -> bo
     painted(cx, window).iter().any(|t| t == text)
 }
 
-/// The update banner's own text, then its Node notice, without the buttons' labels; empty while
-/// the banner is hidden.
+/// The banners' own texts from the top: the Twitch sign-in's, then the update banner's and its Node notice,
+/// without the buttons' labels; empty while no banner shows.
 pub fn banner_texts(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String> {
-    let (banner, buttons) = (
-        ElementId::from("update-banner"),
+    let (banners, buttons) = (
+        [
+            ElementId::from("twitch-lapse-banner"),
+            ElementId::from("update-banner"),
+        ],
         [ElementId::from("update-btn"), ElementId::from("update-later")],
     );
     cx.update_window(window, |_, window, cx| {
@@ -254,7 +257,7 @@ pub fn banner_texts(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<Str
             .into_iter()
             .filter(|t| {
                 t.visible()
-                    && t.path().contains(&banner)
+                    && banners.iter().any(|banner| t.path().contains(banner))
                     && !buttons.iter().any(|button| t.path().contains(button))
             })
             .map(|t| t.text().to_string())
@@ -263,7 +266,7 @@ pub fn banner_texts(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<Str
     .expect("the window is open")
 }
 
-/// The update banner's text; `None` while the banner is hidden.
+/// The top banner's text; `None` while no banner shows.
 pub fn banner_text(cx: &mut TestAppContext, window: AnyWindowHandle) -> Option<String> {
     banner_texts(cx, window).into_iter().next()
 }
@@ -299,9 +302,25 @@ pub fn status_json(state: &str, first_run: bool) -> Value {
         "stream": { "state": state, "reason": null },
         "supervisor": supervisor,
         "launcher": if state == "stopped" { "stopped" } else { "running" },
-        "twitch": { "enabled": false },
+        "twitch": { "enabled": false, "signIn": sign_in_json("signed-out", None) },
         "firstRun": first_run,
         "uptimeMs": 65_000
+    })
+}
+
+/// `GET /api/twitch/auth` in `state`, signed in as `login`. `waiting` has the code `RDZRQQPW` out, and only
+/// `signed-in` has seen the channel live.
+pub fn sign_in_json(state: &str, login: Option<&str>) -> Value {
+    let waiting = state == "waiting";
+    json!({
+        "state": state,
+        "login": login,
+        "channel": null,
+        "userCode": waiting.then_some("RDZRQQPW"),
+        "verificationUri": waiting.then_some("https://www.twitch.tv/activate?public=true&device-code=RDZRQQPW"),
+        "expiresAt": waiting.then_some(1_764_680_400_000u64),
+        "seenLive": state == "signed-in",
+        "error": null
     })
 }
 

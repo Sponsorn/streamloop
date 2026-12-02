@@ -550,6 +550,7 @@ mod tests {
                 state: "ok".into(),
                 last_check_at: Some("1".into()),
             }),
+            sign_in: None,
         };
         f(&mut t);
         t
