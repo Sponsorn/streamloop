@@ -7,14 +7,13 @@ use crate::media;
 use crate::rules::{self, secs, Source, BASE};
 use crate::watchdog::{self, Detect, Heal, Verdict};
 use crate::{procs, Msg};
-use crate::round2;
 use serde_json::json;
 use std::io::{BufRead, BufReader};
 use std::process::Stdio;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 use streamloop_common::time::{iso_now, unix_ms};
-use super::{Ctl, CpuMark};
+use super::{round2, Ctl, CpuMark};
 
 pub(crate) fn encoder_log_line(logs: &Logs, generation: u64, line: &str) {
     logs.process("encoder", generation, &format!("{} [gen {generation}] {line}\n", iso_now()));

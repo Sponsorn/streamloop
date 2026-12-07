@@ -41,10 +41,6 @@ use watchdog::Detect;
 use ytdlp::{Entry, Resolved, Ytdlp};
 
 
-fn round2(x: f64) -> f64 {
-    (x * 100.0).round() / 100.0
-}
-
 /// Exit code for a config.json the supervisor will not run with; 2 is only ever "port taken".
 const CONFIG_REFUSED_EXIT: i32 = 3;
 
@@ -114,24 +110,6 @@ fn key_after_reload(waiting: bool, had_problem: bool, ready: Result<(), (&'stati
         Ok(()) => KeyReload { problem: None, event: None, start_encoder: waiting },
         Err((kind, reason)) => KeyReload { problem: Some(reason), event: (!waiting && !had_problem).then_some(("warn", kind)), start_encoder: false },
     }
-}
-
-/// The top of /status: state, why (for the states that wait on something), and the key problem.
-fn status_head(stopping: bool, waiting_for_key: bool, key_problem: Option<&str>, playlist_problem: Option<&str>, ever_played: bool, recovering: bool) -> Value {
-    let (state, reason) = if stopping {
-        ("stopping", None)
-    } else if waiting_for_key {
-        ("needs-stream-key", key_problem)
-    } else if playlist_problem.is_some() {
-        ("waiting-for-playlist", playlist_problem)
-    } else if !ever_played {
-        ("starting", None)
-    } else if recovering {
-        ("recovering", None)
-    } else {
-        ("playing", None)
-    };
-    json!({"state": state, "reason": reason, "streamKeyProblem": key_problem})
 }
 
 #[derive(Debug, PartialEq)]
@@ -371,19 +349,6 @@ mod tests {
         // needs-stream-key: the startup event was the one; a working key starts the encoder
         assert_eq!(key_after_reload(true, true, Err(("stream-key-missing", "none".into()))).event, None);
         assert_eq!(key_after_reload(true, true, Ok(())), KeyReload { problem: None, event: None, start_encoder: true });
-    }
-
-    #[test]
-    fn status_shows_the_key_problem_and_what_it_waits_for() {
-        let head = status_head(false, false, Some("cannot decrypt"), None, true, false);
-        assert_eq!(head, json!({"state": "playing", "reason": null, "streamKeyProblem": "cannot decrypt"}));
-        let head = status_head(false, true, Some("missing"), None, false, true);
-        assert_eq!(head, json!({"state": "needs-stream-key", "reason": "missing", "streamKeyProblem": "missing"}));
-        let head = status_head(false, false, None, Some("no such playlist"), false, false);
-        assert_eq!(head, json!({"state": "waiting-for-playlist", "reason": "no such playlist", "streamKeyProblem": null}));
-        assert_eq!(status_head(false, false, None, None, false, false)["state"], "starting");
-        assert_eq!(status_head(false, false, None, None, true, true)["state"], "recovering");
-        assert_eq!(status_head(true, true, Some("x"), None, true, false)["state"], "stopping");
     }
 
     #[test]

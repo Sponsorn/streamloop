@@ -5,6 +5,7 @@ use std::process::Stdio;
 mod cache;
 mod encoder;
 mod feeders;
+mod status;
 mod youtube;
 
 /// A `Ctl` whose temp folder is removed when this drops.
@@ -1185,56 +1186,9 @@ fn a_jump_away_while_a_list_would_not_load_is_no_alert() {
     assert_eq!(event_kinds(&ctl, "playlist-advance")[0]["level"], "info");
 }
 
-#[test]
-fn status_numbers_a_download_within_its_list() {
-    let mut ctl = ring_ctl("ring-status-download");
-    ctl.downloading = Some((3, 10.0, Arc::new(AtomicBool::new(false))));
-
-    assert_eq!(ctl.status()["downloading"]["index"], 1);
-}
-
 /// What the control process would send back after reading `v` through the shared types.
 fn through_common<T: serde::de::DeserializeOwned + serde::Serialize>(v: &Value) -> Value {
     serde_json::to_value(serde_json::from_value::<T>(v.clone()).unwrap()).unwrap()
-}
-
-#[test]
-fn status_round_trips_through_the_common_types() {
-    let mut on_list = ring_ctl("api-status-list");
-    on_air(&mut on_list, 3, 12.0);
-    on_list.downloading = Some((3, 10.0, Arc::new(AtomicBool::new(false))));
-    let empty = test_ctl("api-status-empty", &[]);
-
-    for ctl in [&on_list, &empty] {
-        let status = ctl.status();
-
-        assert_eq!(through_common::<streamloop_common::api::SupervisorStatus>(&status), status);
-    }
-}
-
-#[test]
-fn status_names_the_token_server_and_it_round_trips_through_the_common_types() {
-    // Arrange
-    let ctl = test_ctl("api-status-token", &["a"]);
-    ctl.token.lock().unwrap().server = Some("streamloop-pot 0.1.0".into());
-    // Act
-    let status = ctl.status();
-    // Assert
-    assert_eq!(status["tokenServer"]["server"], "streamloop-pot 0.1.0");
-    assert_eq!(through_common::<streamloop_common::api::SupervisorStatus>(&status), status);
-}
-
-#[test]
-fn status_round_trips_through_the_common_types_with_an_encoder_running() {
-    let mut ctl = ring_ctl("api-status-encoder");
-    on_air(&mut ctl, 3, 12.0);
-    ctl.enc.child = Some(running_child());
-    ctl.enc.speed = Some(1.01);
-
-    let status = ctl.status();
-
-    ctl.enc.child.take().unwrap().kill().unwrap();
-    assert_eq!(through_common::<streamloop_common::api::SupervisorStatus>(&status), status);
 }
 
 #[test]
@@ -1258,31 +1212,4 @@ fn reload_reply_round_trips_through_the_common_types() {
 
     assert!(reply["streamKeyProblem"].is_string(), "the fixture has no key: {reply}");
     assert_eq!(through_common::<streamloop_common::api::ReloadReply>(&reply), reply);
-}
-
-#[test]
-fn status_reports_the_exe_version() {
-    let ctl = test_ctl("api-version", &["a"]);
-
-    assert_eq!(ctl.status()["version"], streamloop_common::version::VERSION);
-}
-
-#[test]
-fn encoder_uptime_counts_from_the_encoder_start() {
-    let mut ctl = test_ctl("api-uptime", &["a"]);
-    ctl.enc.child = Some(running_child());
-    ctl.enc.started = Instant::now() - Duration::from_secs(90);
-
-    let status = ctl.status();
-
-    ctl.enc.child.take().unwrap().kill().unwrap();
-    assert_eq!(status["encoder"]["uptimeS"], json!(90));
-}
-
-#[test]
-fn encoder_uptime_is_null_without_an_encoder() {
-    let mut ctl = test_ctl("api-no-uptime", &["a"]);
-    ctl.enc.started = Instant::now() - Duration::from_secs(90);
-
-    assert_eq!(ctl.status()["encoder"]["uptimeS"], Value::Null);
 }
