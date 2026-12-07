@@ -30,7 +30,7 @@ use downloader::{adopt_cache, downloader, Job};
 use logs::Logs;
 use media::{Queue, Shared};
 use token::token_watchdog;
-use streamloop_common::time::{iso, iso_now, unix_ms};
+use streamloop_common::time::iso_now;
 use rules::ticks;
 use serde_json::{json, Value};
 use std::io::Write;
@@ -40,13 +40,6 @@ use std::time::{Duration, Instant};
 use watchdog::Detect;
 use ytdlp::{Entry, Resolved, Ytdlp};
 
-
-/// The wall-clock time of a monotonic instant, as an ISO string.
-fn iso_at(t: Instant) -> String {
-    let now = Instant::now();
-    let ms = if t >= now { unix_ms() + (t - now).as_millis() as u64 } else { unix_ms().saturating_sub((now - t).as_millis() as u64) };
-    iso(ms)
-}
 
 fn round2(x: f64) -> f64 {
     (x * 100.0).round() / 100.0
@@ -196,8 +189,6 @@ pub enum Msg {
     Ingest { outage: u64, up: bool },
 }
 
-
-const DELETIONS_KEPT: usize = 20;
 
 const STALL: Duration = Duration::from_secs(10);
 /// Videos in a row whose download failed for good before it is a critical event (once per streak).
