@@ -2,7 +2,7 @@
 
 use crate::api;
 use crate::cache_info;
-use crate::cli::{read_settings, watchdog_cfg, Args};
+use crate::cli::{read_settings, Args};
 use crate::config::{self, Settings};
 use crate::downloader::Job;
 use crate::logs::Logs;
@@ -10,22 +10,22 @@ use crate::media::{self, Shared};
 use crate::rules::{self, secs, ticks, Seam, Source, Span, BASE};
 use crate::spare::{delay_spare, retry_spare, spare_wanted, store_spare, Spare};
 use crate::token::TokenState;
-use crate::watchdog::{self, Detect, Heal, Verdict};
+use crate::watchdog::Detect;
 use crate::ytdlp::{self, Entry, Resolved, Ytdlp};
 use crate::{procs, Msg, Purpose};
-use crate::{iso_at, round2, status_head, key_after_reload, playlist_action, playlist_failure, encoder_stderr_line, ingest_answers, saved_playlist, saved_playlist_json, PlaylistAction};
-use crate::{COOKIE_RETRY, DELETIONS_KEPT, DOWNLOAD_FAILS_CRITICAL, FILLER_BELOW_S, INGEST_PROBE_EVERY, LIST_RETRY, STALL};
+use crate::{iso_at, round2, status_head, key_after_reload, playlist_action, playlist_failure, saved_playlist, saved_playlist_json, PlaylistAction};
+use crate::{COOKIE_RETRY, DELETIONS_KEPT, DOWNLOAD_FAILS_CRITICAL, FILLER_BELOW_S, LIST_RETRY, STALL};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::{Child, Stdio};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use streamloop_common::time::{iso, iso_now, unix_ms};
 
+mod encoder;
 mod feeders;
 
 struct Video {
@@ -554,151 +554,6 @@ impl Ctl {
     }
 
 
-    pub(crate) fn start_encoder(&mut self) {
-        let watch = watchdog_cfg(&self.settings);
-        let mut child = match procs::command(&self.args.paths.ffmpeg)
-            .args(match media::encoder_args(&config::target_url(&self.settings), &self.settings.encoder, &watch) {
-                Ok(a) => a,
-                Err(e) => {
-                    self.logs.event("critical", "encoder-spawn-failed", json!({"error": e}));
-                    self.enc.restart_at = Some(Instant::now() + Duration::from_secs(5));
-                    return;
-                }
-            })
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                self.logs.event("critical", "encoder-spawn-failed", json!({"error": e.to_string()}));
-                self.enc.restart_at = Some(Instant::now() + Duration::from_secs(5));
-                return;
-            }
-        };
-        let generation = {
-            let mut q = self.shared.q.lock().unwrap();
-            q.stdin = Some((q.generation, child.stdin.take().unwrap()));
-            self.shared.cv.notify_all();
-            q.generation
-        };
-        let (stderr, logs, tx) = (child.stderr.take().unwrap(), self.logs.clone(), self.tx.clone());
-        std::thread::spawn(move || {
-            let (mut out_us, mut speed) = (None::<String>, String::new());
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                encoder_stderr_line(&logs, &tx, generation, &line, &mut out_us, &mut speed);
-            }
-        });
-        if self.counts.contains_key("encoderStarts") {
-            self.enc.restarts += 1;
-        }
-        self.count("encoderStarts");
-        self.enc.child = Some(child);
-        self.enc.watch = watch;
-        self.enc.media = 0.0;
-        self.enc.speed = None;
-        self.enc.started = Instant::now();
-        self.enc.last_progress = Instant::now();
-        self.enc.restart_at = None;
-        let mut ev = json!({"generation": generation, "restarts": self.enc.restarts});
-        if std::mem::take(&mut self.enc.ingest_back) {
-            ev["ingestBack"] = json!(true);
-        }
-        self.logs.event("info", "encoder-start", ev);
-    }
-
-    fn encoder_down(&mut self, why: &str) {
-        let (index, pos, _) = self.view();
-        let mut child = self.enc.child.take().unwrap();
-        procs::kill_tree(child.id());
-        let code = child.wait().ok().and_then(|s| s.code());
-        self.cut_live();
-        {
-            let mut q = self.shared.q.lock().unwrap();
-            q.flush_from(0);
-            q.written_pts = None;
-            q.view = BASE;
-            q.generation += 1;
-            self.shared.cv.notify_all();
-        }
-        self.seams.clear();
-        // A new encoder starts its media clock at 0: nothing judged on the old one carries over.
-        (self.watch.freeze, self.watch.silence, self.watch.cut_at, self.watch.retried) = (None, None, 0.0, None);
-        self.enc.speed = None;
-        self.enc.failures += 1;
-        let wait = rules::encoder_backoff_s(self.enc.failures - 1);
-        self.enc.restart_at = Some(Instant::now() + Duration::from_secs(wait));
-        self.enc.outage += 1;
-        (self.enc.ingest_was_down, self.enc.ingest_back, self.enc.probe_at) = (false, false, Instant::now());
-        self.step = "encoder-restart";
-        self.step_offset = BASE;
-        self.ring_settled_at = 0;
-        self.count("encoderExits");
-        let level = if self.enc.failures >= 3 { "critical" } else { "warn" };
-        self.logs.event(level, "encoder-exit", json!({"why": why, "code": code, "failures": self.enc.failures, "restartInS": wait, "resumeIndex": index, "resumePos": pos, "uptimeS": self.enc.started.elapsed().as_secs()}));
-        // A control (or playlist switch) waiting to be fed is what the viewer asked for next.
-        if !self.stopping && self.target.as_ref().is_none_or(|t| t.reason != "control") {
-            self.set_target(index, pos, "encoder-restart", false);
-        }
-    }
-
-    /// While the encoder is down: is the ingest accepting connections again?
-    /// On its own thread, since a DNS lookup during an outage can take seconds.
-    fn ingest_work(&mut self) {
-        if self.enc.probing || Instant::now() < self.enc.probe_at {
-            return;
-        }
-        (self.enc.probing, self.enc.probe_at) = (true, Instant::now() + INGEST_PROBE_EVERY);
-        let (addr, outage, tx) = (rules::ingest_addr(&self.settings.ingest_url), self.enc.outage, self.tx.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(Msg::Ingest { outage, up: addr.is_some_and(|a| ingest_answers(&a)) });
-        });
-    }
-
-    /// An ingest seen down that answers again moves the restart up to now, instead of sitting out the backoff.
-    fn on_ingest(&mut self, outage: u64, up: bool) {
-        self.enc.probing = false;
-        if outage != self.enc.outage || self.enc.child.is_some() || self.enc.restart_at.is_none() {
-            return;
-        }
-        if up && self.enc.ingest_was_down && !self.enc.ingest_back {
-            (self.enc.restart_at, self.enc.ingest_back) = (Some(Instant::now()), true);
-        }
-        self.enc.ingest_was_down |= !up;
-    }
-
-
-    /// Every 10 s: CPU of the encoder, the live feeder and the whole machine, as one encoder.csv row.
-    fn sample_cpu(&mut self) {
-        if self.cpu.last.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
-            return;
-        }
-        self.cpu.last = Some(Instant::now());
-        let feeder_pid = self.live.as_ref().map(|f| f.child.lock().unwrap().id());
-        let enc_pid = self.enc.child.as_ref().map(|c| c.id());
-        let Some((idle, total)) = procs::system_times() else {
-            self.cpu.prev = None;
-            return;
-        };
-        let enc = enc_pid.and_then(procs::cpu_times).unwrap_or(0);
-        let feed = feeder_pid.and_then(procs::cpu_times).unwrap_or(0);
-        if let Some(p) = self.cpu.prev {
-            let dt = total.saturating_sub(p.total);
-            // A process that replaced the previous one has no baseline: 0 for this window.
-            self.cpu.encoder = rules::window_cpu(p.enc_pid, enc_pid, p.enc, enc, dt);
-            self.cpu.feeder = rules::window_cpu(p.feeder_pid, feeder_pid, p.feeder, feed, dt);
-            // The machine's load does not depend on the encoder being up.
-            self.cpu.system = 100.0 - rules::cpu_percent(idle.saturating_sub(p.idle), dt);
-            let (media, gen) = (self.enc.media, self.shared.q.lock().unwrap().generation);
-            self.logs.csv("encoder", &[
-                unix_ms().to_string(), ((media * 1e6) as i64).to_string(), self.enc.speed.map_or(String::new(), |s| format!("{s}x")), gen.to_string(),
-                self.enc.speed.map_or(String::new(), |s| s.to_string()),
-                format!("{:.2}", self.cpu.encoder), format!("{:.2}", self.cpu.feeder), format!("{:.2}", self.cpu.system),
-            ]);
-        }
-        self.cpu.prev = Some(CpuMark { enc_pid, feeder_pid, enc, feeder: feed, idle, total });
-    }
 
     pub(crate) fn tick(&mut self) {
         let now = Instant::now();
@@ -845,83 +700,6 @@ impl Ctl {
         self.periodic();
     }
 
-
-    /// The output watchdog: judge each open freeze or silence once it has lasted its duration,
-    /// and heal. A switch or retry in progress is left alone; its new seam is judged on its own.
-    fn watchdog_work(&mut self) {
-        if self.target.as_ref().is_some_and(|t| t.reason != "normal") {
-            return;
-        }
-        let now = self.enc.media;
-        for freeze in [true, false] {
-            let (open, need, kind) = if freeze {
-                (self.watch.freeze, self.enc.watch.freeze_s, "freeze")
-            } else {
-                (self.watch.silence, self.enc.watch.silence_s, "silence")
-            };
-            let Some((since, reported)) = open else { continue };
-            let Some(start) = watchdog::due(since.max(self.watch.cut_at), &self.seams, now, need) else { continue };
-            let verdict = watchdog::judge(&if freeze { Detect::FreezeStart(start) } else { Detect::SilenceStart(start) }, &self.seams, now);
-            let (index, pos) = match verdict {
-                Verdict::Ignore => {
-                    if !reported {
-                        let (index, pos, _) = self.view();
-                        self.watchdog_event(kind, index, pos, start, "ignored");
-                        let open = if freeze { &mut self.watch.freeze } else { &mut self.watch.silence };
-                        *open = Some((since, true));
-                    }
-                    continue;
-                }
-                Verdict::Freeze { index, pos } | Verdict::Silence { index, pos } => (index, pos),
-            };
-            if self.videos.get(index).is_none() {
-                continue; // a seam from before a playlist switch
-            }
-            let heal = watchdog::heal(&verdict, since, self.watch.retried, self.videos[index].retries).unwrap();
-            self.watch.fault = None;
-            self.count(if freeze { "watchdogFreezes" } else { "watchdogSilences" });
-            if heal == Heal::Content {
-                // Silent again right after a clean restart: the silence is the video's. Report it once, play on.
-                self.watch.silence = None;
-                self.watchdog_event(kind, index, pos, start, "content");
-                continue;
-            }
-            let at = self.cut_for_heal(index, pos);
-            self.watchdog_event(kind, index, pos, start, if heal == Heal::Skip { "skip" } else { "retry" });
-            if freeze {
-                // The stall ladder: its retry budget, its new URL, its skip.
-                self.fail(index, at, "freeze", json!({"since": start, "pos": pos}));
-            } else {
-                self.step = "retry";
-                self.step_offset = self.queue_end();
-                self.set_target(index, at, "watchdog", false);
-            }
-            return; // one heal per tick: the other stretch is judged against the new cut
-        }
-    }
-
-    fn watchdog_event(&mut self, kind: &str, index: usize, pos: f64, since: f64, outcome: &str) {
-        let v = json!({"verdict": kind, "index": self.number(index), "id": self.id(index), "pos": round2(pos), "since": round2(since), "outcome": outcome, "at": iso_now()});
-        let level = if matches!(outcome, "ignored" | "content") { "info" } else { "warn" };
-        self.logs.event(level, &format!("watchdog-{kind}"), v.clone());
-        self.watch.last = v;
-    }
-
-    /// A heal replaces what is on air now: cut the live feeder and drop the queue past the cut
-    /// margin. Returns the video position at the cut, where the restart continues.
-    fn cut_for_heal(&mut self, index: usize, pos: f64) -> f64 {
-        self.cut_live();
-        // The kept margin is on air whatever it is; a later cut_filler only drops a new slate.
-        self.filler_since = None;
-        let source = if self.videos[index].on_disk { Source::File } else { Source::Url };
-        self.shared.q.lock().unwrap().flush_keeping(0, rules::cut_margin(&source, pos));
-        let cut = self.queue_end();
-        self.watch.cut_at = secs(cut - BASE);
-        match rules::view_at(&self.seams, cut) {
-            Some((s, p)) if s.index == index && s.source != Source::Slate => p,
-            _ => pos,
-        }
-    }
 
     /// Keep a spare URL for the video on air from its URL, through the same gate as every resolve.
     fn spare_work(&mut self, now: Instant) {

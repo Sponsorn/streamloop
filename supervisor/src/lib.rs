@@ -157,35 +157,6 @@ fn playlist_failure(first: bool, streak: bool) -> PlaylistFailure {
     }
 }
 
-fn encoder_log_line(logs: &Logs, generation: u64, line: &str) {
-    logs.process("encoder", generation, &format!("{} [gen {generation}] {line}\n", iso_now()));
-}
-
-/// `-progress` keys become EncProgress; every other line goes to encoder.log redacted (at `-v info`
-/// that includes the output URL), and a detector line also goes on as Msg::Detect.
-fn encoder_stderr_line(logs: &Logs, tx: &Sender<Msg>, generation: u64, line: &str, out_us: &mut Option<String>, speed: &mut String) {
-    let t = line.trim();
-    match t.split_once('=') {
-        Some(("out_time_us", v)) => *out_us = Some(v.to_string()),
-        Some(("speed", v)) => *speed = v.trim().to_string(),
-        Some(("progress", _)) => {
-            if let Some(us) = out_us.as_ref().and_then(|u| u.parse::<i64>().ok()) {
-                // The 10 s CPU row (Ctl::sample_cpu) fills the last four columns; these leave them empty.
-                logs.csv("encoder", &[unix_ms().to_string(), us.to_string(), speed.clone(), generation.to_string(), String::new(), String::new(), String::new(), String::new()]);
-                let _ = tx.send(Msg::EncProgress { generation, media: us as f64 / 1e6, speed: speed.trim_end_matches('x').trim().parse().ok() });
-            }
-        }
-        Some((k, _)) if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {}
-        _ if !t.is_empty() => {
-            encoder_log_line(logs, generation, t);
-            if let Some(d) = watchdog::parse_line(t) {
-                let _ = tx.send(Msg::Detect { generation, d });
-            }
-        }
-        _ => {}
-    }
-}
-
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Purpose {
@@ -226,19 +197,9 @@ pub enum Msg {
 }
 
 
-/// Does `addr` (host:port) resolve and take a TCP connection? Blocks, so it runs off the control loop.
-fn ingest_answers(addr: &str) -> bool {
-    use std::net::ToSocketAddrs;
-    let first = addr.to_socket_addrs().ok().and_then(|mut a| a.next());
-    first.is_some_and(|a| std::net::TcpStream::connect_timeout(&a, INGEST_CONNECT_TIMEOUT).is_ok())
-}
-
 const DELETIONS_KEPT: usize = 20;
 
 const STALL: Duration = Duration::from_secs(10);
-/// While the encoder is down, how often the ingest is tried, and how long one try may take to connect.
-const INGEST_PROBE_EVERY: Duration = Duration::from_secs(2);
-const INGEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// Videos in a row whose download failed for good before it is a critical event (once per streak).
 const DOWNLOAD_FAILS_CRITICAL: u32 = 3;
 const FILLER_BELOW_S: f64 = 2.0;
@@ -407,58 +368,6 @@ pub fn run(argv: Vec<String>) -> i32 {
 mod tests {
     use super::*;
     use crate::cli::startup_args;
-
-    fn only_log(dir: &std::path::Path, prefix: &str) -> String {
-        let hits: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(prefix) && n.ends_with(".log")).collect();
-        assert_eq!(hits.len(), 1, "{hits:?}");
-        hits[0].clone()
-    }
-
-    #[test]
-    fn encoder_log_keeps_the_stream_key_out() {
-        let dir = std::env::temp_dir().join(format!("sl-redact-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let settings = Settings { ingest_url: "rtmp://live.twitch.tv/app".into(), stream_key: "live_987654_SeCrEt".into(), ..Settings::default() };
-        let logs = Logs::new(dir.clone(), &settings.stream_key);
-        let line = format!("[flv @ 000001] {}: I/O error", config::target_url(&settings));
-
-        encoder_log_line(&logs, 3, &line);
-
-        let written = std::fs::read_to_string(dir.join(only_log(&dir, "encoder-"))).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(written.contains("rtmp://live.twitch.tv/app/***: I/O error"), "{written}");
-        assert!(!written.contains("SeCrEt"), "{written}");
-    }
-
-    #[test]
-    fn info_level_encoder_lines_are_logged_redacted_and_detector_lines_reach_the_loop() {
-        let dir = std::env::temp_dir().join(format!("sl-redact-info-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let settings = Settings { ingest_url: "rtmp://live.twitch.tv/app".into(), stream_key: "live_987654_SeCrEt".into(), ..Settings::default() };
-        let logs = Logs::new(dir.clone(), &settings.stream_key);
-        let (tx, rx) = channel();
-        let (mut out_us, mut speed) = (None, String::new());
-        let lines = [
-            format!("Output #0, flv, to '{}':", config::target_url(&settings)),
-            "[freezedetect @ 0000029387615f40] lavfi.freezedetect.freeze_start: 12.5".to_string(),
-            "out_time_us=2000000".to_string(),
-            "progress=continue".to_string(),
-        ];
-
-        for l in &lines {
-            encoder_stderr_line(&logs, &tx, 4, l, &mut out_us, &mut speed);
-        }
-
-        let written = std::fs::read_to_string(dir.join(only_log(&dir, "encoder-"))).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(written.contains("Output #0, flv, to 'rtmp://live.twitch.tv/app/***':"), "{written}");
-        assert!(!written.contains("SeCrEt"), "{written}");
-        assert!(written.contains("freeze_start: 12.5"));
-        assert!(!written.contains("out_time_us"), "progress keys stay out of the log");
-        let msgs: Vec<Msg> = rx.try_iter().collect();
-        assert!(matches!(msgs[0], Msg::Detect { generation: 4, d: Detect::FreezeStart(t) } if t == 12.5));
-        assert!(matches!(msgs[1], Msg::EncProgress { generation: 4, media, .. } if media == 2.0));
-    }
 
     #[test]
     fn a_bad_key_on_reload_while_streaming_warns_once_and_stays_visible() {
