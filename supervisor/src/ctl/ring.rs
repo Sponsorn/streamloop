@@ -1,4 +1,4 @@
-//! Playlists and the ring: how the configured lists load and lay out as one ring, and what a start resumes from.
+//! Playlists and the ring: how the configured lists load and line up, and what a start resumes.
 
 use crate::rules::{self, Source, Span};
 use crate::ytdlp::Entry;

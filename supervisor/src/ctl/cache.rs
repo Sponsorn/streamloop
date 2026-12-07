@@ -1,4 +1,4 @@
-//! Downloads and the cache: the look-ahead, what the downloader takes next, what the cache deletes and why, and the GET /cache report.
+//! Downloads and the cache: the look-ahead, what is downloaded next or deleted, and GET /cache.
 
 use crate::cache_info;
 use crate::downloader::Job;

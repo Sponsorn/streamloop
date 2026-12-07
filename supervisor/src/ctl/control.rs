@@ -1,4 +1,4 @@
-//! What reaches the loop from outside: the messages it handles, the controls and debug faults, and the shutdown.
+//! What reaches the loop from outside: messages, controls, debug faults and the shutdown.
 
 use crate::cache_info;
 use crate::media;

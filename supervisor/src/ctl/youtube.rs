@@ -1,4 +1,4 @@
-//! YouTube calls: one slot at a time through the breaker, the resolves and their answers, and the spare URL for the video on air.
+//! YouTube calls through the breaker, their answers, and the spare URL for the video on air.
 
 use crate::rules::{self, Source};
 use crate::spare::{delay_spare, retry_spare, spare_wanted, store_spare, Spare};

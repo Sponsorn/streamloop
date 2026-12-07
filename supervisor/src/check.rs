@@ -1,4 +1,4 @@
-//! `streamloop.exe check`: the install, the config and a token server, proved without streaming.
+//! `streamloop.exe check`, which proves an install, its config and a token server without streaming.
 
 use crate::cli::{read_settings, Args};
 use crate::logs::Logs;

@@ -1,4 +1,4 @@
-//! The encoder: its start and restarts, the ingest probe while it is down, its CPU, and the output watchdog.
+//! The encoder's starts and restarts, the ingest probe while it is down, and the output watchdog.
 
 use crate::cli::watchdog_cfg;
 use crate::config;

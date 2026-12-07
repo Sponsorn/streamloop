@@ -1,4 +1,4 @@
-//! The tick: every 100 ms the loop checks the encoder and the live feeder, feeds the target, and does its periodic writes.
+//! The 100 ms tick: encoder and feeder checks, the next feed, and the periodic writes.
 
 use crate::rules::{self, Source};
 use crate::{Msg, Purpose};

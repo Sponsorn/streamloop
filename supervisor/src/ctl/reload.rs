@@ -1,4 +1,4 @@
-//! POST /reload: the settings a reload applies at once, the stream key it checks, and the lists it brings the ring in line with.
+//! POST /reload: what a reload applies at once, the stream key, and the lists in the ring.
 
 use crate::cli::read_settings;
 use crate::config::{self, Settings};

@@ -1,5 +1,4 @@
-//! The downloader thread, which runs the control loop's size lookups and downloads one at a time, and
-//! the cache folder as a start finds it.
+//! The downloader thread, and what a start keeps of the cache folder.
 
 use crate::logs::Logs;
 use crate::ytdlp::{self, Ytdlp};

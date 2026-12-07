@@ -1,4 +1,4 @@
-//! Feeders and seams: what goes on air next, and the retry-then-skip ladder when a video fails.
+//! Feeders and seams: what goes on air next, and the retry-then-skip ladder.
 
 use crate::media::{self, Input, Live};
 use crate::rules::{self, secs, Ladder, Seam, Source, BASE, FRAME};

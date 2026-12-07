@@ -1,4 +1,4 @@
-//! The control loop: one `Ctl` owns the supervisor's state, and every thread reaches it through `Msg`.
+//! The control loop's state, and the small reads every part of the loop shares.
 
 use crate::api;
 use crate::cache_info;
