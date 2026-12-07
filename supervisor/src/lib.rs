@@ -40,7 +40,6 @@ use std::time::{Duration, Instant};
 use watchdog::Detect;
 use ytdlp::{Entry, Resolved, Ytdlp};
 
-
 /// Exit code for a config.json the supervisor will not run with; 2 is only ever "port taken".
 const CONFIG_REFUSED_EXIT: i32 = 3;
 
@@ -71,7 +70,6 @@ fn protect_stdin() -> Result<String, String> {
     }
     streamloop_common::secret::protect(key)
 }
-
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Purpose {
@@ -110,7 +108,6 @@ pub enum Msg {
     /// An ingest probe's answer; `outage` names the encoder outage it was sent for.
     Ingest { outage: u64, up: bool },
 }
-
 
 /// `streamloop.exe check ARGS`: `ok` on stdout and 0, or the reason on stderr and 1. The
 /// `streamloop-supervisor check:` prefix stays: the landing's check in the control process strips it.
@@ -333,5 +330,4 @@ mod tests {
         assert_eq!(status["state"], "starting");
         assert_eq!(status["encoder"]["alive"], false);
     }
-
 }

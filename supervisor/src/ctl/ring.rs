@@ -51,7 +51,6 @@ pub(crate) fn playlist_failure(first: bool, streak: bool) -> PlaylistFailure {
 /// A list that would not load is asked for again after this long.
 const LIST_RETRY: Duration = Duration::from_secs(600);
 
-
 /// playlist.json: the list with the id it came from, so a fallback never plays another playlist.
 pub(crate) fn saved_playlist_json(id: &str, entries: &[Entry]) -> String {
     let list: Vec<Value> = entries.iter().map(|e| json!({"id": e.id, "title": e.title, "duration": e.duration})).collect();

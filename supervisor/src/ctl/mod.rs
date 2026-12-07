@@ -409,16 +409,9 @@ impl Ctl {
         self.cache.join(format!("{}.mp4", self.id(i)))
     }
 
-
     fn now_s(&self) -> f64 {
         self.t0.elapsed().as_secs_f64()
     }
-
-
-
-
-
-
 }
 
 #[cfg(test)]

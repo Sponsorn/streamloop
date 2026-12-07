@@ -170,7 +170,6 @@ impl Ctl {
         self.enc.ingest_was_down |= !up;
     }
 
-
     /// Every 10 s: CPU of the encoder, the live feeder and the whole machine, as one encoder.csv row.
     pub(crate) fn sample_cpu(&mut self) {
         if self.cpu.last.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {

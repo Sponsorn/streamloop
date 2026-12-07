@@ -156,7 +156,6 @@ impl Ctl {
         self.periodic();
     }
 
-
     pub(crate) fn periodic(&mut self) {
         let (index, pos, source) = self.view();
         self.note_list_change(index, &source);
