@@ -96,23 +96,6 @@ fn playlist_action(first: bool, loaded: &str, fetched: &str, wanted: &str) -> Pl
 }
 
 #[derive(Debug, PartialEq)]
-struct KeyReload {
-    /// Shown in /status as streamKeyProblem until a reload brings a working key.
-    problem: Option<String>,
-    /// (level, kind) to log, once per streak of unusable keys.
-    event: Option<(&'static str, &'static str)>,
-    start_encoder: bool,
-}
-
-/// `waiting`: no encoder runs because of the key; `had_problem`: the last key was unusable too.
-fn key_after_reload(waiting: bool, had_problem: bool, ready: Result<(), (&'static str, String)>) -> KeyReload {
-    match ready {
-        Ok(()) => KeyReload { problem: None, event: None, start_encoder: waiting },
-        Err((kind, reason)) => KeyReload { problem: Some(reason), event: (!waiting && !had_problem).then_some(("warn", kind)), start_encoder: false },
-    }
-}
-
-#[derive(Debug, PartialEq)]
 struct PlaylistFailure {
     /// Fetch again through the breaker: only the first list, a switch keeps the old one.
     refetch: bool,
@@ -335,21 +318,6 @@ pub fn run(argv: Vec<String>) -> i32 {
 mod tests {
     use super::*;
     use crate::cli::startup_args;
-
-    #[test]
-    fn a_bad_key_on_reload_while_streaming_warns_once_and_stays_visible() {
-        let unreadable = || Err(("stream-key-unreadable", "cannot decrypt".to_string()));
-        assert_eq!(
-            key_after_reload(false, false, unreadable()),
-            KeyReload { problem: Some("cannot decrypt".into()), event: Some(("warn", "stream-key-unreadable")), start_encoder: false }
-        );
-        assert_eq!(key_after_reload(false, true, unreadable()).event, None, "one warning per streak");
-        assert_eq!(key_after_reload(false, true, unreadable()).problem.as_deref(), Some("cannot decrypt"));
-        assert_eq!(key_after_reload(false, true, Ok(())), KeyReload { problem: None, event: None, start_encoder: false });
-        // needs-stream-key: the startup event was the one; a working key starts the encoder
-        assert_eq!(key_after_reload(true, true, Err(("stream-key-missing", "none".into()))).event, None);
-        assert_eq!(key_after_reload(true, true, Ok(())), KeyReload { problem: None, event: None, start_encoder: true });
-    }
 
     #[test]
     fn a_failed_first_playlist_fetch_is_retried_and_reported_once() {
