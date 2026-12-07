@@ -2853,6 +2853,7 @@ pub fn run(argv: Vec<String>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::startup_args;
 
     /// A `Ctl` whose temp folder is removed when this drops.
     struct TestCtl {
@@ -3827,42 +3828,6 @@ mod tests {
 
         assert_eq!(*ctl.yt.cookies.lock().unwrap(), "firefox");
         assert_eq!(r["restartRequired"], false);
-    }
-
-    /// Args for a root in a fresh temp folder whose config.json is `config`. The folder goes when
-    /// the `TempDir` drops: bind it as `_dir`, since `_` drops it at once.
-    fn startup_args(name: &str, config: &Value) -> (tempfile::TempDir, Args) {
-        let dir = tempfile::Builder::new().prefix(&format!("sl-startup-{name}-")).tempdir().unwrap();
-        let d = dir.path().to_string_lossy().into_owned();
-        let args = parse_args(&["--root".into(), d.clone(), "--data".into(), d]).unwrap();
-        std::fs::create_dir_all(args.config.parent().unwrap()).unwrap();
-        std::fs::write(&args.config, config.to_string()).unwrap();
-        (dir, args)
-    }
-
-    #[test]
-    fn a_startup_root_is_removed_when_its_test_ends() {
-        let root = {
-            let (_dir, args) = startup_args("ends", &json!({"playlists": []}));
-            assert!(args.config.is_file());
-            args.paths.root.clone()
-        };
-
-        assert!(!root.exists(), "{} was left behind", root.display());
-    }
-
-    #[test]
-    fn a_startup_root_is_removed_when_its_test_panics() {
-        let mut root = std::path::PathBuf::new();
-
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (_dir, args) = startup_args("panics", &json!({"playlists": []}));
-            root = args.paths.root.clone();
-            panic!("the test failed");
-        }));
-
-        assert!(r.is_err());
-        assert!(!root.as_os_str().is_empty() && !root.exists(), "{} was left behind", root.display());
     }
 
     fn refused_events(args: &Args) -> Vec<Value> {

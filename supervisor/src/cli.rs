@@ -4,6 +4,8 @@ use crate::config::{self, Settings};
 use crate::media;
 use std::path::PathBuf;
 use streamloop_common::paths::Layout as Paths;
+#[cfg(test)]
+use serde_json::Value;
 
 pub const PORT: u16 = 4417;
 pub const TOKEN_PORT: u16 = 4416;
@@ -89,9 +91,22 @@ pub(crate) fn watchdog_cfg(s: &Settings) -> media::WatchdogCfg {
     media::WatchdogCfg { freeze_s: s.freeze_seconds, silence_s: s.silence_seconds }
 }
 
+/// Args for a root in a fresh temp folder whose config.json is `config`. The folder goes when
+/// the `TempDir` drops: bind it as `_dir`, since `_` drops it at once.
+#[cfg(test)]
+pub(crate) fn startup_args(name: &str, config: &Value) -> (tempfile::TempDir, Args) {
+    let dir = tempfile::Builder::new().prefix(&format!("sl-startup-{name}-")).tempdir().unwrap();
+    let d = dir.path().to_string_lossy().into_owned();
+    let args = parse_args(&["--root".into(), d.clone(), "--data".into(), d]).unwrap();
+    std::fs::create_dir_all(args.config.parent().unwrap()).unwrap();
+    std::fs::write(&args.config, config.to_string()).unwrap();
+    (dir, args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn root_defaults_to_the_exes_folder() {
@@ -127,5 +142,30 @@ mod tests {
         assert!(args(&["--root", "x", "--token-port", "4426"]).err().unwrap().contains("--debug-faults"));
         let b = args(&["--root", "x", "--debug-faults", "--api-port", "4427", "--token-port", "4426"]).unwrap();
         assert_eq!((b.api_port, b.token_port), (4427, 4426));
+    }
+
+    #[test]
+    fn a_startup_root_is_removed_when_its_test_ends() {
+        let root = {
+            let (_dir, args) = startup_args("ends", &json!({"playlists": []}));
+            assert!(args.config.is_file());
+            args.paths.root.clone()
+        };
+
+        assert!(!root.exists(), "{} was left behind", root.display());
+    }
+
+    #[test]
+    fn a_startup_root_is_removed_when_its_test_panics() {
+        let mut root = std::path::PathBuf::new();
+
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (_dir, args) = startup_args("panics", &json!({"playlists": []}));
+            root = args.paths.root.clone();
+            panic!("the test failed");
+        }));
+
+        assert!(r.is_err());
+        assert!(!root.as_os_str().is_empty() && !root.exists(), "{} was left behind", root.display());
     }
 }
