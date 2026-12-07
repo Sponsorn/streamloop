@@ -72,45 +72,6 @@ fn protect_stdin() -> Result<String, String> {
     streamloop_common::secret::protect(key)
 }
 
-#[derive(Debug, PartialEq)]
-enum PlaylistAction {
-    /// The first list: load it and resume from state.json.
-    Load,
-    /// Replace the playing list and jump to the video the reload asked for (0 by default).
-    Switch,
-    /// Superseded by a later reload, or the list already playing.
-    Drop,
-}
-
-/// `loaded` is the id the playing list came from, `wanted` the id the settings ask for.
-fn playlist_action(first: bool, loaded: &str, fetched: &str, wanted: &str) -> PlaylistAction {
-    if fetched != wanted {
-        PlaylistAction::Drop
-    } else if first {
-        PlaylistAction::Load
-    } else if fetched == loaded {
-        PlaylistAction::Drop
-    } else {
-        PlaylistAction::Switch
-    }
-}
-
-#[derive(Debug, PartialEq)]
-struct PlaylistFailure {
-    /// Fetch again through the breaker: only the first list, a switch keeps the old one.
-    refetch: bool,
-    /// Event level, once per failure streak of the first list.
-    event: Option<&'static str>,
-}
-
-fn playlist_failure(first: bool, streak: bool) -> PlaylistFailure {
-    match (first, streak) {
-        (true, false) => PlaylistFailure { refetch: true, event: Some("critical") },
-        (true, true) => PlaylistFailure { refetch: true, event: None },
-        (false, _) => PlaylistFailure { refetch: false, event: Some("warn") },
-    }
-}
-
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Purpose {
@@ -150,29 +111,6 @@ pub enum Msg {
     Ingest { outage: u64, up: bool },
 }
 
-/// A list that would not load is asked for again after this long.
-const LIST_RETRY: Duration = Duration::from_secs(600);
-
-
-/// playlist.json: the list with the id it came from, so a fallback never plays another playlist.
-fn saved_playlist_json(id: &str, entries: &[Entry]) -> String {
-    let list: Vec<Value> = entries.iter().map(|e| json!({"id": e.id, "title": e.title, "duration": e.duration})).collect();
-    serde_json::to_string_pretty(&json!({"playlistId": id, "entries": list})).unwrap()
-}
-
-/// The saved list of playlist `id`, if playlist.json holds that one (an older file without an id never matches).
-fn saved_playlist(text: &str, id: &str) -> Option<Vec<Entry>> {
-    let v: Value = serde_json::from_str(text).ok()?;
-    if v["playlistId"].as_str() != Some(id) {
-        return None;
-    }
-    let entries: Vec<Entry> = v["entries"]
-        .as_array()?
-        .iter()
-        .filter_map(|e| Some(Entry { id: e["id"].as_str().filter(|i| !i.is_empty())?.into(), title: e["title"].as_str().unwrap_or("").into(), duration: e["duration"].as_f64() }))
-        .collect();
-    (!entries.is_empty()).then_some(entries)
-}
 
 /// `streamloop.exe check ARGS`: `ok` on stdout and 0, or the reason on stderr and 1. The
 /// `streamloop-supervisor check:` prefix stays: the landing's check in the control process strips it.
@@ -313,25 +251,6 @@ pub fn run(argv: Vec<String>) -> i32 {
 mod tests {
     use super::*;
     use crate::cli::startup_args;
-
-    #[test]
-    fn a_failed_first_playlist_fetch_is_retried_and_reported_once() {
-        assert_eq!(playlist_failure(true, false), PlaylistFailure { refetch: true, event: Some("critical") });
-        assert_eq!(playlist_failure(true, true), PlaylistFailure { refetch: true, event: None });
-        assert_eq!(playlist_failure(false, false), PlaylistFailure { refetch: false, event: Some("warn") });
-    }
-
-    #[test]
-    fn a_duplicate_fetch_of_the_loaded_playlist_does_not_switch() {
-        use PlaylistAction::*;
-        // cold start: the first result loads (and resumes), a second one for the same id is dropped
-        assert_eq!(playlist_action(true, "", "PLa", "PLa"), Load);
-        assert_eq!(playlist_action(false, "PLa", "PLa", "PLa"), Drop);
-        // a real switch, and a fetch a later reload superseded
-        assert_eq!(playlist_action(false, "PLa", "PLb", "PLb"), Switch);
-        assert_eq!(playlist_action(false, "PLa", "PLb", "PLa"), Drop);
-        assert_eq!(playlist_action(true, "", "PLa", "PLb"), Drop);
-    }
 
     fn refused_events(args: &Args) -> Vec<Value> {
         let dir = args.paths.data.join("logs");

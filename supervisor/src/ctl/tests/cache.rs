@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::Ordering;
 use streamloop_common::time::iso;
 
 /// Keeping the previous video's URL fresh asked YouTube every 10 minutes for the whole of a
