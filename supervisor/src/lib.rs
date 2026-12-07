@@ -152,8 +152,6 @@ pub enum Msg {
 
 
 const STALL: Duration = Duration::from_secs(10);
-/// Videos in a row whose download failed for good before it is a critical event (once per streak).
-const DOWNLOAD_FAILS_CRITICAL: u32 = 3;
 const FILLER_BELOW_S: f64 = 2.0;
 /// A list that would not load is asked for again after this long.
 const LIST_RETRY: Duration = Duration::from_secs(600);
