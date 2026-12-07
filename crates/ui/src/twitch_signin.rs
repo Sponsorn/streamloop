@@ -2,8 +2,8 @@
 //! signed in as.
 
 use gpui::{
-    AnyElement, Context, Div, EventEmitter, FontWeight, IntoElement, Render, SharedString, Task,
-    Window, div, prelude::*, px, rgb,
+    AnyElement, ClipboardItem, Context, Div, EventEmitter, FontWeight, IntoElement, Render,
+    SharedString, Task, Window, div, prelude::*, px, rgb,
 };
 use gpui_kit::{
     base::TestSupportExt,
@@ -38,6 +38,10 @@ const LOG_IN_THERE: &str =
     "Log in there as the channel you stream to. The code works for 30 minutes.";
 const NOT_SEEN: &str = "Not seen live on Twitch yet.";
 const LAPSED_TEXT: &str = "The Twitch sign-in ended. Connect again to keep the check working.";
+/// Revoking the token leaves the app on the account's Connections page, and Twitch has no call that removes it.
+const CONNECTIONS_NOTE: &str =
+    "Twitch still lists StreamLoop in the account's connections. Disconnect it there too to remove it from the account.";
+const CONNECTIONS_URL: &str = "https://www.twitch.tv/settings/connections";
 
 /// The config changed on the server; Settings reloads its form.
 pub enum SignInEvent {
@@ -53,6 +57,8 @@ pub struct TwitchSignInView {
     busy: bool,
     /// Why the last button's request failed, until the next button or the next time Settings shows.
     failed: Option<SharedString>,
+    /// A Disconnect signed out, until the next button or the next time Settings shows.
+    disconnected: bool,
     /// Reads the sign-in every 2 s while a code is out.
     _poll: Option<Task<()>>,
 }
@@ -66,6 +72,7 @@ impl TwitchSignInView {
             sign_in: SignIn::default(),
             busy: false,
             failed: None,
+            disconnected: false,
             _poll: None,
         }
     }
@@ -77,6 +84,7 @@ impl TwitchSignInView {
             return;
         }
         self.failed = None;
+        self.disconnected = false;
         self.follow(false, cx);
         cx.notify();
     }
@@ -120,11 +128,22 @@ impl TwitchSignInView {
         request: impl FnOnce(&Client) -> Result<SignIn, ApiError> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
+        self.send_then(request, |_| {}, cx);
+    }
+
+    /// `send`, with `after` run on the view once an answer shows.
+    fn send_then(
+        &mut self,
+        request: impl FnOnce(&Client) -> Result<SignIn, ApiError> + Send + 'static,
+        after: fn(&mut Self),
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             return;
         }
         self.busy = true;
         self.failed = None;
+        self.disconnected = false;
         self._poll = None;
         cx.notify();
         let client = self.app.client.clone();
@@ -133,7 +152,10 @@ impl TwitchSignInView {
             this.update(cx, |this, cx| {
                 this.busy = false;
                 match answer {
-                    Ok(sign_in) => this.show(sign_in, cx),
+                    Ok(sign_in) => {
+                        this.show(sign_in, cx);
+                        after(this);
+                    }
                     Err(err) => this.failed = Some(err.to_string().into()),
                 }
                 if this.sign_in.state == WAITING {
@@ -171,17 +193,37 @@ impl TwitchSignInView {
 
     fn disconnect_button(&self, cx: &mut Context<Self>) -> Button {
         self.button("twitch-disconnect", "Disconnect")
-            .on_click(cx.listener(|this, _, _, cx| this.send(Client::twitch_disconnect, cx)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.send_then(
+                    Client::twitch_disconnect,
+                    |this| this.disconnected = this.sign_in.state == SIGNED_OUT,
+                    cx,
+                )
+            }))
     }
 
     fn render_signed_out(&self, cx: &mut Context<Self>) -> Div {
+        let connections = self.disconnected.then(|| {
+            row()
+                .justify_between()
+                .child(div().flex_1().min_w_0().child(note(CONNECTIONS_NOTE, MUTED)))
+                .child(reveal_on_focus(
+                    btn(Button::new("twitch-open-connections").label("Open Twitch connections"))
+                        .on_click(|_, _, cx| cx.open_url(CONNECTIONS_URL)),
+                ))
+        });
         column()
             .child(line(SIGNED_OUT_TEXT))
             .child(row().child(reveal_on_focus(self.connect_button(cx))))
+            .children(connections)
     }
 
     fn render_waiting(&self, cx: &mut Context<Self>) -> Div {
         let code = self.sign_in.user_code.clone().unwrap_or_default();
+        let copy = btn(Button::new("twitch-copy-code").label("Copy code")).on_click({
+            let code = code.clone();
+            move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(code.clone()))
+        });
         let open = self
             .sign_in
             .verification_uri
@@ -216,6 +258,7 @@ impl TwitchSignInView {
                             )
                             .test_support(),
                     )
+                    .child(reveal_on_focus(copy))
                     .children(open.map(reveal_on_focus)),
             )
             .child(
@@ -369,6 +412,9 @@ mod tests {
     const LAPSED_TEXT: &str = "The Twitch sign-in ended. Connect again to keep the check working.";
     const NO_ANSWER: &str = "Twitch did not answer. Try again.";
     const ACTIVATE_URL: &str = "https://www.twitch.tv/activate?public=true&device-code=RDZRQQPW";
+    const CONNECTIONS_NOTE: &str =
+        "Twitch still lists StreamLoop in the account's connections. Disconnect it there too to remove it from the account.";
+    const CONNECTIONS_URL: &str = "https://www.twitch.tv/settings/connections";
 
     /// Controls on the Settings tab the wheel can be sent to: the window draws only part of the tab.
     const LANDMARKS: [&str; 7] = [
@@ -473,6 +519,7 @@ mod tests {
             (Some("Connect Twitch".into()), false)
         );
         assert!(!present(cx, window, "twitch-disconnect"));
+        assert!(!present(cx, window, "twitch-open-connections"));
         assert_eq!(count(&fake, "GET", AUTH), 1);
     }
 
@@ -505,6 +552,27 @@ mod tests {
             Some("Cancel")
         );
         assert!(!present(cx, window, "twitch-connect"));
+    }
+
+    #[gpui::test]
+    fn copy_code_puts_the_code_on_the_clipboard(cx: &mut TestAppContext) {
+        // Arrange
+        let fake = scripted(sign_in_json("waiting", None));
+        let window = open_settings(cx, &fake);
+
+        // Act
+        click(cx, window, "twitch-copy-code");
+
+        // Assert
+        assert_eq!(
+            button(cx, window, "twitch-copy-code").0.as_deref(),
+            Some("Copy code")
+        );
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some("RDZRQQPW")
+        );
+        assert!(fake.posts().is_empty());
     }
 
     #[gpui::test]
@@ -774,6 +842,53 @@ mod tests {
         assert!(section_shows(cx, window, SIGNED_OUT_TEXT));
         assert!(present(cx, window, "twitch-connect"));
         assert!(!present(cx, window, "twitch-connected-as"));
+    }
+
+    #[gpui::test]
+    fn disconnect_points_to_twitch_s_connections_page(cx: &mut TestAppContext) {
+        // Arrange
+        let fake = scripted(sign_in_json("signed-in", Some("mychannel")));
+        fake.reply(
+            "POST",
+            "/api/twitch/disconnect",
+            Ok(sign_in_json("signed-out", None)),
+        );
+        let window = open_settings(cx, &fake);
+
+        // Act
+        click(cx, window, "twitch-disconnect");
+        click(cx, window, "twitch-open-connections");
+
+        // Assert
+        assert!(section_shows(cx, window, CONNECTIONS_NOTE));
+        assert_eq!(
+            button(cx, window, "twitch-open-connections").0.as_deref(),
+            Some("Open Twitch connections")
+        );
+        assert_eq!(cx.opened_url().as_deref(), Some(CONNECTIONS_URL));
+    }
+
+    #[gpui::test]
+    fn the_connections_note_goes_when_settings_shows_again(cx: &mut TestAppContext) {
+        // Arrange
+        let fake = scripted(sign_in_json("signed-in", Some("mychannel")));
+        fake.reply(
+            "POST",
+            "/api/twitch/disconnect",
+            Ok(sign_in_json("signed-out", None)),
+        );
+        let window = open_settings(cx, &fake);
+        click(cx, window, "twitch-disconnect");
+        fake.reply("GET", AUTH, Ok(sign_in_json("signed-out", None)));
+
+        // Act
+        click(cx, window, "tab-monitor");
+        click(cx, window, "tab-settings");
+
+        // Assert
+        assert!(section_shows(cx, window, SIGNED_OUT_TEXT));
+        assert!(!shows(cx, window, CONNECTIONS_NOTE));
+        assert!(!present(cx, window, "twitch-open-connections"));
     }
 
     #[gpui::test]
