@@ -150,9 +150,6 @@ pub enum Msg {
     Ingest { outage: u64, up: bool },
 }
 
-
-const STALL: Duration = Duration::from_secs(10);
-const FILLER_BELOW_S: f64 = 2.0;
 /// A list that would not load is asked for again after this long.
 const LIST_RETRY: Duration = Duration::from_secs(600);
 
