@@ -1182,6 +1182,55 @@ fn after_a_pid_that_ended_or_names_another_program_starts_with_restart_at_once()
 }
 
 #[test]
+fn after_a_first_exit_2_is_a_crash_and_the_control_process_starts_again_10_s_later() {
+    // Arrange: the control process `START.bat` ran still held the port when this keeper's first one started
+    let (_dir, l) = install();
+    let script = Script::new(&l, vec![exits(2), exits(0)]);
+
+    // Act
+    let (code, slept) = with_keeper(&l, &script, &RealFs, |k| keep(k, Entry::After(None), &|_| true));
+
+    // Assert
+    assert_eq!(code, 0);
+    assert_eq!(script.words(), [StartWord::Restart, StartWord::Restart]);
+    assert_eq!(slept, [RESTART_AFTER]);
+    let at_the_second_start = script.seen()[1].record.clone();
+    assert_eq!(exit_of(at_the_second_start.as_ref()), Some((Some(2), KeeperAction::Restarted)));
+    assert!(!at_the_second_start.unwrap().deliberate_end());
+}
+
+#[test]
+fn after_a_later_exit_2_ends_the_keeper_as_usual() {
+    // Arrange
+    let (_dir, l) = install();
+    let script = Script::new(&l, vec![exits(2), exits(2)]);
+
+    // Act
+    let (code, slept) = with_keeper(&l, &script, &RealFs, |k| keep(k, Entry::After(None), &|_| true));
+
+    // Assert
+    assert_eq!(code, 2);
+    assert_eq!(script.words(), [StartWord::Restart, StartWord::Restart]);
+    assert_eq!(slept, [RESTART_AFTER]);
+    let record = KeeperRecord::read(&l.keeper_record).expect("the record");
+    assert_eq!(exit_of(Some(&record)), Some((Some(2), KeeperAction::PortTaken)));
+}
+
+#[test]
+fn a_plain_keeper_still_ends_on_a_first_exit_2() {
+    // Arrange
+    let (_dir, l) = install();
+    let script = Script::new(&l, vec![exits(2)]);
+
+    // Act
+    let (code, slept) = with_keeper(&l, &script, &RealFs, |k| keep(k, Entry::Fresh, &|_| false));
+
+    // Assert
+    assert_eq!(code, 2);
+    assert!(slept.is_empty());
+}
+
+#[test]
 fn the_keeper_takes_root_and_one_of_adopt_or_after() {
     // Act
     let plain = parse_keeper(&args(&[]));

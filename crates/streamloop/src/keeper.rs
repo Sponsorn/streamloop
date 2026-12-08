@@ -144,7 +144,8 @@ pub enum Entry {
     Fresh,
     /// `--after PID`: waits for that control process to end, then starts one with `restart`. `None` when it has ended
     /// already or the PID names another program now. It skips the `START.bat` check, since it takes over from the
-    /// `START.bat` that ran that control process.
+    /// `START.bat` that ran that control process. An exit 2 of its first control process counts as a crash: the one it
+    /// could not wait on may still hold the port, and once that one ends nothing else would start StreamLoop.
     After(Option<Box<dyn Running>>),
     /// `--adopt PID`: the control process an old keeper hands over after an update.
     Adopt(Box<dyn Running>),
@@ -224,7 +225,7 @@ pub fn keep(k: &Keeper<'_>, entry: Entry, start_bat_running: &dyn Fn(&Path) -> b
                 log(k, &format!("Waiting for StreamLoop (process {}) to close before starting it again.", previous.pid()));
                 previous.wait();
             }
-            run_from(k, Run::Start(StartWord::Restart))
+            run_from(k, Run::Start(StartWord::Restart), true)
         }
         Entry::Fresh => {
             let Some(_held) = NamedMutex::take(&mutex) else {
@@ -248,7 +249,7 @@ fn adopt(k: &Keeper<'_>, mutex: &str, control: Box<dyn Running>) -> i32 {
     let mut waited = Duration::ZERO;
     loop {
         if let Some(_held) = NamedMutex::take(mutex) {
-            return run_from(k, Run::Adopt(control));
+            return run_from(k, Run::Adopt(control), false);
         }
         if waited >= MUTEX_WAIT {
             log(k, "The previous keeper did not stop within 30 seconds, so this one stops and leaves StreamLoop to it.");
@@ -269,7 +270,7 @@ pub fn handover_due(landed_exists: bool, control_running: bool, restarted_after_
 /// Starts the control process, waits for it and starts it again, until it ends on purpose: 0 then, or 2 when another
 /// StreamLoop holds the port. 0 also once it handed the control process over to a new keeper.
 pub fn run_loop(k: &Keeper<'_>) -> i32 {
-    run_from(k, Run::Start(StartWord::First))
+    run_from(k, Run::Start(StartWord::First), false)
 }
 
 /// A run of the loop: a control process to start, or the one an old keeper handed over.
@@ -278,10 +279,12 @@ enum Run {
     Adopt(Box<dyn Running>),
 }
 
-fn run_from(k: &Keeper<'_>, first: Run) -> i32 {
+/// `first_exit_2_is_a_crash`: see `Entry::After`.
+fn run_from(k: &Keeper<'_>, first: Run, first_exit_2_is_a_crash: bool) -> i32 {
     let mut record = fresh_record();
     let mut handover = Handover::default();
     let mut run = first;
+    let mut exit_2_is_a_crash = first_exit_2_is_a_crash;
     loop {
         let control = match run {
             Run::Adopt(control) => Ok((control, None)),
@@ -316,7 +319,12 @@ fn run_from(k: &Keeper<'_>, first: Run) -> i32 {
         }
         record.control_pid = None;
         record.holds_control = false;
-        let action = match after_exit(code) {
+        let next = match after_exit(code) {
+            Next::End(KeeperAction::PortTaken) if exit_2_is_a_crash => Next::Restart { check_rollback: true },
+            next => next,
+        };
+        exit_2_is_a_crash = false;
+        let action = match next {
             Next::End(action) => action,
             Next::Restart { check_rollback: true } if roll_back_after_crash(k) => KeeperAction::RolledBack,
             Next::Restart { .. } => KeeperAction::Restarted,
