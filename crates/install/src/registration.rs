@@ -35,8 +35,7 @@ impl Targets {
     /// A value that is empty once its spaces and backslashes are trimmed counts as unset, so a stray `\` can never
     /// name the root of HKCU. Fails only when the real Start menu folder cannot be found.
     pub fn from_vars(uninstall_key: Option<&str>, start_menu_dir: Option<&str>) -> io::Result<Targets> {
-        let key = uninstall_key.map(|k| k.trim_matches(|c: char| c == '\\' || c.is_whitespace())).filter(|k| !k.is_empty());
-        let dir = start_menu_dir.filter(|d| !d.trim().is_empty());
+        let (key, dir) = (set_key(uninstall_key), set_dir(start_menu_dir));
         Ok(Targets {
             uninstall_key: key.map(str::to_string).unwrap_or_else(|| REAL_KEY.to_string()),
             start_menu_dir: match dir {
@@ -47,10 +46,19 @@ impl Targets {
     }
 }
 
+/// The switch's key without its spaces and backslashes; `None` when nothing is left.
+fn set_key(value: Option<&str>) -> Option<&str> {
+    value.map(|k| k.trim_matches(|c: char| c == '\\' || c.is_whitespace())).filter(|k| !k.is_empty())
+}
+
+fn set_dir(value: Option<&str>) -> Option<&str> {
+    value.filter(|d| !d.trim().is_empty())
+}
+
 /// The warning for exactly one of the two test switches set, since the other then points at the user's real entry
-/// or Start menu; `None` when both or neither is set.
+/// or Start menu; `None` when both or neither is set. A blank value counts as unset, as in `from_vars`.
 pub fn half_set_warning(uninstall_key: Option<&str>, start_menu_dir: Option<&str>) -> Option<&'static str> {
-    match (uninstall_key.is_some(), start_menu_dir.is_some()) {
+    match (set_key(uninstall_key).is_some(), set_dir(start_menu_dir).is_some()) {
         (true, false) => Some("STREAMLOOP_TEST_UNINSTALL_KEY is set without STREAMLOOP_TEST_START_MENU_DIR: the Start menu link goes to the user's own Start menu"),
         (false, true) => Some("STREAMLOOP_TEST_START_MENU_DIR is set without STREAMLOOP_TEST_UNINSTALL_KEY: the entry goes to the user's own Settings, Apps"),
         _ => None,
@@ -519,6 +527,14 @@ mod tests {
         assert!(half_set_warning(None, Some("d")).unwrap().contains("STREAMLOOP_TEST_UNINSTALL_KEY"));
         assert_eq!(half_set_warning(Some("k"), Some("d")), None);
         assert_eq!(half_set_warning(None, None), None);
+    }
+
+    #[test]
+    fn a_blank_switch_counts_as_unset_for_the_warning_too() {
+        // Arrange, act, assert
+        assert!(half_set_warning(Some(r"\"), Some(r"C:\menu")).unwrap().contains("STREAMLOOP_TEST_START_MENU_DIR is set without"));
+        assert!(half_set_warning(Some(r"Software\k"), Some("  ")).unwrap().contains("STREAMLOOP_TEST_UNINSTALL_KEY is set without"));
+        assert_eq!(half_set_warning(Some(" \\ "), Some("")), None);
     }
 
     #[test]

@@ -67,8 +67,11 @@ pub fn get_dword(key: &str, name: &str) -> io::Result<Option<u32>> {
 
 /// Writes the value `name` under `HKCU\key`, creating the key when it is missing.
 pub fn set(key: &str, name: &str, kind: u32, bytes: &[u8]) -> io::Result<()> {
-    below_the_root(key)?;
-    let (key, name) = (wide(key), wide(name));
+    raw_set(below_the_root(key)?, name, kind, bytes)
+}
+
+fn raw_set(key: CheckedKey<'_>, name: &str, kind: u32, bytes: &[u8]) -> io::Result<()> {
+    let (key, name) = (wide(key.0), wide(name));
     // SAFETY: both names are NUL-terminated and `bytes` is `len` readable bytes.
     let code = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), kind, bytes.as_ptr().cast::<c_void>(), bytes.len() as u32) };
     check(code)
@@ -92,12 +95,17 @@ pub fn get_os_string(key: &str, name: &str) -> io::Result<Option<OsString>> {
     }))
 }
 
+/// A key that is below HKCU. The only way to make one is `below_the_root`, and the three calls that write or
+/// delete take nothing else, so none of them can be handed the root of HKCU.
+#[derive(Clone, Copy)]
+struct CheckedKey<'a>(&'a str);
+
 /// Writes and deletes go below HKCU only: an empty key, or one that is only backslashes, names HKCU itself.
-fn below_the_root(key: &str) -> io::Result<()> {
+fn below_the_root(key: &str) -> io::Result<CheckedKey<'_>> {
     if key.trim_matches('\\').is_empty() {
         Err(io::Error::new(io::ErrorKind::InvalidInput, "the registry key is empty, which names the root of HKCU"))
     } else {
-        Ok(())
+        Ok(CheckedKey(key))
     }
 }
 
@@ -107,8 +115,11 @@ pub fn set_dword(key: &str, name: &str, value: u32) -> io::Result<()> {
 
 /// Deletes the value `name` under `HKCU\key`; a missing key or value is already deleted.
 pub fn delete(key: &str, name: &str) -> io::Result<()> {
-    below_the_root(key)?;
-    let (key, name) = (wide(key), wide(name));
+    raw_delete(below_the_root(key)?, name)
+}
+
+fn raw_delete(key: CheckedKey<'_>, name: &str) -> io::Result<()> {
+    let (key, name) = (wide(key.0), wide(name));
     // SAFETY: both names are NUL-terminated and outlive the call.
     match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) } {
         ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
@@ -118,8 +129,11 @@ pub fn delete(key: &str, name: &str) -> io::Result<()> {
 
 /// Deletes `HKCU\key` with everything under it; a missing key is already deleted.
 pub fn delete_tree(key: &str) -> io::Result<()> {
-    below_the_root(key)?;
-    let key = wide(key);
+    raw_delete_tree(below_the_root(key)?)
+}
+
+fn raw_delete_tree(key: CheckedKey<'_>) -> io::Result<()> {
+    let key = wide(key.0);
     // SAFETY: the name is NUL-terminated and outlives the call.
     match unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()) } {
         ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
@@ -132,35 +146,25 @@ mod tests {
     use super::*;
     use crate::testing::TestTargets;
 
-    const PROBE: &str = "StreamLoopGuardProbe";
-
+    /// No test here calls a registry helper with an empty or root key: the guard is tested on its own, and the
+    /// types make it the only way to a write or a delete.
     #[test]
-    fn a_write_to_the_registry_root_is_refused() {
+    fn a_key_that_names_the_registry_root_is_refused() {
         // Arrange, act
-        let results = ["", "\\", "\\\\"].map(|key| (set_string(key, PROBE, "x"), set_dword(key, PROBE, 1)));
+        let refused = ["", "\\", "\\\\", "\\\\\\"].map(|key| below_the_root(key).map(|k| k.0.to_string()));
         // Assert
-        for (text, number) in results {
-            assert_eq!(text.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(number.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        }
-        assert_eq!(get_string("", PROBE).unwrap(), None);
-    }
-
-    #[test]
-    fn a_value_delete_on_the_registry_root_is_refused() {
-        // Arrange, act
-        let result = delete("\\", PROBE);
-        // Assert
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-    }
-
-    #[test]
-    fn a_tree_delete_on_the_registry_root_is_refused() {
-        // Arrange, act
-        let results = ["", "\\", "\\\\"].map(delete_tree);
-        // Assert
-        for r in results {
+        for r in refused {
             assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn a_key_below_the_registry_root_passes_unchanged() {
+        // Arrange, act
+        let keys = ["Software", r"Software\StreamLoopTest-x\Uninstall\StreamLoop", r"\Software\x\"];
+        // Assert
+        for key in keys {
+            assert_eq!(below_the_root(key).unwrap().0, key);
         }
     }
 
