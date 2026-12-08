@@ -16,7 +16,7 @@ use streamloop_common::parts;
 use streamloop_common::paths::Layout;
 use streamloop_common::time::iso;
 pub use streamloop_common::update_files::LandedRecord;
-use streamloop_common::update_files::{self, Fs, RealFs, StagedRecord};
+use streamloop_common::update_files::{self, Fs, RealFs, StagedRecord, SwapError};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -27,7 +27,7 @@ use crate::launcher::{LaunchOutcome, Launcher, LAUNCH_EXIT_WAIT};
 use crate::runner::{RunErrorKind, RunSpec, Runner};
 use crate::supervisor_client::SupervisorApi;
 use crate::timeline::EventLog;
-use crate::updater::Updater;
+use crate::updater::{Updater, OUT_OF_PLACE};
 
 /// How long the new version has to come up before it is rolled back.
 pub const CONFIRM_WITHIN: Duration = Duration::from_secs(180);
@@ -413,6 +413,8 @@ enum SwapPhase {
     InFlight,
     Swapped,
     Failed,
+    /// Failed, and an undo rename failed too.
+    NotUndone,
 }
 
 /// The swap's own outcome, set by its blocking thread before it returns, so a dropped landing acts on what
@@ -441,14 +443,14 @@ impl SwapState {
     }
 }
 
-/// Marks the swap failed when its thread ends without an outcome, a panic included.
+/// Marks the swap failed and not undone when its thread ends without an outcome, a panic included.
 struct EndSwap(Arc<SwapState>);
 
 impl Drop for EndSwap {
     fn drop(&mut self) {
         let in_flight = *self.0.phase.lock().unwrap_or_else(|e| e.into_inner()) == SwapPhase::InFlight;
         if in_flight {
-            self.0.set(SwapPhase::Failed);
+            self.0.set(SwapPhase::NotUndone);
         }
     }
 }
@@ -456,27 +458,48 @@ impl Drop for EndSwap {
 /// How long a dropped landing waits for its swap to end.
 const SWAP_SETTLE: Duration = Duration::from_secs(10);
 
-/// Runs the swap on a blocking thread, `InFlight` from before it starts and `Swapped` or `Failed` before it returns.
-fn spawn_swap(fs: Arc<dyn Fs>, layout: Layout, parts: Vec<String>, swap: Arc<SwapState>) -> tokio::task::JoinHandle<Result<(), String>> {
+/// Runs the swap on a blocking thread, `InFlight` from before it starts and `Swapped`, `Failed` or `NotUndone` before it
+/// returns.
+fn spawn_swap(fs: Arc<dyn Fs>, layout: Layout, parts: Vec<String>, swap: Arc<SwapState>) -> tokio::task::JoinHandle<Result<(), SwapError>> {
     swap.set(SwapPhase::InFlight);
     tokio::task::spawn_blocking(move || {
         let _end = EndSwap(swap.clone());
         let result = update_files::swap_in(fs.as_ref(), &layout, &parts);
-        swap.set(if result.is_ok() { SwapPhase::Swapped } else { SwapPhase::Failed });
+        swap.set(match &result {
+            Ok(()) => SwapPhase::Swapped,
+            Err(e) if e.undone => SwapPhase::Failed,
+            Err(_) => SwapPhase::NotUndone,
+        });
         result
     })
 }
 
 /// For a landing dropped before it saw its swap end. A swap that went through leaves the record and the `.old`
 /// files for the next start to confirm or roll back, and this returns true. A swap that failed has put the parts
-/// back itself; this puts a cut-off exe back, removes the record, and returns false.
+/// back itself; this puts a cut-off exe back, removes the record, and returns false. One whose undo failed keeps
+/// the record, marked for the next start's put-back.
 fn undo_cut_off(fs: &dyn Fs, layout: &Layout, swap: &SwapState, limit: Duration) -> bool {
-    if swap.settle(limit) == SwapPhase::Swapped {
+    let phase = swap.settle(limit);
+    if phase == SwapPhase::Swapped {
         return true;
     }
     update_files::restore_cut_off_exe(fs, layout);
-    let _ = std::fs::remove_file(&layout.landed);
+    match LandedRecord::read(&layout.landed) {
+        Some(record) if phase == SwapPhase::NotUndone => mark_undo_failed(layout, &record),
+        _ => {
+            let _ = std::fs::remove_file(&layout.landed);
+        }
+    }
     false
+}
+
+/// Keeps `_update\landed` marked `undo_failed`, so each start tries the put-back again and nothing is staged or
+/// landed until one works.
+fn mark_undo_failed(layout: &Layout, record: &LandedRecord) {
+    let marked = LandedRecord { undo_failed: true, ..record.clone() };
+    if let Err(e) = marked.write(&layout.landed) {
+        tracing::error!(error = %e, "Could not mark _update\\landed");
+    }
 }
 
 impl Drop for Landing<'_> {
@@ -506,6 +529,9 @@ impl<'a> Landing<'a> {
         // Saves a download for a process that is about to exit; `begin_landing` below is what decides.
         if deps.quitting() {
             return Err(self.fail_before_stop(CLOSED.into()));
+        }
+        if update_files::undo_pending(&deps.layout) {
+            return Err(self.fail_before_stop(OUT_OF_PLACE.into()));
         }
         // A check or a stage in flight could replace `_update\streamloop.exe` under the swap.
         deps.updater.wait_for_check().await;
@@ -557,7 +583,7 @@ impl<'a> Landing<'a> {
         stop_supervisor(deps).await;
 
         self.step(UpdateStep::Swap);
-        let record = LandedRecord { from, to, on_air, held: self.held, rollback_failed: false, parts };
+        let record = LandedRecord { from, to, on_air, held: self.held, parts, ..Default::default() };
         if let Err(reason) = self.swap_in(&record).await {
             return Err(self.fail_at_swap(reason).await);
         }
@@ -607,19 +633,26 @@ impl<'a> Landing<'a> {
     }
 
     /// The record first, then the renames, the exe's last: Windows lets a running exe be renamed, not overwritten.
-    /// When one fails the ones before it are undone and the record goes, so nothing is left to confirm.
+    /// When one fails the ones before it are undone and the record goes, so nothing is left to confirm; when an undo
+    /// fails too, the record stays for the next start's put-back.
     async fn swap_in(&mut self, record: &LandedRecord) -> Result<(), String> {
         let layout = &self.deps.layout;
         record.write(&layout.landed).map_err(|e| format!("_update\\landed could not be written ({e})."))?;
         self.landed_written = true;
         let (swap_layout, parts) = (layout.clone(), record.parts.clone());
         let swapped = spawn_swap(self.deps.fs.clone(), swap_layout, parts, self.swap.clone()).await;
-        let Err(reason) = swapped.unwrap_or_else(|e| Err(format!("The file swap stopped ({e})."))) else { return Ok(()) };
-        if let Err(e) = std::fs::remove_file(&layout.landed) {
-            tracing::error!(error = %e, "Could not remove _update\\landed after a landing that failed");
+        let stopped = |e: tokio::task::JoinError| SwapError { reason: format!("The file swap stopped ({e})."), undone: false };
+        let Err(failed) = swapped.unwrap_or_else(|e| Err(stopped(e))) else { return Ok(()) };
+        if failed.undone {
+            if let Err(e) = std::fs::remove_file(&layout.landed) {
+                tracing::error!(error = %e, "Could not remove _update\\landed after a landing that failed");
+            }
+        } else {
+            tracing::error!(reason = %failed.reason, "The landing could not undo its renames; the next start puts the files back");
+            mark_undo_failed(layout, record);
         }
         self.landed_written = false;
-        Err(reason)
+        Err(failed.reason)
     }
 
     /// Nothing was stopped yet: the status says why, and the launcher carries on.
@@ -732,10 +765,12 @@ pub async fn confirm_or_roll_back(deps: &LandingDeps, record: LandedRecord, with
         // the launcher can start a supervisor on them.
         if !record.parts.is_empty() {
             deps.launcher.suspend();
-            if let Err(reason) = put_back_cut_off_parts(deps, &record).await {
-                tracing::error!(%reason, "A file the cut-off update had replaced could not be put back");
-            }
+            let put_back = put_back_cut_off_parts(deps, &record).await;
             deps.launcher.resume();
+            if let Err(reason) = put_back {
+                keep_for_put_back(deps, &record, &reason).await;
+                return Confirmation::Confirmed;
+            }
         }
         tracing::warn!(to = %record.to, %running, "Dropping the record of a landing that did not swap");
         if let Err(e) = std::fs::remove_file(&deps.layout.landed) {
@@ -827,10 +862,12 @@ async fn run_check(deps: &LandingDeps) -> Result<(), String> {
 
 async fn confirm(deps: &LandingDeps, record: &LandedRecord, progress: Option<Progress<'_>>, on_air_now: bool) {
     let layout = &deps.layout;
-    if let Err(e) = remove_if_there(&layout.landed) {
+    // The manifest first: a crash before `landed` goes leaves the update to be checked again, never confirmed with
+    // the previous manifest.
+    keep_manifest(layout, &record.to);
+    if let Err(e) = remove_with(deps.fs.as_ref(), &layout.landed) {
         tracing::warn!(path = %layout.landed.display(), error = %e, "Could not remove a file the update left");
     }
-    keep_manifest(layout, &record.to);
     remove_old_files(deps, record);
     if let Err(e) = std::fs::remove_dir_all(&layout.update_dir) {
         if e.kind() != io::ErrorKind::NotFound {
@@ -875,11 +912,16 @@ fn remove_old_files(deps: &LandingDeps, record: &LandedRecord) {
         return;
     }
     tracing::info!(files = ?held, "Files the update replaced are still in use; trying again every 5 s for 2 minutes");
-    let fs = deps.fs.clone();
+    let (fs, gate) = (deps.fs.clone(), deps.gate.clone());
     tokio::spawn(async move {
         let until = Instant::now() + OLD_FILE_TRIES_FOR;
         loop {
             tokio::time::sleep(OLD_FILE_RETRY).await;
+            // A new landing renames its live files to `.old`, and a try from here on could remove one of those.
+            if gate.landing_in_progress() {
+                tracing::info!(files = ?held, "An update is landing; leaving the files the last one replaced");
+                return;
+            }
             let last = Instant::now() >= until;
             held.retain(|path| match remove_with(fs.as_ref(), path) {
                 Ok(()) => {
@@ -901,16 +943,19 @@ fn remove_old_files(deps: &LandingDeps, record: &LandedRecord) {
 }
 
 /// At every start: the stale `.old` files (see `remove_stale_old`) and the `.bad` files a rollback set aside, for the
-/// saved manifest's parts and the rolled-back update's, which may name a part new in it. Blocking file work.
+/// saved manifest's parts and the rolled-back update's, which may name a part new in it. A part `_update\landed`
+/// names keeps its `.bad`, which a put-back still to finish may need. Blocking file work.
 pub(crate) fn remove_stale_update_files(layout: &Layout) {
     let saved: Vec<String> = parts::saved_manifest(layout).map(|m| m.parts.into_iter().map(|p| p.path).collect()).unwrap_or_default();
     remove_stale_old(layout, &layout.exe);
     for rel in &saved {
         remove_stale_old(layout, &layout.part(rel));
     }
-    let mut set_aside = saved;
-    for rel in LandedRecord::read(&layout.rolled_back).map(|r| r.parts).unwrap_or_default() {
-        if !set_aside.contains(&rel) {
+    let landed = LandedRecord::read(&layout.landed).map(|r| r.parts).unwrap_or_default();
+    let rolled_back = LandedRecord::read(&layout.rolled_back).map(|r| r.parts).unwrap_or_default();
+    let mut set_aside: Vec<String> = Vec::new();
+    for rel in saved.into_iter().chain(rolled_back) {
+        if !set_aside.contains(&rel) && !landed.contains(&rel) {
             set_aside.push(rel);
         }
     }
@@ -991,6 +1036,20 @@ async fn swap_back(deps: &LandingDeps, record: &LandedRecord) -> Result<(), Stri
     tokio::task::spawn_blocking(move || update_files::swap_back(fs.as_ref(), &layout, &record)).await.unwrap_or_else(|e| Err(format!("The file swap stopped ({e}).")))
 }
 
+/// A put-back that failed keeps the record, marked, for the next start. A progress the cut-off landing left
+/// `running` is ended, or every changing route would answer 409 for it.
+async fn keep_for_put_back(deps: &LandingDeps, record: &LandedRecord, reason: &str) {
+    tracing::error!(%reason, "A file the cut-off update had replaced could not be put back; keeping its record");
+    mark_undo_failed(&deps.layout, record);
+    if let Some(mut p) = Progress::resume(&deps.layout, deps.clock.as_ref(), &record.to) {
+        let step = p.state.step;
+        p.finish(step, UpdateResult::Failed, Some(RESTARTED.into()));
+    }
+    let text = format!("Files from the update to {} could not be put back: {reason} Restart StreamLoop to try again.", record.to);
+    deps.timeline.add(&text);
+    deps.notifier.send(&text, Level::Warn, None).await;
+}
+
 async fn put_back_cut_off_parts(deps: &LandingDeps, record: &LandedRecord) -> Result<(), String> {
     let (fs, layout, parts) = (deps.fs.clone(), deps.layout.clone(), record.parts.clone());
     tokio::task::spawn_blocking(move || update_files::put_back_cut_off_parts(fs.as_ref(), &layout, &parts))
@@ -1042,7 +1101,7 @@ mod tests {
         }
     }
 
-    fn blocked_swap(layout: &Layout, ok: bool) -> (mpsc::Sender<()>, Arc<SwapState>, tokio::task::JoinHandle<Result<(), String>>) {
+    fn blocked_swap(layout: &Layout, ok: bool) -> (mpsc::Sender<()>, Arc<SwapState>, tokio::task::JoinHandle<Result<(), SwapError>>) {
         let (go, wait) = mpsc::channel();
         let swap = SwapState::new();
         let handle = spawn_swap(Arc::new(BlockedFs(Mutex::new(wait), ok)), layout.clone(), Vec::new(), swap.clone());
@@ -1096,6 +1155,40 @@ mod tests {
         handle.await.unwrap().unwrap();
     }
 
+    /// Lets the first rename through and refuses every later one, the undo's included.
+    struct UndoFailsFs(std::sync::atomic::AtomicUsize);
+
+    impl Fs for UndoFailsFs {
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 { RealFs.rename(from, to) } else { Err(io::Error::from_raw_os_error(5)) }
+        }
+
+        fn exists(&self, p: &Path) -> bool {
+            p.exists()
+        }
+
+        fn remove(&self, p: &Path) -> io::Result<()> {
+            std::fs::remove_file(p)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_swap_whose_undo_fails_while_the_drop_waits_keeps_the_record_marked() {
+        // Arrange: the exe went to `.old`, the new one was refused, and so was the exe's way back
+        let (_dir, layout) = install_with(&["streamloop.exe", "_update/streamloop.exe"]);
+        let record = LandedRecord { from: "3.3.0".into(), to: "3.3.1".into(), ..Default::default() };
+        record.write(&layout.landed).unwrap();
+        let swap = SwapState::new();
+        let failed = spawn_swap(Arc::new(UndoFailsFs(Default::default())), layout.clone(), Vec::new(), swap.clone()).await.unwrap();
+        // Act
+        let left_for_next_start = undo_cut_off(&RealFs, &layout, &swap, Duration::from_secs(10));
+        // Assert
+        assert!(!failed.unwrap_err().undone);
+        assert!(!left_for_next_start);
+        assert_eq!(LandedRecord::read(&layout.landed), Some(LandedRecord { undo_failed: true, ..record }));
+        assert!(layout.exe.exists() && !layout.exe_old.exists(), "the cut-off exe was put back");
+    }
+
     /// An install in a temp folder holding `files`, each a path below the root with `/` between its parts.
     fn install_with(files: &[&str]) -> (tempfile::TempDir, Layout) {
         let dir = tempfile::Builder::new().prefix("sl3 Ö landing").tempdir().unwrap();
@@ -1132,6 +1225,33 @@ mod tests {
         // Assert
         assert!(layout.exe_old.exists());
         assert!(layout.landed.exists());
+    }
+
+    /// The bytes of a saved manifest naming `paths`.
+    fn manifest_naming(paths: &[String]) -> Vec<u8> {
+        let part = |path: &String| streamloop_common::manifest::Part { path: path.clone(), version: "1".into(), url: String::new(), sha256: String::new(), size: 0, update: true };
+        let exe = streamloop_common::manifest::ExeEntry { name: "streamloop.exe".into(), sha256: String::new(), size: 0 };
+        serde_json::to_vec(&Manifest { version: "3.3.0".into(), exe, parts: paths.iter().map(part).collect() }).unwrap()
+    }
+
+    #[test]
+    fn the_old_and_bad_files_of_parts_a_kept_record_names_stay_at_start() {
+        // Arrange: ffmpeg's put-back failed and its record was kept; deno's `.bad` is from an earlier rollback
+        let (_dir, layout) = install_with(&["streamloop.exe", "ffmpeg/ffmpeg.exe", "ffmpeg/ffmpeg.exe.old", "ffmpeg/ffmpeg.exe.bad", "yt-dlp/deno.exe.bad"]);
+        let both = vec!["ffmpeg/ffmpeg.exe".to_string(), "yt-dlp/deno.exe".to_string()];
+        let manifest = manifest_naming(&both);
+        parts::save_manifest(&layout, &manifest).unwrap();
+        std::fs::create_dir_all(&layout.update_dir).unwrap();
+        LandedRecord { to: "3.3.1".into(), undo_failed: true, parts: vec![both[0].clone()], ..Default::default() }.write(&layout.landed).unwrap();
+
+        // Act
+        remove_stale_update_files(&layout);
+
+        // Assert
+        let ffmpeg = layout.part(&both[0]);
+        assert!(Layout::old_of(&ffmpeg).exists());
+        assert!(Layout::bad_of(&ffmpeg).exists());
+        assert!(!Layout::bad_of(&layout.part(&both[1])).exists());
     }
 
     #[test]

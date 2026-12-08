@@ -14,7 +14,7 @@ use streamloop_common::api::ReloadRequest;
 use super::player::{not_ready, refused_by_supervisor, video_id, video_index};
 use super::update::refuse_during_update;
 use super::{error_reply, is_js_space, json_reply, typed_reply, AppState, JsonBody};
-use crate::playlists::PlaylistVideo;
+use crate::playlists::{PlaylistVideo, LANDING};
 
 const INVALID_PLAYLIST: &str = "Invalid playlist index";
 
@@ -120,6 +120,7 @@ pub(super) async fn videos(State(state): State<Arc<AppState>>, query: Result<Que
     let (metadata, sup) = tokio::join!(state.playlists.fetch(&list.id), state.client.status());
     let metadata = match metadata {
         Ok(m) => m,
+        Err(err) if err == LANDING => return error_reply(StatusCode::CONFLICT, LANDING),
         Err(err) => {
             tracing::error!(%err, "Failed to fetch playlist metadata");
             return error_reply(StatusCode::INTERNAL_SERVER_ERROR, "Failed to fetch playlist metadata");

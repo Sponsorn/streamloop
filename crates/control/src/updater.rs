@@ -15,7 +15,7 @@ use streamloop_common::github::{self, download_allowed, has_dot_segment};
 use streamloop_common::manifest::{self, Manifest, ManifestError, Part};
 use streamloop_common::parts::{parts_to_stage, PartCache};
 use streamloop_common::paths::Layout;
-use streamloop_common::update_files::StagedRecord;
+use streamloop_common::update_files::{undo_pending, StagedRecord};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::clock::Clock;
@@ -49,6 +49,9 @@ const WRONG_CHECKSUM: &str = "the checksum does not match";
 /// Said by `stage` while a control process under `START.bat` runs: it hands over to the keeper soon, and a part
 /// landed under `START.bat` could not be rolled back by it.
 pub const UNDER_START_BAT: &str = "StreamLoop is finishing a move and installs updates in a moment.";
+/// Said by `stage` and by a landing while `_update\landed` is marked `undo_failed`, until a start puts back the files
+/// a landing left half swapped.
+pub const OUT_OF_PLACE: &str = "Files from an update that did not finish are still out of place. Restart StreamLoop to put them back.";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -448,6 +451,7 @@ impl Updater {
         let staged = self.inner.staged_locked(&st);
         drop(st);
         should_land(&self.inner.policy, auto_check, staged.as_deref(), rolled_back.as_deref(), sup, stopped_to_land, off_air_for, self.inner.under_start_bat)
+            && !undo_pending(&self.inner.layout)
     }
 
     /// Step 1 of a landing: the status reads `ready` until the process exits or the landing fails.
@@ -620,6 +624,10 @@ impl Inner {
     }
 
     async fn stage_holding(self: Arc<Self>, _guard: OwnedMutexGuard<()>) -> Result<(), String> {
+        // Staging clears `_update\`, whose staged files tell the next start's put-back what a landing moved in.
+        if undo_pending(&self.layout) {
+            return Err(OUT_OF_PLACE.into());
+        }
         let offer = {
             let mut st = self.lock();
             if st.status == UpdateStatus::Ready {

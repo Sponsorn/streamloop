@@ -28,6 +28,10 @@ pub struct LandedRecord {
     /// A rollback that could not put the old exe back, reported once; later starts keep this exe.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rollback_failed: bool,
+    /// A landing that could not undo all its renames, or a put-back that failed: files of both versions are in
+    /// place, each start tries the put-back again, and nothing is staged or landed until one works.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undo_failed: bool,
     /// The parts this landing replaced, by path below the root with `/` between names. A 3.2.x reader ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<String>,
@@ -40,9 +44,25 @@ impl LandedRecord {
         serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
     }
 
+    /// Through a temp file and a rename: a start drops a record it cannot read, and with it what it says to undo.
     pub fn write(&self, path: &Path) -> io::Result<()> {
-        std::fs::write(path, serde_json::to_string(self).map_err(io::Error::other)?)
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        std::fs::write(&tmp, serde_json::to_string(self).map_err(io::Error::other)?)?;
+        std::fs::rename(&tmp, path)
     }
+}
+
+/// True while `_update\landed` holds a record marked `undo_failed`.
+pub fn undo_pending(layout: &Layout) -> bool {
+    LandedRecord::read(&layout.landed).is_some_and(|r| r.undo_failed)
+}
+
+/// Why a swap failed. `undone` is false when an undo rename failed too, which leaves files of both versions in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwapError {
+    pub reason: String,
+    pub undone: bool,
 }
 
 /// `_update\staged.json`: what the updater staged, written once every file of it is in place. Landing takes the
@@ -133,17 +153,17 @@ impl<'a> Journal<'a> {
     }
 
     /// Undoes every rename made, newest first, and names each one that could not be undone.
-    fn fail(&mut self, reason: String) -> String {
+    fn fail(&mut self, reason: String) -> SwapError {
         let mut left = String::new();
         while let Some((from, to)) = self.made.pop() {
             if let Err(e) = self.fs.rename(&to, &from) {
                 left.push_str(&format!(" {} could not be renamed back either ({e}).", self.shown(&to)));
             }
         }
-        reason + &left
+        SwapError { undone: left.is_empty(), reason: reason + &left }
     }
 
-    fn could_not_rename(&mut self, from: &Path, to: &Path, e: &io::Error) -> String {
+    fn could_not_rename(&mut self, from: &Path, to: &Path, e: &io::Error) -> SwapError {
         let reason = format!("{} could not be renamed to {} ({e}).", self.shown(from), self.shown(to));
         self.fail(reason)
     }
@@ -157,7 +177,7 @@ fn items(layout: &Layout, parts: &[String]) -> Vec<(PathBuf, bool)> {
 
 /// For each part, the live file to `.old` and the staged one in; then the exe the same way, last. A failure
 /// undoes every rename already made, so the old files run, and returns the reason.
-pub fn swap_in(fs: &dyn Fs, layout: &Layout, parts: &[String]) -> Result<(), String> {
+pub fn swap_in(fs: &dyn Fs, layout: &Layout, parts: &[String]) -> Result<(), SwapError> {
     let mut journal = Journal::new(fs, layout);
     let staged = parts.iter().map(|rel| layout.staged_part(rel)).chain(std::iter::once(layout.staged_exe.clone()));
     for ((live, always), staged) in items(layout, parts).into_iter().zip(staged) {
@@ -185,12 +205,12 @@ pub fn swap_back(fs: &dyn Fs, layout: &Layout, record: &LandedRecord) -> Result<
         }
         let bad = Layout::bad_of(&live);
         if let Err(e) = journal.rename(&live, &bad) {
-            return Err(journal.could_not_rename(&live, &bad, &e));
+            return Err(journal.could_not_rename(&live, &bad, &e).reason);
         }
         let old = Layout::old_of(&live);
         if always || fs.exists(&old) {
             if let Err(e) = journal.rename(&old, &live) {
-                return Err(journal.could_not_rename(&old, &live, &e));
+                return Err(journal.could_not_rename(&old, &live, &e).reason);
             }
         }
     }
@@ -249,16 +269,20 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
 
-    /// Files with their contents, a log of every rename attempted, and an optional attempt that fails (1-based).
+    /// Files with their contents, a log of every rename attempted, and the attempts that fail (1-based).
     struct FakeFs {
         files: Mutex<HashMap<PathBuf, String>>,
         calls: Mutex<Vec<(PathBuf, PathBuf)>>,
-        fail_call: Option<usize>,
+        fail_calls: Vec<usize>,
     }
 
     impl FakeFs {
         fn new(files: &[(PathBuf, &str)], fail_call: Option<usize>) -> Self {
-            FakeFs { files: Mutex::new(files.iter().map(|(p, c)| (p.clone(), c.to_string())).collect()), calls: Mutex::new(Vec::new()), fail_call }
+            Self::failing(files, &fail_call.into_iter().collect::<Vec<_>>())
+        }
+
+        fn failing(files: &[(PathBuf, &str)], fail_calls: &[usize]) -> Self {
+            FakeFs { files: Mutex::new(files.iter().map(|(p, c)| (p.clone(), c.to_string())).collect()), calls: Mutex::new(Vec::new()), fail_calls: fail_calls.to_vec() }
         }
 
         fn content(&self, p: &Path) -> Option<String> {
@@ -275,7 +299,7 @@ mod tests {
 
         /// The same files, with the rename attempts counted afresh and the given one failing.
         fn copy_failing_at(&self, call: usize) -> FakeFs {
-            FakeFs { files: Mutex::new(self.files.lock().unwrap().clone()), calls: Mutex::new(Vec::new()), fail_call: Some(call) }
+            FakeFs { files: Mutex::new(self.files.lock().unwrap().clone()), calls: Mutex::new(Vec::new()), fail_calls: vec![call] }
         }
     }
 
@@ -283,7 +307,7 @@ mod tests {
         fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
             let mut calls = self.calls.lock().unwrap();
             calls.push((from.to_path_buf(), to.to_path_buf()));
-            if Some(calls.len()) == self.fail_call {
+            if self.fail_calls.contains(&calls.len()) {
                 return Err(io::Error::from_raw_os_error(5));
             }
             let mut files = self.files.lock().unwrap();
@@ -322,7 +346,7 @@ mod tests {
     }
 
     fn record() -> LandedRecord {
-        LandedRecord { from: "3.3.0".into(), to: "3.3.1".into(), on_air: true, held: false, rollback_failed: false, parts: parts() }
+        LandedRecord { from: "3.3.0".into(), to: "3.3.1".into(), on_air: true, parts: parts(), ..Default::default() }
     }
 
     fn names_of(files: &[(PathBuf, &str)]) -> HashSet<PathBuf> {
@@ -372,8 +396,9 @@ mod tests {
         // Act
         let result = swap_in(&fs, &l, &parts());
         // Assert
-        let reason = result.unwrap_err();
-        assert!(reason.starts_with("yt-dlp\\deno.exe could not be renamed to yt-dlp\\deno.exe.old ("), "{reason}");
+        let failed = result.unwrap_err();
+        assert!(failed.reason.starts_with("yt-dlp\\deno.exe could not be renamed to yt-dlp\\deno.exe.old ("), "{}", failed.reason);
+        assert!(failed.undone);
         assert_eq!(fs.names(), names_of(&before));
         assert_eq!(fs.content(&l.part(PARTS[0])).as_deref(), Some("old part"));
         assert_eq!(fs.content(&l.staged_part(PARTS[0])).as_deref(), Some("new part"));
@@ -387,12 +412,44 @@ mod tests {
         let before = staged_install(&l);
         let fs = FakeFs::new(&before, Some(6));
         // Act
-        let reason = swap_in(&fs, &l, &parts()).unwrap_err();
+        let failed = swap_in(&fs, &l, &parts()).unwrap_err();
         // Assert
-        assert!(reason.starts_with("The new streamloop.exe could not be moved into place ("), "{reason}");
+        assert!(failed.reason.starts_with("The new streamloop.exe could not be moved into place ("), "{}", failed.reason);
+        assert!(failed.undone);
         assert_eq!(fs.names(), names_of(&before));
         assert_eq!(fs.content(&l.exe).as_deref(), Some("old exe"));
         assert_eq!(fs.content(&l.part(PARTS[1])).as_deref(), Some("old part"));
+    }
+
+    #[test]
+    fn a_swap_whose_undo_fails_says_so() {
+        // Arrange: the new deno into place is refused (rename 4), and so is the undo of deno's `.old` (rename 5)
+        let l = layout();
+        let fs = FakeFs::failing(&staged_install(&l), &[4, 5]);
+        // Act
+        let failed = swap_in(&fs, &l, &parts()).unwrap_err();
+        // Assert
+        assert!(!failed.undone);
+        assert!(failed.reason.contains("yt-dlp\\deno.exe.old could not be renamed back either ("), "{}", failed.reason);
+        assert!(!fs.exists(&l.part(PARTS[1])), "deno was left between its two renames");
+        assert_eq!(fs.content(&l.exe).as_deref(), Some("old exe"));
+    }
+
+    #[test]
+    fn put_back_cut_off_parts_restores_what_a_failed_undo_left() {
+        // Arrange: as above, then the put-back runs on the files the failed undo left
+        let l = layout();
+        let landing = FakeFs::failing(&staged_install(&l), &[4, 5]);
+        swap_in(&landing, &l, &parts()).unwrap_err();
+        let fs = landing.copy_failing_at(0);
+        // Act
+        let result = put_back_cut_off_parts(&fs, &l, &parts());
+        // Assert
+        assert_eq!(result, Ok(()));
+        for rel in PARTS {
+            assert_eq!(fs.content(&l.part(rel)).as_deref(), Some("old part"), "{rel}");
+            assert!(!fs.exists(&Layout::old_of(&l.part(rel))), "{rel}");
+        }
     }
 
     #[test]
@@ -463,6 +520,26 @@ mod tests {
         // Assert
         assert_eq!(read, LandedRecord { from: "3.2.1".into(), to: "3.2.2".into(), on_air: true, ..Default::default() });
         assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+    }
+
+    #[test]
+    fn a_record_marked_undo_failed_is_written_whole_and_read_as_pending() {
+        // Arrange
+        let dir = tempfile::tempdir().unwrap();
+        let l = Layout::new(dir.path());
+        std::fs::create_dir_all(&l.update_dir).unwrap();
+        let marked = LandedRecord { undo_failed: true, ..record() };
+        // Act
+        let before = undo_pending(&l);
+        record().write(&l.landed).unwrap();
+        let unmarked = undo_pending(&l);
+        marked.write(&l.landed).unwrap();
+        let after = undo_pending(&l);
+        // Assert
+        assert!(!before && !unmarked && after);
+        assert_eq!(LandedRecord::read(&l.landed), Some(marked));
+        assert!(std::fs::read_to_string(&l.landed).unwrap().contains(r#""undoFailed":true"#));
+        assert!(!l.update_dir.join("landed.tmp").exists());
     }
 
     #[test]

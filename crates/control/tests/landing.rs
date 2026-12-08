@@ -21,7 +21,7 @@ use streamloop_control::launcher::{Launcher, LauncherOptions, SpawnHandle, Spawn
 use streamloop_control::runner::{FakeRunner, RunOutput};
 use streamloop_control::supervisor_client::{ControlResult, ReloadResult, SupervisorApi};
 use streamloop_control::timeline::{EventLog, EventStore};
-use streamloop_control::updater::{BreakPolicy, UpdateStatus, Updater, UpdaterOptions, GITHUB_RELEASES_URL};
+use streamloop_control::updater::{BreakPolicy, UpdateStatus, Updater, UpdaterOptions, GITHUB_RELEASES_URL, OUT_OF_PLACE};
 use support::captured_logs;
 use support::release::PartSpec;
 use tokio::time::Instant;
@@ -391,15 +391,21 @@ async fn part_landing_rig() -> Rig {
     r
 }
 
-/// The real disk, except that one rename, counted from 1, is refused as a held file would be.
+/// The real disk, except that the renames named, counted from 1, are refused as a held file would be.
 struct FailingFs {
-    fail_at: usize,
+    fail_at: Vec<usize>,
     renames: AtomicUsize,
+}
+
+impl FailingFs {
+    fn at(renames: &[usize]) -> Arc<FailingFs> {
+        Arc::new(FailingFs { fail_at: renames.to_vec(), renames: AtomicUsize::new(0) })
+    }
 }
 
 impl Fs for FailingFs {
     fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-        if self.renames.fetch_add(1, Ordering::SeqCst) + 1 == self.fail_at {
+        if self.fail_at.contains(&(self.renames.fetch_add(1, Ordering::SeqCst) + 1)) {
             return Err(std::io::Error::from_raw_os_error(5));
         }
         RealFs.rename(from, to)
@@ -465,7 +471,7 @@ const STATE_AT_START: &str = r#"{
 }"#;
 
 fn record(on_air: bool, held: bool) -> LandedRecord {
-    LandedRecord { from: OLD.into(), to: NEW.into(), on_air, held, rollback_failed: false, parts: Vec::new() }
+    LandedRecord { from: OLD.into(), to: NEW.into(), on_air, held, ..Default::default() }
 }
 
 fn part_record(on_air: bool, held: bool) -> LandedRecord {
@@ -687,7 +693,7 @@ async fn a_landing_swaps_the_staged_parts_and_records_them() {
 async fn a_failed_part_rename_relaunches_the_old_supervisor() {
     // Arrange: the second rename, the new ffmpeg into place, is refused
     let mut r = part_landing_rig().await;
-    r.deps.fs = Arc::new(FailingFs { fail_at: 2, renames: AtomicUsize::new(0) });
+    r.deps.fs = FailingFs::at(&[2]);
     // Act
     let result = land(&r.deps).await;
     r.settle().await;
@@ -724,6 +730,44 @@ async fn a_landing_with_a_staged_part_missing_leaves_the_stream_alone() {
     assert_eq!(r.read(&r.layout.part(PARTS[0])), old_part(PARTS[0]));
     assert!(!r.layout.landed.exists());
     assert!(!r.deps.landing_in_progress());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_whose_undo_fails_keeps_its_record_and_lands_nothing_until_a_start_puts_the_files_back() {
+    // Arrange: the new deno into place is refused (rename 4), and so is the undo of deno's `.old` (rename 5)
+    let mut r = part_landing_rig().await;
+    r.deps.fs = FailingFs::at(&[4, 5]);
+    let deno = r.layout.part(PARTS[1]);
+    // Act
+    let result = land(&r.deps).await;
+    r.settle().await;
+    let kept = LandedRecord::read(&r.layout.landed);
+    let deno_missing = !deno.exists();
+    let shutdowns = r.sup.shutdowns.load(Ordering::SeqCst);
+    let landed_again = land(&r.deps).await;
+    let staged_again = r.deps.updater.stage().await;
+    let shutdowns_after = r.sup.shutdowns.load(Ordering::SeqCst);
+    r.deps.fs = Arc::new(RealFs);
+    let next_start = confirm_or_roll_back(&r.deps, kept.clone().unwrap(), CONFIRM_WITHIN).await;
+    // Assert: the failure names what stayed out of place, and the record stays marked
+    let reason = result.unwrap_err();
+    let deno_old = Path::new("yt-dlp").join("deno.exe.old").display().to_string();
+    assert!(reason.contains(&format!("{deno_old} could not be renamed back either (")), "{reason}");
+    assert_eq!(kept, Some(LandedRecord { undo_failed: true, ..part_record(true, false) }));
+    assert!(deno_missing, "deno was left between its two renames");
+    // Assert: nothing landed or staged while the record stood
+    assert_eq!(landed_again, Err(OUT_OF_PLACE.to_string()));
+    assert_eq!(staged_again, Err(OUT_OF_PLACE.to_string()));
+    assert_eq!(shutdowns_after, shutdowns, "the second landing stopped nothing");
+    // Assert: the next start put the files back and dropped the record
+    assert_eq!(next_start, Confirmation::Confirmed);
+    for rel in PARTS {
+        let live = r.layout.part(rel);
+        assert_eq!(r.read(&live), old_part(rel), "{rel}");
+        assert!(!Layout::old_of(&live).exists(), "{rel}");
+    }
+    assert_eq!(r.read(&r.layout.exe), OLD_EXE);
+    assert!(!r.layout.landed.exists());
 }
 
 #[cfg(windows)]
@@ -1236,6 +1280,124 @@ async fn a_landing_cut_off_mid_swap_gets_its_parts_back_at_the_next_start() {
     assert!(!Layout::old_of(&ffmpeg).exists() && !Layout::old_of(&deno).exists());
     assert_eq!(r.read(&r.layout.exe), OLD_EXE);
     assert!(!r.layout.landed.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_put_back_keeps_the_record_and_a_later_start_finishes_it() {
+    // Arrange: cut off as above, and the put-back's second rename, the new ffmpeg to `.bad`, is refused
+    let mut r = rig(OLD, OLD_EXE, Arc::new(FakeRunner::new()), false);
+    let (ffmpeg, deno) = (r.layout.part(PARTS[0]), r.layout.part(PARTS[1]));
+    put(&ffmpeg, &new_part(PARTS[0]));
+    put(&Layout::old_of(&ffmpeg), &old_part(PARTS[0]));
+    put(&Layout::old_of(&deno), &old_part(PARTS[1]));
+    put(&r.layout.staged_part(PARTS[1]), &new_part(PARTS[1]));
+    put(&r.layout.staged_exe, NEW_EXE);
+    part_record(true, false).write(&r.layout.landed).unwrap();
+    std::fs::create_dir_all(&r.layout.data).unwrap();
+    std::fs::write(&r.layout.update_state, STATE_AT_START).unwrap();
+    r.deps.fs = FailingFs::at(&[2]);
+    // Act
+    let first = confirm_or_roll_back(&r.deps, part_record(true, false), CONFIRM_WITHIN).await;
+    let kept = LandedRecord::read(&r.layout.landed);
+    let (ffmpeg_live, ffmpeg_old) = (r.read(&ffmpeg), r.read(&Layout::old_of(&ffmpeg)));
+    let landed_meanwhile = land(&r.deps).await;
+    r.deps.fs = Arc::new(RealFs);
+    let later = confirm_or_roll_back(&r.deps, kept.clone().unwrap(), CONFIRM_WITHIN).await;
+    // Assert: the first start kept the record, marked, and left ffmpeg's old copy where it was
+    assert_eq!(first, Confirmation::Confirmed);
+    assert_eq!(kept, Some(LandedRecord { undo_failed: true, ..part_record(true, false) }));
+    assert_eq!((ffmpeg_live, ffmpeg_old), (new_part(PARTS[0]), old_part(PARTS[0])));
+    assert_eq!(landed_meanwhile, Err(OUT_OF_PLACE.to_string()));
+    let shown = Path::new("ffmpeg").join("ffmpeg.exe").display().to_string();
+    let said = format!("Files from the update to 3.1.1 could not be put back: {shown} could not be renamed to {shown}.bad (");
+    assert!(r.timeline().iter().any(|t| t.starts_with(&said) && t.ends_with(" Restart StreamLoop to try again.")), "{:?}", r.timeline());
+    assert_eq!(r.update_state()["result"].as_str(), Some("failed"), "the cut-off landing's progress ended");
+    // Assert: the later start finished the put-back
+    assert_eq!(later, Confirmation::Confirmed);
+    assert_eq!(r.read(&ffmpeg), old_part(PARTS[0]));
+    assert_eq!(r.read(&Layout::bad_of(&ffmpeg)), new_part(PARTS[0]));
+    assert_eq!(r.read(&deno), old_part(PARTS[1]));
+    assert!(!Layout::old_of(&ffmpeg).exists() && !Layout::old_of(&deno).exists());
+    assert!(!r.layout.landed.exists());
+}
+
+/// The real disk, and whether `data\manifest.json` was there when `_update\landed` was removed.
+struct WatchingFs {
+    landed: PathBuf,
+    manifest: PathBuf,
+    manifest_at_removal: Mutex<Option<bool>>,
+}
+
+impl Fs for WatchingFs {
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        RealFs.rename(from, to)
+    }
+
+    fn exists(&self, p: &Path) -> bool {
+        RealFs.exists(p)
+    }
+
+    fn remove(&self, p: &Path) -> std::io::Result<()> {
+        if p == self.landed {
+            *self.manifest_at_removal.lock().unwrap() = Some(self.manifest.exists());
+        }
+        RealFs.remove(p)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_confirmation_saves_the_manifest_before_it_removes_the_record() {
+    // Arrange
+    let mut r = confirming_parts_rig(part_record(true, false));
+    r.sup.answer(Some(status(NEW, true)));
+    let watching = Arc::new(WatchingFs { landed: r.layout.landed.clone(), manifest: r.layout.saved_manifest.clone(), manifest_at_removal: Mutex::new(None) });
+    r.deps.fs = watching.clone();
+    // Act
+    let outcome = confirm_or_roll_back(&r.deps, part_record(true, false), CONFIRM_WITHIN).await;
+    // Assert
+    assert_eq!(outcome, Confirmation::Confirmed);
+    assert_eq!(*watching.manifest_at_removal.lock().unwrap(), Some(true));
+}
+
+/// The real disk, except that removing `held` is refused while `holding` is set.
+struct HoldingFs {
+    held: PathBuf,
+    holding: AtomicBool,
+}
+
+impl Fs for HoldingFs {
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        RealFs.rename(from, to)
+    }
+
+    fn exists(&self, p: &Path) -> bool {
+        RealFs.exists(p)
+    }
+
+    fn remove(&self, p: &Path) -> std::io::Result<()> {
+        if p == self.held && self.holding.load(Ordering::SeqCst) {
+            return Err(std::io::Error::from_raw_os_error(32));
+        }
+        RealFs.remove(p)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_landing_stops_the_tries_at_the_last_updates_old_files() {
+    // Arrange: ffmpeg.exe.old is held at the confirmation
+    let mut r = confirming_parts_rig(part_record(true, false));
+    r.sup.answer(Some(status(NEW, true)));
+    let old_ffmpeg = Layout::old_of(&r.layout.part(PARTS[0]));
+    let fs = Arc::new(HoldingFs { held: old_ffmpeg.clone(), holding: AtomicBool::new(true) });
+    r.deps.fs = fs.clone();
+    let outcome = confirm_or_roll_back(&r.deps, part_record(true, false), CONFIRM_WITHIN).await;
+    // Act: a landing begins, then the file is let go
+    assert!(r.deps.gate.begin_landing());
+    fs.holding.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    // Assert
+    assert_eq!(outcome, Confirmation::Confirmed);
+    assert!(old_ffmpeg.exists(), "no try after the landing began");
 }
 
 #[tokio::test(start_paused = true)]

@@ -18,7 +18,8 @@ const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 /// A failed fetch is not retried for 5 min, so the dashboard cannot hammer YouTube outside the supervisor's gate.
 const FAILURE_TTL: Duration = Duration::from_secs(5 * 60);
 const YTDLP_TIMEOUT: Duration = Duration::from_secs(120);
-const LANDING: &str = "An update is running. Try again when it is done.";
+/// A fetch refused while a landing runs; the route answers it with 409.
+pub(crate) const LANDING: &str = "An update is running. Try again when it is done.";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PlaylistVideo {

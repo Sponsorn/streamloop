@@ -690,9 +690,11 @@ async fn no_playlist_fetch_starts_while_a_landing_runs() {
     // Act
     let videos = reqwest::get(rig.url("/api/playlist/videos")).await.unwrap();
     let videos_status = videos.status();
+    let videos_body = json_of(videos).await;
     // Assert
     assert_eq!(applied.status(), 200);
-    assert_eq!(videos_status, reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(videos_status, reqwest::StatusCode::CONFLICT);
+    assert_eq!(videos_body["error"], "An update is running. Try again when it is done.");
     let fetches = rig.runner.calls().into_iter().filter(|c| c.args.iter().any(|a| a == "--flat-playlist")).count();
     assert_eq!(fetches, 0, "yt-dlp ran during the landing");
     gate.add_permits(1);
