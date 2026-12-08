@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use streamloop_common::version::VERSION;
 
-use crate::install::{install, InstallRequest, Progress, RealEnv, MB};
+use crate::install::{install, log_before_install, Installed, InstallRequest, Progress, RealEnv, Step, MB};
 use crate::registration;
 use crate::source;
 
@@ -45,6 +45,20 @@ pub fn progress_line(p: Progress) -> String {
     format!("Installing StreamLoop... Downloading {} of {} MB.", p.received / MB, p.total.div_ceil(MB))
 }
 
+/// The console's line for each step of the install.
+pub fn step_line(step: Step) -> String {
+    match step {
+        Step::Downloading(p) => progress_line(p),
+        Step::Stopping => "StreamLoop stops while it installs and starts again after.".into(),
+    }
+}
+
+/// The console's last line once installed.
+pub fn installed_line(installed: &Installed) -> String {
+    let root = installed.root.display();
+    if installed.started { format!("StreamLoop is installed in {root}.") } else { format!("StreamLoop is installed in {root}, but it did not start. Start it from the Start menu.") }
+}
+
 /// A console that went away loses the line; the install goes on.
 fn say(line: &str) {
     let _ = writeln!(std::io::stdout(), "{line}");
@@ -79,23 +93,24 @@ pub fn install_main(args: Vec<String>) -> i32 {
     let env = match RealEnv::new() {
         Ok(env) => env,
         Err(e) => {
-            tell(&format!("StreamLoop could not be installed: the Start menu folder could not be found ({e})."));
+            log_before_install(&format!("The Start menu folder could not be found ({e})."));
+            tell("StreamLoop could not be installed: the Start menu folder could not be found.");
             return EXIT_FAILED;
         }
     };
     let source = source::from_env();
     let request = InstallRequest { dir, autostart: parsed.autostart, version: VERSION.to_string(), self_exe };
     let mut last = String::new();
-    let mut on_progress = |p: Progress| {
-        let line = progress_line(p);
+    let mut on_step = |step: Step| {
+        let line = step_line(step);
         if line != last {
             say(&line);
             last = line;
         }
     };
-    match install(&request, source.as_ref(), &env, &mut on_progress) {
-        Ok(root) => {
-            say(&format!("StreamLoop is installed in {}.", root.display()));
+    match install(&request, source.as_ref(), &env, &mut on_step) {
+        Ok(installed) => {
+            say(&installed_line(&installed));
             0
         }
         Err(e) => {
@@ -158,5 +173,28 @@ mod tests {
         // Assert
         assert_eq!(start, "Installing StreamLoop... Downloading 0 of 151 MB.");
         assert_eq!(part_way, "Installing StreamLoop... Downloading 42 of 151 MB.");
+    }
+
+    #[test]
+    fn the_console_says_when_the_running_streamloop_stops() {
+        // Act
+        let line = step_line(Step::Stopping);
+
+        // Assert
+        assert_eq!(line, "StreamLoop stops while it installs and starts again after.");
+    }
+
+    #[test]
+    fn an_install_that_did_not_start_says_to_start_it_from_the_start_menu() {
+        // Arrange
+        let root = PathBuf::from(r"C:\Users\Åsa Öberg\AppData\Local\Programs\StreamLoop");
+
+        // Act
+        let started = installed_line(&Installed { root: root.clone(), started: true });
+        let not_started = installed_line(&Installed { root, started: false });
+
+        // Assert
+        assert_eq!(started, r"StreamLoop is installed in C:\Users\Åsa Öberg\AppData\Local\Programs\StreamLoop.");
+        assert_eq!(not_started, r"StreamLoop is installed in C:\Users\Åsa Öberg\AppData\Local\Programs\StreamLoop, but it did not start. Start it from the Start menu.");
     }
 }

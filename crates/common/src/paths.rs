@@ -113,6 +113,29 @@ impl Layout {
     pub fn bad_of(p: &Path) -> PathBuf {
         with_suffix(p, ".bad")
     }
+
+    /// `p` with `.old-N` appended: where an install sets aside an `.old` that Windows would not delete.
+    pub fn aside_of(p: &Path, n: u32) -> PathBuf {
+        with_suffix(p, &format!(".old-{n}"))
+    }
+
+    /// The `.old-N` files beside `p`, which no update or rollback needs.
+    pub fn asides_of(p: &Path) -> Vec<PathBuf> {
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return Vec::new() };
+        let prefix = format!("{}.old-", name.to_string_lossy());
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.strip_prefix(&prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .map(|entry| entry.path())
+            .collect();
+        found.sort();
+        found
+    }
 }
 
 fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
@@ -205,6 +228,23 @@ mod tests {
             std::fs::create_dir(d.path().join("app")).unwrap();
         }
         d
+    }
+
+    #[test]
+    fn the_old_files_an_install_set_aside_are_found_by_their_number() {
+        // Arrange
+        let d = scratch("asides", false);
+        let exe = d.path().join("streamloop.exe");
+        for name in ["streamloop.exe", "streamloop.exe.old", "streamloop.exe.old-1", "streamloop.exe.old-12", "streamloop.exe.old-x", "streamloop.exe.old-", "other.exe.old-1"] {
+            std::fs::write(d.path().join(name), "x").unwrap();
+        }
+
+        // Act
+        let found = Layout::asides_of(&exe);
+
+        // Assert
+        assert_eq!(Layout::aside_of(&exe, 3), d.path().join("streamloop.exe.old-3"));
+        assert_eq!(found, [d.path().join("streamloop.exe.old-1"), d.path().join("streamloop.exe.old-12")]);
     }
 
     #[test]

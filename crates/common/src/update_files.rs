@@ -199,12 +199,13 @@ pub fn swap_in(fs: &dyn Fs, layout: &Layout, parts: &[String]) -> Result<(), Swa
 #[derive(Debug, Default)]
 pub struct Moved {
     made: Vec<(PathBuf, PathBuf)>,
+    kept: Vec<PathBuf>,
 }
 
 impl Moved {
-    /// The `.old` files the move left beside the new ones.
+    /// Where the move kept each file it replaced: its `.old`, or an `.old-N` when a stale `.old` was in the way.
     pub fn old_files(&self) -> Vec<PathBuf> {
-        self.made.iter().filter(|(from, to)| *to == Layout::old_of(from)).map(|(_, to)| to.clone()).collect()
+        self.kept.clone()
     }
 
     /// Undoes every rename, newest first: each new file goes back where it came from and each `.old` back to its
@@ -216,23 +217,36 @@ impl Moved {
     }
 }
 
-/// Moves each `(new, live)` pair into place, in order: a live file that is there goes to `.old` first. A failure
-/// undoes every rename already made. The `.old` files stay for the caller, who removes them once the move is kept.
+/// Moves each `(new, live)` pair into place, in order, keeping a live file that is there (see `keep_name`). A failure
+/// undoes every rename already made; the kept files are the caller's to remove once the move is kept.
 pub fn move_in(fs: &dyn Fs, layout: &Layout, moves: &[(PathBuf, PathBuf)]) -> Result<Moved, SwapError> {
     let mut journal = Journal::new(fs, layout);
+    let mut kept = Vec::new();
     for (new, live) in moves {
         if fs.exists(live) {
-            let old = Layout::old_of(live);
+            let old = keep_name(fs, live);
             if let Err(e) = journal.rename(live, &old) {
                 return Err(journal.could_not_rename(live, &old, &e));
             }
+            kept.push(old);
         }
         if let Err(e) = journal.rename(new, live) {
             let reason = format!("The new {} could not be moved into place ({e}).", journal.shown(live));
             return Err(journal.fail(reason));
         }
     }
-    Ok(Moved { made: journal.made })
+    Ok(Moved { made: journal.made, kept })
+}
+
+/// Where `live` is kept: its `.old`, once a stale one is removed or, when Windows will not delete it (an exe that
+/// still runs), renamed aside to the first free `.old-N`. When that rename fails too, `live` is kept as the `.old-N`.
+fn keep_name(fs: &dyn Fs, live: &Path) -> PathBuf {
+    let old = Layout::old_of(live);
+    if !fs.exists(&old) || fs.remove(&old).is_ok() {
+        return old;
+    }
+    let aside = (1..).map(|n| Layout::aside_of(live, n)).find(|p| !fs.exists(p)).unwrap_or_else(|| Layout::aside_of(live, 0));
+    if fs.rename(&old, &aside).is_ok() { old } else { aside }
 }
 
 /// For each part in the record, then the exe: the new file to `.bad` and `.old` back to live. A part that
@@ -337,6 +351,8 @@ mod tests {
         files: Mutex<HashMap<PathBuf, String>>,
         calls: Mutex<Vec<(PathBuf, PathBuf)>>,
         fail_calls: Vec<usize>,
+        /// Files Windows will not delete or replace, as a running exe; `true` when it will not rename them either.
+        held: Mutex<HashMap<PathBuf, bool>>,
     }
 
     impl FakeFs {
@@ -345,7 +361,7 @@ mod tests {
         }
 
         fn failing(files: &[(PathBuf, &str)], fail_calls: &[usize]) -> Self {
-            FakeFs { files: Mutex::new(files.iter().map(|(p, c)| (p.clone(), c.to_string())).collect()), calls: Mutex::new(Vec::new()), fail_calls: fail_calls.to_vec() }
+            FakeFs { files: Mutex::new(files.iter().map(|(p, c)| (p.clone(), c.to_string())).collect()), calls: Mutex::new(Vec::new()), fail_calls: fail_calls.to_vec(), held: Mutex::default() }
         }
 
         fn content(&self, p: &Path) -> Option<String> {
@@ -361,8 +377,13 @@ mod tests {
         }
 
         /// The same files, with the rename attempts counted afresh and the given one failing.
+        /// Holds `p` as a running exe is held: it can be renamed, not deleted or replaced. `pinned` refuses renames too.
+        fn hold(&self, p: &Path, pinned: bool) {
+            self.held.lock().unwrap().insert(p.to_path_buf(), pinned);
+        }
+
         fn copy_failing_at(&self, call: usize) -> FakeFs {
-            FakeFs { files: Mutex::new(self.files.lock().unwrap().clone()), calls: Mutex::new(Vec::new()), fail_calls: vec![call] }
+            FakeFs { files: Mutex::new(self.files.lock().unwrap().clone()), calls: Mutex::new(Vec::new()), fail_calls: vec![call], held: Mutex::new(self.held.lock().unwrap().clone()) }
         }
     }
 
@@ -370,12 +391,16 @@ mod tests {
         fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
             let mut calls = self.calls.lock().unwrap();
             calls.push((from.to_path_buf(), to.to_path_buf()));
-            if self.fail_calls.contains(&calls.len()) {
+            let mut held = self.held.lock().unwrap();
+            if self.fail_calls.contains(&calls.len()) || held.contains_key(to) || held.get(from) == Some(&true) {
                 return Err(io::Error::from_raw_os_error(5));
             }
             let mut files = self.files.lock().unwrap();
             let content = files.remove(from).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
             files.insert(to.to_path_buf(), content);
+            if let Some(pinned) = held.remove(from) {
+                held.insert(to.to_path_buf(), pinned);
+            }
             Ok(())
         }
 
@@ -384,6 +409,9 @@ mod tests {
         }
 
         fn remove(&self, p: &Path) -> io::Result<()> {
+            if self.held.lock().unwrap().contains_key(p) {
+                return Err(io::Error::from_raw_os_error(5));
+            }
             self.files.lock().unwrap().remove(p).map(|_| ()).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
         }
     }
@@ -562,6 +590,59 @@ mod tests {
         assert_eq!(fs.names(), names_of(&files));
         assert_eq!(fs.content(&l.exe).as_deref(), Some("old exe"));
         assert_eq!(fs.content(&l.part(PARTS[0])).as_deref(), Some("old part"));
+    }
+
+    #[test]
+    fn a_stale_old_is_removed_to_make_way() {
+        // Arrange: an exe an earlier install left as .old, which nothing holds
+        let l = layout();
+        let (mut files, moves) = installing(&l);
+        files.push((l.exe_old.clone(), "older exe"));
+        let fs = FakeFs::new(&files, None);
+        // Act
+        let moved = move_in(&fs, &l, &moves).unwrap();
+        // Assert
+        assert_eq!(fs.content(&l.exe_old).as_deref(), Some("old exe"));
+        assert!(Layout::asides_of(&l.exe).is_empty() && !fs.exists(&Layout::aside_of(&l.exe, 1)));
+        assert!(moved.old_files().contains(&l.exe_old));
+    }
+
+    #[test]
+    fn a_held_stale_old_is_set_aside_under_the_next_free_number_and_the_move_goes_on() {
+        // Arrange: the .old an app of the install still runs from, and an .old-1 an earlier install set aside
+        let l = layout();
+        let (mut files, moves) = installing(&l);
+        files.push((l.exe_old.clone(), "exe an app runs"));
+        files.push((Layout::aside_of(&l.exe, 1), "set aside before"));
+        let fs = FakeFs::new(&files, None);
+        fs.hold(&l.exe_old, false);
+        // Act
+        let moved = move_in(&fs, &l, &moves).unwrap();
+        // Assert
+        assert_eq!(fs.content(&Layout::aside_of(&l.exe, 2)).as_deref(), Some("exe an app runs"));
+        assert_eq!(fs.content(&l.exe_old).as_deref(), Some("old exe"));
+        assert_eq!(fs.content(&l.exe).as_deref(), Some("new exe"));
+        assert!(moved.old_files().contains(&l.exe_old));
+    }
+
+    #[test]
+    fn a_stale_old_that_cannot_be_moved_at_all_has_the_live_file_kept_beside_it() {
+        // Arrange: a stale .old Windows will neither delete nor rename
+        let l = layout();
+        let (mut files, moves) = installing(&l);
+        files.push((l.exe_old.clone(), "pinned exe"));
+        let fs = FakeFs::new(&files, None);
+        fs.hold(&l.exe_old, true);
+        // Act
+        let moved = move_in(&fs, &l, &moves).unwrap();
+        // Assert
+        let aside = Layout::aside_of(&l.exe, 1);
+        assert_eq!(fs.content(&aside).as_deref(), Some("old exe"));
+        assert_eq!(fs.content(&l.exe_old).as_deref(), Some("pinned exe"));
+        assert_eq!(fs.content(&l.exe).as_deref(), Some("new exe"));
+        assert!(moved.old_files().contains(&aside));
+        assert_eq!(moved.undo(&fs, &l), Ok(()));
+        assert_eq!(fs.content(&l.exe).as_deref(), Some("old exe"), "the undo takes it back from where it was kept");
     }
 
     #[test]

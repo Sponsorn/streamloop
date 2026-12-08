@@ -26,6 +26,8 @@ pub trait AutostartStore: Send + Sync {
     fn approved(&self) -> io::Result<Option<Vec<u8>>>;
     /// A value that is not there counts as deleted.
     fn clear_approved(&self) -> io::Result<()>;
+    /// Writes Task Manager's flag back as it was, for an install that is undone.
+    fn write_approved(&self, bytes: &[u8]) -> io::Result<()>;
 }
 
 /// `"ROOT\streamloop.exe" ui --tray`.
@@ -88,6 +90,10 @@ impl AutostartStore for Registry {
     fn clear_approved(&self) -> io::Result<()> {
         reg::delete(&self.approved, VALUE)
     }
+
+    fn write_approved(&self, bytes: &[u8]) -> io::Result<()> {
+        reg::set(&self.approved, VALUE, reg::BINARY, bytes)
+    }
 }
 
 /// A store that keeps its values in memory, for tests.
@@ -101,6 +107,7 @@ struct FakeState {
     run: Option<String>,
     approved: Option<Vec<u8>>,
     fail_set: bool,
+    fail_clear: bool,
 }
 
 impl FakeAutostart {
@@ -122,6 +129,11 @@ impl FakeAutostart {
     /// Makes every `set_run_value` fail, as a locked-down registry would.
     pub fn fail_writes(&self) {
         self.state().fail_set = true;
+    }
+
+    /// Makes every `clear_approved` fail, so a write gets half way.
+    pub fn fail_clears(&self) {
+        self.state().fail_clear = true;
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, FakeState> {
@@ -153,7 +165,16 @@ impl AutostartStore for FakeAutostart {
     }
 
     fn clear_approved(&self) -> io::Result<()> {
-        self.state().approved = None;
+        let mut state = self.state();
+        if state.fail_clear {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the registry refused the delete"));
+        }
+        state.approved = None;
+        Ok(())
+    }
+
+    fn write_approved(&self, bytes: &[u8]) -> io::Result<()> {
+        self.state().approved = Some(bytes.to_vec());
         Ok(())
     }
 }

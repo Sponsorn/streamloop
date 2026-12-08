@@ -1,37 +1,34 @@
-//! Install from the exe itself: the release's signed manifest, this exe copied in once its SHA-256 matches the
-//! manifest, every part downloaded into `_install\` and checked as it streams, then everything moved into place by
-//! renames, the config, the registration and the start. A step that fails undoes what this run did. A folder that
-//! already holds an install keeps its config, key, `data\` and logs; when that install runs, it is quit before the
-//! files move and started again after.
+//! Install from the exe itself: the release's signed manifest, this exe copied in and checked against it, every part
+//! downloaded into `_install\` and checked as it streams, then everything moved into place by renames, the config,
+//! the registration, autostart and the start. A step that fails undoes what this run did. A folder that already holds
+//! an install keeps its config, key, `data\` and logs; when that install runs, it is quit before the files move and
+//! started again after, also when the install fails once the quit was taken.
 
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::process::Stdio;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 
-use streamloop_common::config::{self, DEFAULT_CONFIG};
-use streamloop_common::instance::{self, NamedMutex};
+use streamloop_common::config::DEFAULT_CONFIG;
 use streamloop_common::manifest::{self, is_sha256_hex, Manifest, Part};
 use streamloop_common::parts::{save_manifest, Hashing};
-use streamloop_common::paths::{same_path, Layout};
+use streamloop_common::paths::{Layout, PART_PATHS};
 use streamloop_common::update_files::{move_in, Moved, RealFs};
-use streamloop_common::{github, procs, time};
+use streamloop_common::{github, time};
 
-use crate::autostart::{run_command, AutostartStore, Registry};
-use crate::quit;
+use crate::autostart::{run_command, AutostartStore};
+use crate::quit::QuitError;
 use crate::registration::{self, Targets};
-use crate::source::{ReleaseSource, SourceError};
+use crate::source::{self, ReleaseSource, SourceError, TEST_RELEASE_KEY_VAR};
+
+mod real;
+
+pub use real::{free_bytes, running, RealEnv};
 
 pub const MB: u64 = 1024 * 1024;
 /// Room for the videos StreamLoop keeps ready, asked for beside what its files take.
 pub const VIDEO_ROOM: u64 = 1024 * MB;
-const DEFAULT_PORT: u16 = 7654;
 const LOG_NAME: &str = "streamloop-install.log";
-/// How long a running install gets to stop: its control process's quit, then its keeper's exit.
-const STOP_WAIT: Duration = Duration::from_secs(60);
-/// How long the app of a quit install gets to let go of its lock before the new one starts.
-const APP_EXIT_WAIT: Duration = Duration::from_secs(10);
 
 pub struct InstallRequest {
     pub dir: PathBuf,
@@ -49,6 +46,21 @@ pub struct Progress {
     pub total: u64,
 }
 
+/// What the install tells its caller as it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Downloading(Progress),
+    /// The StreamLoop in the folder runs and is quit now, to start again after.
+    Stopping,
+}
+
+/// A finished install: its folder as a full path, and whether StreamLoop started from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    pub root: PathBuf,
+    pub started: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallError {
     FolderNotEmpty,
@@ -59,7 +71,7 @@ pub enum InstallError {
     CannotWrite,
     /// The disk filled while the files were written.
     DiskFull { drive: String },
-    /// The StreamLoop in the folder runs and did not stop; the text is its own plain reason.
+    /// The StreamLoop in the folder runs and did not stop; the text is a plain reason that says what to do.
     NotStopped(String),
 }
 
@@ -86,31 +98,69 @@ pub trait InstallEnv {
     /// Free space for this user on the drive that holds `dir`, which need not exist yet.
     fn free_bytes(&self, dir: &Path) -> io::Result<u64>;
     fn targets(&self) -> Targets;
-    fn set_autostart(&self, root: &Path) -> io::Result<()>;
+    /// Where the autostart Run value and Task Manager's flag for it live.
+    fn autostart(&self) -> &dyn AutostartStore;
     /// Whether the install at `root` runs: its port answers, or its keeper holds its mutex.
     fn running(&self, root: &Path) -> bool;
-    /// Quits the install at `root` as the app's Quit does; the `Err` is a plain sentence saying why it did not stop.
-    fn quit(&self, root: &Path) -> Result<(), String>;
+    /// Quits the install at `root` as the app's Quit does.
+    fn quit(&self, root: &Path) -> Result<(), QuitError>;
+    /// Whether an app of the install at `root` holds its lock.
+    fn app_runs(&self, root: &Path) -> bool;
     /// Starts the installed app, as a double-click on its exe would.
     fn start_installed(&self, root: &Path) -> io::Result<()>;
+    /// Starts the install's keeper, which brings its control process up.
+    fn start_keeper(&self, root: &Path) -> io::Result<()>;
     /// `%TEMP%\streamloop-install.log`, which gets a line per step and the full error.
     fn log_path(&self) -> PathBuf {
-        std::env::temp_dir().join(LOG_NAME)
+        default_log_path()
     }
 }
 
-/// Installs the release of `req.version` into `req.dir` and returns the folder as a full path.
-pub fn install(req: &InstallRequest, src: &dyn ReleaseSource, env: &dyn InstallEnv, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, InstallError> {
+fn default_log_path() -> PathBuf {
+    std::env::temp_dir().join(LOG_NAME)
+}
+
+/// The key the manifest must be signed with, and whether downloads may come only from the local test server. The
+/// install picks both from its own environment; a source has no say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Trust {
+    pub(crate) key: [u8; 32],
+    pub(crate) test_releases: bool,
+}
+
+impl Trust {
+    fn from_env() -> Trust {
+        Trust::new(source::test_release_list().is_some(), std::env::var(TEST_RELEASE_KEY_VAR).ok().as_deref())
+    }
+
+    /// The test key counts only beside a test release list, as in the updater.
+    pub(crate) fn new(test_releases: bool, test_key_b64: Option<&str>) -> Trust {
+        Trust { key: manifest::release_key(test_releases, test_key_b64), test_releases }
+    }
+}
+
+/// Installs the release of `req.version` into `req.dir`.
+pub fn install(req: &InstallRequest, src: &dyn ReleaseSource, env: &dyn InstallEnv, progress: &mut dyn FnMut(Step)) -> Result<Installed, InstallError> {
+    install_trusting(req, src, env, Trust::from_env(), progress)
+}
+
+pub(crate) fn install_trusting(req: &InstallRequest, src: &dyn ReleaseSource, env: &dyn InstallEnv, trust: Trust, progress: &mut dyn FnMut(Step)) -> Result<Installed, InstallError> {
     let log = Log::create(&env.log_path());
     let root = full_path(&req.dir);
     log.line(&format!("Installing StreamLoop {} into {}", req.version, root.display()));
-    let mut run = Run { req, root: root.clone(), layout: Layout::new(&root), src, env, log: &log, undo: Undo::default(), quit: false };
+    let mut run = Run { req, root: root.clone(), layout: Layout::new(&root), src, env, trust, log: &log, undo: Undo::default(), quit: false };
     let result = run.go(progress);
     match &result {
-        Ok(()) => log.line("Installed."),
+        Ok(true) => log.line("Installed."),
+        Ok(false) => log.line("Installed, but StreamLoop did not start."),
         Err(e) => log.line(&e.user_text()),
     }
-    result.map(|()| root)
+    result.map(|started| Installed { root, started })
+}
+
+/// Writes one line to a fresh `%TEMP%\streamloop-install.log`, for a failure before the install itself begins.
+pub fn log_before_install(text: &str) {
+    Log::create(&default_log_path()).line(text);
 }
 
 /// `dir` as a full path with no separator at its end, the form the install's own processes name their root by.
@@ -182,6 +232,23 @@ impl<W: Write> Write for Capped<W> {
     }
 }
 
+/// The autostart entry before this run wrote it.
+struct AutostartBefore {
+    run: Option<String>,
+    approved: Option<Vec<u8>>,
+}
+
+fn restore_autostart(store: &dyn AutostartStore, before: &AutostartBefore) -> io::Result<()> {
+    match &before.run {
+        Some(command) => store.set_run_value(command)?,
+        None => store.delete_run_value()?,
+    }
+    match &before.approved {
+        Some(bytes) => store.write_approved(bytes),
+        None => store.clear_approved(),
+    }
+}
+
 /// What this run changed, so a failure can put it back.
 #[derive(Default)]
 struct Undo {
@@ -194,6 +261,8 @@ struct Undo {
     moved: Option<Moved>,
     /// Set once registration began: the entry there was before, if any.
     registered_over: Option<Option<(PathBuf, String)>>,
+    /// Set once autostart began.
+    autostart: Option<AutostartBefore>,
 }
 
 struct Run<'a> {
@@ -202,14 +271,16 @@ struct Run<'a> {
     layout: Layout,
     src: &'a dyn ReleaseSource,
     env: &'a dyn InstallEnv,
+    trust: Trust,
     log: &'a Log,
     undo: Undo,
-    /// The install in the folder was quit, so it is started again whatever happens.
+    /// The install in the folder took the quit, so it is started again whatever happens.
     quit: bool,
 }
 
 impl Run<'_> {
-    fn go(&mut self, progress: &mut dyn FnMut(Progress)) -> Result<(), InstallError> {
+    /// `Ok(started)` once installed.
+    fn go(&mut self, progress: &mut dyn FnMut(Step)) -> Result<bool, InstallError> {
         let folder = folder_kind(&self.layout).map_err(|e| self.fail(InstallError::CannotWrite, &format!("The folder cannot be used ({e}).")))?;
         if folder == Folder::Taken {
             return Err(self.fail(InstallError::FolderNotEmpty, "The folder holds files and no StreamLoop install."));
@@ -220,7 +291,6 @@ impl Run<'_> {
             _ => "a StreamLoop install, which keeps its settings",
         }));
         let (bytes, manifest) = self.fetch_manifest()?;
-        self.check_this_exe(&manifest)?;
         self.check_space(&manifest)?;
         let placed = self.place(&bytes, &manifest, folder == Folder::Install, progress);
         if let Err(e) = placed {
@@ -231,8 +301,7 @@ impl Run<'_> {
             return Err(e);
         }
         self.clean_up(folder == Folder::Install);
-        self.start("StreamLoop");
-        Ok(())
+        Ok(self.start("StreamLoop"))
     }
 
     fn fail(&self, error: InstallError, detail: &str) -> InstallError {
@@ -253,7 +322,7 @@ impl Run<'_> {
     fn fetch_manifest(&self) -> Result<(Vec<u8>, Manifest), InstallError> {
         let version = &self.req.version;
         let (bytes, signature) = self.src.manifest(version).map_err(|e| self.source_failure(e, &format!("The manifest of {version} could not be fetched")))?;
-        let manifest = manifest::verify(&bytes, &signature, &self.src.release_key())
+        let manifest = manifest::verify(&bytes, &signature, &self.trust.key)
             .map_err(|e| self.fail(InstallError::NotWhatReleaseLists, &format!("The manifest of {version} was refused: {e}.")))?;
         if manifest.version != *version {
             return Err(self.fail(InstallError::NotWhatReleaseLists, &format!("The manifest is for {}, not {version}.", manifest.version)));
@@ -262,7 +331,7 @@ impl Run<'_> {
             return Err(self.fail(InstallError::NotWhatReleaseLists, "The manifest holds a checksum for the exe that cannot be read."));
         }
         for part in &manifest.parts {
-            if !github::url_is_plain(&part.url, self.src.test_releases()) || !is_sha256_hex(&part.sha256) {
+            if !github::url_is_plain(&part.url, self.trust.test_releases) || !is_sha256_hex(&part.sha256) {
                 return Err(self.fail(InstallError::NotWhatReleaseLists, &format!("The manifest's entry for {} is not one to download from.", part.path)));
             }
         }
@@ -280,23 +349,6 @@ impl Run<'_> {
                 if disk_full(&e) { InstallError::DiskFull { drive: self.drive() } } else { InstallError::CannotWrite }
             }
         }
-    }
-
-    fn check_this_exe(&self, manifest: &Manifest) -> Result<(), InstallError> {
-        let exe = &self.req.self_exe;
-        let mut hashing = Hashing::new(io::sink());
-        let read = File::open(exe).and_then(|mut f| io::copy(&mut f, &mut hashing));
-        if let Err(e) = read {
-            return Err(self.fail(InstallError::NotWhatReleaseLists, &format!("{} could not be read ({e}).", exe.display())));
-        }
-        let (_, sha256, len) = hashing.finish();
-        if sha256 != manifest.exe.sha256 || len != manifest.exe.size {
-            return Err(self.fail(
-                InstallError::NotWhatReleaseLists,
-                &format!("{} ({len} bytes, SHA-256 {sha256}) is not the exe the manifest lists ({} bytes, SHA-256 {}).", exe.display(), manifest.exe.size, manifest.exe.sha256),
-            ));
-        }
-        Ok(())
     }
 
     fn check_space(&self, manifest: &Manifest) -> Result<(), InstallError> {
@@ -324,7 +376,7 @@ impl Run<'_> {
     }
 
     /// Every step that writes, in order; a failure here is put back by `put_back`.
-    fn place(&mut self, bytes: &[u8], manifest: &Manifest, over_install: bool, progress: &mut dyn FnMut(Progress)) -> Result<(), InstallError> {
+    fn place(&mut self, bytes: &[u8], manifest: &Manifest, over_install: bool, progress: &mut dyn FnMut(Step)) -> Result<(), InstallError> {
         let root = self.root.clone();
         self.make_dir(&root)?;
         let tmp = self.layout.install_tmp.clone();
@@ -332,37 +384,46 @@ impl Run<'_> {
             std::fs::remove_dir_all(&tmp).map_err(|e| self.write_error(&e, "What an earlier install left in _install could not be removed"))?;
         }
         self.make_dir(&tmp)?;
-        self.copy_this_exe()?;
+        self.copy_this_exe(manifest)?;
         self.download_parts(manifest, progress)?;
         if over_install && self.env.running(&root) {
-            self.log.line("StreamLoop runs in the folder: quitting it.");
-            self.env.quit(&root).map_err(|why| self.fail(InstallError::NotStopped(why.clone()), &format!("It did not stop: {why}")))?;
-            self.quit = true;
-            self.log.line("StreamLoop in the folder has stopped.");
+            progress(Step::Stopping);
+            self.stop_running()?;
         }
         self.move_files(manifest)?;
         self.write_config()?;
         self.save_manifest(bytes)?;
         self.register()?;
         if self.req.autostart {
-            self.env.set_autostart(&root).map_err(|e| self.write_error(&e, "Start with Windows could not be turned on"))?;
-            self.log.line("StreamLoop starts when the user signs in to Windows.");
+            self.turn_on_autostart()?;
         }
         Ok(())
     }
 
     /// Read and written, not copied, so the download's mark of the web stays behind and Windows does not warn again.
-    fn copy_this_exe(&mut self) -> Result<(), InstallError> {
+    /// The bytes written are the ones checked against the manifest.
+    fn copy_this_exe(&mut self, manifest: &Manifest) -> Result<(), InstallError> {
+        let exe = self.req.self_exe.clone();
         let to = self.staged("streamloop.exe");
-        let copied = File::open(&self.req.self_exe).and_then(|mut from| io::copy(&mut from, &mut File::create(&to)?));
-        copied.map_err(|e| self.write_error(&e, "This exe could not be copied in"))?;
-        self.log.line("This exe was copied in.");
+        let mut from = File::open(&exe).map_err(|e| self.fail(InstallError::NotWhatReleaseLists, &format!("{} could not be read ({e}).", exe.display())))?;
+        let file = File::create(&to).map_err(|e| self.write_error(&e, "This exe could not be copied in"))?;
+        let mut hashing = Hashing::new(file);
+        io::copy(&mut from, &mut hashing).map_err(|e| self.write_error(&e, "This exe could not be copied in"))?;
+        let (file, sha256, len) = hashing.finish();
+        drop(file);
+        if sha256 != manifest.exe.sha256 || len != manifest.exe.size {
+            return Err(self.fail(
+                InstallError::NotWhatReleaseLists,
+                &format!("{} ({len} bytes, SHA-256 {sha256}) is not the exe the manifest lists ({} bytes, SHA-256 {}).", exe.display(), manifest.exe.size, manifest.exe.sha256),
+            ));
+        }
+        self.log.line("This exe was copied in and is the one the manifest lists.");
         Ok(())
     }
 
-    fn download_parts(&mut self, manifest: &Manifest, progress: &mut dyn FnMut(Progress)) -> Result<(), InstallError> {
+    fn download_parts(&mut self, manifest: &Manifest, progress: &mut dyn FnMut(Step)) -> Result<(), InstallError> {
         let total: u64 = manifest.parts.iter().map(|p| p.size).sum();
-        progress(Progress { received: 0, total });
+        progress(Step::Downloading(Progress { received: 0, total }));
         let mut done = 0;
         for part in &manifest.parts {
             self.download_part(part, done, total, progress)?;
@@ -372,14 +433,14 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn download_part(&mut self, part: &Part, done: u64, total: u64, progress: &mut dyn FnMut(Progress)) -> Result<(), InstallError> {
+    fn download_part(&mut self, part: &Part, done: u64, total: u64, progress: &mut dyn FnMut(Step)) -> Result<(), InstallError> {
         let target = self.staged(&part.path);
         if let Some(dir) = target.parent() {
             std::fs::create_dir_all(dir).map_err(|e| self.write_error(&e, &format!("{} could not be created", dir.display())))?;
         }
         let file = File::create(&target).map_err(|e| self.write_error(&e, &format!("{} could not be created", target.display())))?;
         let mut writer = Hashing::new(Capped { inner: file, left: part.size, over: false });
-        let result = self.src.download(&part.url, &mut writer, &mut |got| progress(Progress { received: done + got.min(part.size), total }));
+        let result = self.src.download(&part.url, &mut writer, &mut |got| progress(Step::Downloading(Progress { received: done + got.min(part.size), total })));
         let (capped, sha256, len) = writer.finish();
         drop(capped.inner);
         let what = format!("The download of {} from {}", part.path, part.url);
@@ -392,8 +453,26 @@ impl Run<'_> {
         }
     }
 
-    /// Each part, then the exe, renamed from `_install\` into place; a file that was there stays as `.old` until the
-    /// install is kept, so the old exe may still run.
+    /// Quits the install in the folder. Once it has taken the quit it counts as quit, even when it was not down in
+    /// time, so a failure after this starts it again.
+    fn stop_running(&mut self) -> Result<(), InstallError> {
+        self.log.line("StreamLoop runs in the folder: quitting it.");
+        match self.env.quit(&self.root) {
+            Ok(()) => {
+                self.quit = true;
+                self.log.line("StreamLoop in the folder has stopped.");
+                Ok(())
+            }
+            Err(e) => {
+                self.quit = matches!(e, QuitError::Slow(_));
+                let taken = if self.quit { "It took the quit but" } else { "It" };
+                Err(self.fail(InstallError::NotStopped(e.reason().to_string()), &format!("{taken} did not stop: {}", e.reason())))
+            }
+        }
+    }
+
+    /// Each part, then the exe, renamed from `_install\` into place; a file that was there is kept as `.old` until
+    /// the install is kept, so the old exe may still run.
     fn move_files(&mut self, manifest: &Manifest) -> Result<(), InstallError> {
         let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
         for part in &manifest.parts {
@@ -408,6 +487,9 @@ impl Run<'_> {
             let note = if e.undone { "" } else { " Files of both versions are in place." };
             self.fail(InstallError::CannotWrite, &format!("{}{note}", e.reason))
         })?;
+        for kept in moved.old_files().iter().filter(|p| p.extension().is_none_or(|ext| ext != "old")) {
+            self.log.line(&format!("An earlier .old was still in use, so the file it replaced is kept as {}.", kept.display()));
+        }
         self.undo.moved = Some(moved);
         self.log.line("The exe and the parts are in place.");
         Ok(())
@@ -451,9 +533,25 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Puts back what `place` changed; what cannot be put back is logged.
+    /// The Run value for this install, with Task Manager's disable cleared; what was there before is kept for the undo.
+    fn turn_on_autostart(&mut self) -> Result<(), InstallError> {
+        let store = self.env.autostart();
+        let before = store.run_value().and_then(|run| Ok(AutostartBefore { run, approved: store.approved()? }));
+        self.undo.autostart = Some(before.map_err(|e| self.write_error(&e, "Start with Windows could not be read"))?);
+        let set = store.set_run_value(&run_command(&self.layout)).and_then(|()| store.clear_approved());
+        set.map_err(|e| self.write_error(&e, "Start with Windows could not be turned on"))?;
+        self.log.line("StreamLoop starts when the user signs in to Windows.");
+        Ok(())
+    }
+
+    /// Puts back what `place` changed, newest first; what cannot be put back is logged.
     fn put_back(&mut self) {
         let undo = std::mem::take(&mut self.undo);
+        if let Some(before) = undo.autostart {
+            if let Err(e) = restore_autostart(self.env.autostart(), &before) {
+                self.log.line(&format!("Start with Windows could not be put back ({e})."));
+            }
+        }
         if let Some(moved) = undo.moved {
             match moved.undo(&RealFs, &self.layout) {
                 Ok(()) => self.log.line("The files that were there are back in place."),
@@ -484,15 +582,18 @@ impl Run<'_> {
         }
     }
 
-    /// Once the install is kept: `_install\`, the `.old` files Windows lets go of, and over an install the update
-    /// it may have been part way through, whose files this install has replaced.
+    /// Once the install is kept: `_install\`, the kept and set-aside files Windows lets go of, and over an install
+    /// `_update\`, whose files this install has replaced.
     fn clean_up(&mut self, over_install: bool) {
         remove_dir(&self.layout.install_tmp, self.log);
-        if let Some(moved) = self.undo.moved.take() {
-            for old in moved.old_files() {
-                if let Err(e) = std::fs::remove_file(&old) {
-                    self.log.line(&format!("{} is still in use and stays until StreamLoop next starts ({e}).", old.display()));
-                }
+        let mut leftovers = self.undo.moved.take().map(|moved| moved.old_files()).unwrap_or_default();
+        let lives = PART_PATHS.iter().map(|rel| self.layout.part(rel)).chain(std::iter::once(self.layout.exe.clone()));
+        leftovers.extend(lives.flat_map(|live| Layout::asides_of(&live)));
+        leftovers.sort();
+        leftovers.dedup();
+        for old in leftovers {
+            if let Err(e) = std::fs::remove_file(&old) {
+                self.log.line(&format!("{} is still in use and stays until StreamLoop next starts ({e}).", old.display()));
             }
         }
         if over_install {
@@ -500,11 +601,27 @@ impl Run<'_> {
         }
     }
 
-    fn start(&self, what: &str) {
+    /// Starts the app. An app of the install that still runs takes a new start as a request to show its window and,
+    /// after a Quit, starts no keeper, so the keeper is started too.
+    fn start(&self, what: &str) -> bool {
+        let mut started = true;
+        if self.env.app_runs(&self.root) {
+            match self.env.start_keeper(&self.root) {
+                Ok(()) => self.log.line(&format!("An app of {what} still runs, so its keeper was started too.")),
+                Err(e) => {
+                    self.log.line(&format!("The keeper of {what} could not be started ({e})."));
+                    started = false;
+                }
+            }
+        }
         match self.env.start_installed(&self.root) {
             Ok(()) => self.log.line(&format!("Started {what}.")),
-            Err(e) => self.log.line(&format!("{what} could not be started ({e}). Start it from the Start menu.")),
+            Err(e) => {
+                self.log.line(&format!("{what} could not be started ({e}). Start it from the Start menu."));
+                started = false;
+            }
         }
+        started
     }
 }
 
@@ -536,147 +653,6 @@ impl Log {
             let _ = writeln!(file, "{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} {text}");
         }
     }
-}
-
-/// Windows as it is; the registration and autostart test switches move what it writes for test runs.
-pub struct RealEnv {
-    targets: Targets,
-}
-
-impl RealEnv {
-    pub fn new() -> io::Result<RealEnv> {
-        Ok(RealEnv { targets: Targets::from_env()? })
-    }
-}
-
-impl InstallEnv for RealEnv {
-    fn free_bytes(&self, dir: &Path) -> io::Result<u64> {
-        free_bytes(dir)
-    }
-
-    fn targets(&self) -> Targets {
-        self.targets.clone()
-    }
-
-    fn set_autostart(&self, root: &Path) -> io::Result<()> {
-        let test_key = std::env::var("STREAMLOOP_TEST_AUTOSTART_KEY").ok().filter(|k| !k.trim_matches(|c: char| c == '\\' || c.is_whitespace()).is_empty());
-        let store = Registry::real(test_key.as_deref());
-        store.set_run_value(&run_command(&Layout::new(root)))?;
-        store.clear_approved()
-    }
-
-    fn running(&self, root: &Path) -> bool {
-        running(root)
-    }
-
-    fn quit(&self, root: &Path) -> Result<(), String> {
-        quit_install(root)
-    }
-
-    fn start_installed(&self, root: &Path) -> io::Result<()> {
-        let status = procs::command(Layout::new(root).exe).args(["detach", "ui"]).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
-        if status.success() { Ok(()) } else { Err(io::Error::other(format!("streamloop.exe detach ui exited with {status}"))) }
-    }
-}
-
-fn port_of(root: &Path) -> u16 {
-    config::read_port(&Layout::new(root).config).unwrap_or(DEFAULT_PORT)
-}
-
-fn keeper_holds(root: &Path) -> bool {
-    NamedMutex::exists(&instance::names(Some(root)).keeper)
-}
-
-/// The install's port answers on `/api/status`, unless the process answering runs from another folder (another
-/// install on the same port), or its keeper holds its mutex.
-pub fn running(root: &Path) -> bool {
-    let port = port_of(root);
-    keeper_holds(root) || (status_answers(port) && !port_held_elsewhere(root, port))
-}
-
-fn status_answers(port: u16) -> bool {
-    let Ok(client) = reqwest::blocking::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build() else { return false };
-    client.get(format!("http://127.0.0.1:{port}/api/status")).send().is_ok_and(|r| r.status().is_success())
-}
-
-/// True only when the process listening on `port` is known to run from outside `root`.
-fn port_held_elsewhere(root: &Path, port: u16) -> bool {
-    let Some(image) = procs::pid_on_port(port).and_then(image_path) else { return false };
-    image.parent().is_some_and(|dir| !same_path(dir, root))
-}
-
-/// Quits the control process, then waits for the keeper to let go of its mutex. A keeper waiting out its 10 s
-/// before a restart starts a control process again, which is quit in turn.
-fn quit_install(root: &Path) -> Result<(), String> {
-    let port = port_of(root);
-    let names = instance::names(Some(root));
-    let deadline = Instant::now() + STOP_WAIT;
-    loop {
-        if port_held_elsewhere(root, port) {
-            quit::signal_quit(root);
-        } else {
-            quit::quit_running(root, port)?;
-        }
-        if !NamedMutex::exists(&names.keeper) {
-            break;
-        }
-        if Instant::now() >= deadline {
-            return Err(quit::DID_NOT_STOP.into());
-        }
-        std::thread::sleep(Duration::from_secs(1));
-    }
-    let app_deadline = Instant::now() + APP_EXIT_WAIT;
-    while NamedMutex::exists(&names.app) && Instant::now() < app_deadline {
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    Ok(())
-}
-
-/// Free space for this user on the drive of `dir`, read at the nearest folder above it that exists.
-#[cfg(windows)]
-pub fn free_bytes(dir: &Path) -> io::Result<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let full = full_path(dir);
-    let existing = full.ancestors().find(|d| d.is_dir()).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no folder of {} exists", full.display())))?;
-    let wide: Vec<u16> = existing.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let mut available = 0u64;
-    // SAFETY: `wide` is a NUL-terminated path that outlives the call; the two totals it does not need are null.
-    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut()) };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(available)
-}
-
-#[cfg(not(windows))]
-pub fn free_bytes(_dir: &Path) -> io::Result<u64> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "free space is only read on Windows"))
-}
-
-/// The exe a process runs from; `None` when it cannot be opened.
-#[cfg(windows)]
-fn image_path(pid: u32) -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
-    // SAFETY: the handle is checked before use and closed after it; `buf` holds `len` UTF-16 units.
-    unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return None;
-        }
-        let mut buf = vec![0u16; 32_768];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
-        CloseHandle(process);
-        (ok != 0).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize])))
-    }
-}
-
-#[cfg(not(windows))]
-fn image_path(_pid: u32) -> Option<PathBuf> {
-    None
 }
 
 #[cfg(test)]

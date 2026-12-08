@@ -1014,9 +1014,11 @@ fn remove_old_files(deps: &LandingDeps, record: &LandedRecord) {
 pub(crate) fn remove_stale_update_files(layout: &Layout) {
     let saved: Vec<String> = parts::saved_manifest(layout).map(|m| m.parts.into_iter().map(|p| p.path).collect()).unwrap_or_default();
     remove_stale_old(layout, &layout.exe);
+    remove_set_aside(&layout.exe);
     remove_old_exe_beside_a_marked_record(layout);
     for rel in &saved {
         remove_stale_old(layout, &layout.part(rel));
+        remove_set_aside(&layout.part(rel));
     }
     let landed = LandedRecord::read(&layout.landed).map(|r| r.parts).unwrap_or_default();
     let rolled_back = LandedRecord::read(&layout.rolled_back).map(|r| r.parts).unwrap_or_default();
@@ -1039,6 +1041,17 @@ fn remove_stale_old(layout: &Layout, live: &Path) {
     match remove_if_there(&old) {
         Ok(()) => tracing::info!(path = %old.display(), "Removed a file an earlier update replaced"),
         Err(err) => tracing::warn!(path = %old.display(), %err, "Could not remove a file an earlier update replaced"),
+    }
+}
+
+/// Removes the `.old-N` files an install set aside beside `live`; no update or rollback needs them. One still held
+/// stays for a later start.
+fn remove_set_aside(live: &Path) {
+    for aside in Layout::asides_of(live) {
+        match remove_if_there(&aside) {
+            Ok(()) => tracing::info!(path = %aside.display(), "Removed a file an install set aside"),
+            Err(err) => tracing::warn!(path = %aside.display(), %err, "Could not remove a file an install set aside"),
+        }
     }
 }
 
@@ -1275,6 +1288,21 @@ mod tests {
         // Assert
         assert!(!layout.exe_old.exists());
         assert!(layout.exe.exists());
+    }
+
+    #[test]
+    fn the_old_files_an_install_set_aside_are_removed_at_start_even_while_an_update_is_landed() {
+        // Arrange: an install set aside an old exe and an old ffmpeg an app and a read-back still ran from
+        let (_dir, layout) = install_with(&["streamloop.exe", "streamloop.exe.old-1", "streamloop.exe.old-2", "ffmpeg/ffmpeg.exe", "ffmpeg/ffmpeg.exe.old-1", "_update/landed"]);
+        parts::save_manifest(&layout, &manifest_naming(&["ffmpeg/ffmpeg.exe".to_string()])).unwrap();
+
+        // Act
+        remove_stale_update_files(&layout);
+
+        // Assert
+        assert!(Layout::asides_of(&layout.exe).is_empty());
+        assert!(Layout::asides_of(&layout.ffmpeg).is_empty());
+        assert!(layout.exe.exists() && layout.ffmpeg.exists() && layout.landed.exists());
     }
 
     #[test]

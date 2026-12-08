@@ -1,6 +1,7 @@
 //! Where an install gets its release: the signed manifest with its signature, and each part's bytes. `GithubSource`
 //! asks GitHub for the release tagged with the exe's own version. `TestSource`, for test runs only, reads the release
-//! list `STREAMLOOP_TEST_RELEASES` names and downloads only from `http://127.0.0.1:<port>/`.
+//! list `STREAMLOOP_TEST_RELEASES` names and downloads only from `http://127.0.0.1:<port>/`. A source never names the
+//! key the manifest is checked against: the install picks it.
 
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -9,7 +10,7 @@ use std::time::Duration;
 use reqwest::blocking::{Client, Response};
 use serde::Deserialize;
 use streamloop_common::github::{self, url_is_plain};
-use streamloop_common::manifest::{self, RELEASE_PUBLIC_KEY};
+use streamloop_common::manifest;
 use streamloop_common::version::VERSION;
 
 /// Test runs only: a JSON file in GitHub's release-list shape that replaces GitHub.
@@ -49,14 +50,11 @@ pub trait ReleaseSource {
     fn manifest(&self, version: &str) -> Result<(Vec<u8>, String), SourceError>;
     /// Streams the file at `url` into `to`, calling `progress` with the bytes received so far; returns their count.
     fn download(&self, url: &str, to: &mut dyn Write, progress: &mut dyn FnMut(u64)) -> Result<u64, SourceError>;
-    /// The key the manifest must be signed with.
-    fn release_key(&self) -> [u8; 32] {
-        RELEASE_PUBLIC_KEY
-    }
-    /// True when URLs may only name the local test server, not GitHub's release hosts.
-    fn test_releases(&self) -> bool {
-        false
-    }
+}
+
+/// The release list `STREAMLOOP_TEST_RELEASES` names, which makes a run a test run.
+pub(crate) fn test_release_list() -> Option<PathBuf> {
+    std::env::var_os(TEST_RELEASES_VAR).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -91,8 +89,8 @@ fn manifest_urls(release: &Release, version: &str, test: bool) -> Result<(String
 
 /// The HTTP side both sources share. A redirect is followed only to a host `github::redirect_allowed` takes.
 struct Fetcher {
-    api: Client,
-    downloads: Client,
+    /// The API's client and the downloads' client, or why they could not be made.
+    clients: Result<(Client, Client), String>,
     test: bool,
 }
 
@@ -113,14 +111,20 @@ impl Fetcher {
             });
             let builder = Client::builder().user_agent(format!("streamloop/{VERSION}")).timeout(timeout).redirect(policy);
             let builder = if test { builder.no_proxy() } else { builder };
-            builder.build().expect("the TLS backend initialises")
+            builder.build()
         };
-        Fetcher { api: build(API_TIMEOUT), downloads: build(DOWNLOAD_STALL), test }
+        let clients = build(API_TIMEOUT).and_then(|api| Ok((api, build(DOWNLOAD_STALL)?))).map_err(|e| e.to_string());
+        Fetcher { clients, test }
+    }
+
+    /// A client that could not be made, such as a TLS setup that failed, is a download that did not start.
+    fn clients(&self) -> Result<&(Client, Client), SourceError> {
+        self.clients.as_ref().map_err(|e| SourceError::Stopped(format!("the connection could not be set up: {e}")))
     }
 
     /// A body of at most 1 MiB.
     fn small(&self, url: &str, accept: Option<&str>) -> Result<Vec<u8>, SourceError> {
-        let mut request = self.api.get(url);
+        let mut request = self.clients()?.0.get(url);
         if let Some(accept) = accept {
             request = request.header("Accept", accept);
         }
@@ -147,7 +151,7 @@ impl Fetcher {
         if !url_is_plain(url, self.test) {
             return Err(SourceError::Refused(format!("not an allowed download: {url}")));
         }
-        let mut response = checked(self.downloads.get(url).send().map_err(send_error)?)?;
+        let mut response = checked(self.clients()?.1.get(url).send().map_err(send_error)?)?;
         let mut buf = vec![0; CHUNK];
         let mut total = 0u64;
         loop {
@@ -225,16 +229,15 @@ impl ReleaseSource for GithubSource {
     }
 }
 
-/// A test run's release list, checked against the test key, with downloads only from 127.0.0.1.
+/// A test run's release list, with downloads only from 127.0.0.1.
 pub struct TestSource {
     list: PathBuf,
-    key: [u8; 32],
     fetch: Fetcher,
 }
 
 impl TestSource {
-    pub fn new(list: PathBuf, test_key_b64: Option<&str>) -> TestSource {
-        TestSource { list, key: manifest::release_key(true, test_key_b64), fetch: Fetcher::new(true) }
+    pub(crate) fn new(list: PathBuf) -> TestSource {
+        TestSource { list, fetch: Fetcher::new(true) }
     }
 }
 
@@ -252,20 +255,12 @@ impl ReleaseSource for TestSource {
     fn download(&self, url: &str, to: &mut dyn Write, progress: &mut dyn FnMut(u64)) -> Result<u64, SourceError> {
         self.fetch.download(url, to, progress)
     }
-
-    fn release_key(&self) -> [u8; 32] {
-        self.key
-    }
-
-    fn test_releases(&self) -> bool {
-        true
-    }
 }
 
 /// `TestSource` while `STREAMLOOP_TEST_RELEASES` names a release list, else `GithubSource`.
 pub fn from_env() -> Box<dyn ReleaseSource> {
-    match std::env::var_os(TEST_RELEASES_VAR).filter(|v| !v.is_empty()) {
-        Some(list) => Box::new(TestSource::new(PathBuf::from(list), std::env::var(TEST_RELEASE_KEY_VAR).ok().as_deref())),
+    match test_release_list() {
+        Some(list) => Box::new(TestSource::new(list)),
         None => Box::new(GithubSource::new()),
     }
 }
@@ -304,7 +299,7 @@ mod tests {
         // Arrange
         let (dir, server) = (tempfile::tempdir().unwrap(), manifest_server());
         let list = release_list(&dir, &server.url("/streamloop-v3.3.0.json"), &server.url("/streamloop-v3.3.0.json.sig"));
-        let source = TestSource::new(list, None);
+        let source = TestSource::new(list);
 
         // Act
         let (bytes, signature) = source.manifest("3.3.0").unwrap();
@@ -312,7 +307,6 @@ mod tests {
         // Assert
         assert_eq!(bytes, b"{\"version\":\"3.3.0\"}\n", "the exact bytes, which the signature covers");
         assert_eq!(signature, "c2lnbmF0dXJl\n");
-        assert!(source.test_releases());
         let paths: Vec<String> = server.requests().iter().map(|r| r.path.clone()).collect();
         assert_eq!(paths, ["/streamloop-v3.3.0.json.sig", "/streamloop-v3.3.0.json"]);
     }
@@ -322,7 +316,7 @@ mod tests {
         // Arrange
         let (dir, server) = (tempfile::tempdir().unwrap(), manifest_server());
         let list = release_list(&dir, "https://github.com/Sponsorn/streamloop/releases/download/v3.3.0/streamloop-v3.3.0.json", &server.url("/streamloop-v3.3.0.json.sig"));
-        let source = TestSource::new(list, None);
+        let source = TestSource::new(list);
 
         // Act
         let result = source.manifest("3.3.0");
@@ -337,7 +331,7 @@ mod tests {
         // Arrange
         let (dir, server) = (tempfile::tempdir().unwrap(), manifest_server());
         let list = release_list(&dir, &server.url("/streamloop-v3.3.0.json"), &server.url("/streamloop-v3.3.0.json.sig"));
-        let source = TestSource::new(list, None);
+        let source = TestSource::new(list);
 
         // Act
         let result = source.manifest("3.3.1");
@@ -351,7 +345,7 @@ mod tests {
         // Arrange
         let (dir, server) = (tempfile::tempdir().unwrap(), manifest_server());
         let list = release_list(&dir, &server.url("/big.json"), &server.url("/streamloop-v3.3.0.json.sig"));
-        let source = TestSource::new(list, None);
+        let source = TestSource::new(list);
 
         // Act
         let result = source.manifest("3.3.0");
@@ -361,20 +355,40 @@ mod tests {
     }
 
     #[test]
-    fn the_test_source_checks_against_the_test_key_and_github_against_the_release_key() {
-        // Arrange
-        use base64::Engine;
-        let test_key = [9u8; 32];
-        let b64 = base64::engine::general_purpose::STANDARD.encode(test_key);
+    fn a_redirect_to_a_host_off_the_allowed_list_is_refused() {
+        // Arrange: the manifest's signature and a part, each sent on to a host no download may come from
+        let server = Server::start(|req, _| match req.path.as_str() {
+            "/real.json" => Reply::ok("{}"),
+            "/streamloop-v3.3.0.json" => Reply::redirect("/real.json"),
+            _ => Reply::redirect("http://example.com/elsewhere"),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let list = release_list(&dir, &server.url("/streamloop-v3.3.0.json"), &server.url("/streamloop-v3.3.0.json.sig"));
+        let source = TestSource::new(list);
 
         // Act
-        let test = TestSource::new(PathBuf::from("releases.json"), Some(&b64));
-        let github = GithubSource::new();
+        let manifest = source.manifest("3.3.0");
+        let part = source.download(&server.url("/ffmpeg-8.0.exe"), &mut Vec::new(), &mut |_| {});
+        let followed = source.fetch.small(&server.url("/streamloop-v3.3.0.json"), None);
 
         // Assert
-        assert_eq!(test.release_key(), test_key);
-        assert_eq!(github.release_key(), RELEASE_PUBLIC_KEY);
-        assert!(!github.test_releases());
+        assert!(matches!(manifest, Err(SourceError::Refused(ref why)) if why.contains("example.com")), "{manifest:?}");
+        assert!(matches!(part, Err(SourceError::Refused(ref why)) if why.contains("example.com")), "{part:?}");
+        assert_eq!(followed.unwrap(), b"{}", "a redirect to the same test server is followed");
+    }
+
+    #[test]
+    fn a_connection_that_could_not_be_set_up_is_a_download_that_stopped() {
+        // Arrange: as when the TLS setup fails
+        let source = TestSource { list: PathBuf::from("releases.json"), fetch: Fetcher { clients: Err("no TLS".into()), test: true } };
+
+        // Act
+        let part = source.download("http://127.0.0.1:8791/ffmpeg-8.0.exe", &mut Vec::new(), &mut |_| {});
+        let small = source.fetch.small("http://127.0.0.1:8791/streamloop-v3.3.0.json", None);
+
+        // Assert
+        assert!(matches!(part, Err(SourceError::Stopped(ref why)) if why.contains("no TLS")), "{part:?}");
+        assert!(matches!(small, Err(SourceError::Stopped(_))), "{small:?}");
     }
 
     #[test]
@@ -383,7 +397,7 @@ mod tests {
         let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
         let served = body.clone();
         let server = Server::start(move |_, _| Reply::ok(served.clone()));
-        let source = TestSource::new(PathBuf::from("releases.json"), None);
+        let source = TestSource::new(PathBuf::from("releases.json"));
         let (mut written, mut seen) = (Vec::new(), Vec::new());
 
         // Act
@@ -399,8 +413,8 @@ mod tests {
     #[test]
     fn a_download_the_server_breaks_off_has_stopped() {
         // Arrange
-        let server = Server::start(|_, _| Reply { status: 200, body: vec![7; 50_000], cut_at: Some(20_000) });
-        let source = TestSource::new(PathBuf::from("releases.json"), None);
+        let server = Server::start(|_, _| Reply { cut_at: Some(20_000), ..Reply::ok(vec![7; 50_000]) });
+        let source = TestSource::new(PathBuf::from("releases.json"));
 
         // Act
         let result = source.download(&server.url("/ffmpeg-8.0.exe"), &mut Vec::new(), &mut |_| {});
@@ -413,7 +427,7 @@ mod tests {
     fn a_download_that_is_not_there_is_refused() {
         // Arrange
         let server = Server::start(|_, _| Reply::status(404, "Not Found"));
-        let source = TestSource::new(PathBuf::from("releases.json"), None);
+        let source = TestSource::new(PathBuf::from("releases.json"));
 
         // Act
         let result = source.download(&server.url("/ffmpeg-8.0.exe"), &mut Vec::new(), &mut |_| {});
@@ -435,7 +449,7 @@ mod tests {
             }
         }
         let server = Server::start(|_, _| Reply::ok(vec![1; 1000]));
-        let source = TestSource::new(PathBuf::from("releases.json"), None);
+        let source = TestSource::new(PathBuf::from("releases.json"));
 
         // Act
         let result = source.download(&server.url("/ffmpeg-8.0.exe"), &mut Full, &mut |_| {});

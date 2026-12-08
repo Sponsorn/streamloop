@@ -26,6 +26,7 @@ pub struct Reply {
     pub body: Vec<u8>,
     /// Sends only this many bytes of the body and closes, as a connection that breaks off does.
     pub cut_at: Option<usize>,
+    pub headers: Vec<(String, String)>,
 }
 
 impl Reply {
@@ -34,7 +35,12 @@ impl Reply {
     }
 
     pub fn status(status: u16, body: impl Into<Vec<u8>>) -> Reply {
-        Reply { status, body: body.into(), cut_at: None }
+        Reply { status, body: body.into(), cut_at: None, headers: Vec::new() }
+    }
+
+    /// A 302 to `location`.
+    pub fn redirect(location: &str) -> Reply {
+        Reply { headers: vec![("Location".into(), location.into())], ..Reply::status(302, "") }
     }
 }
 
@@ -104,7 +110,8 @@ fn serve(mut stream: TcpStream, handler: &dyn Fn(&Request, &Closer) -> Reply, cl
     let _ = stream.read_exact(&mut body);
     seen.lock().unwrap().push(request.clone());
     let reply = handler(&request, closer);
-    let head = format!("HTTP/1.1 {} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.status, reply.body.len());
+    let extra: String = reply.headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+    let head = format!("HTTP/1.1 {} Test\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n", reply.status, reply.body.len());
     let sent = reply.cut_at.unwrap_or(reply.body.len()).min(reply.body.len());
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(&reply.body[..sent]);
