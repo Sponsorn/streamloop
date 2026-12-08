@@ -57,7 +57,7 @@ import http from 'node:http';
 import { dailyFiles, EVENTS, PLAYLIST, redact, exeMode, autostartSandbox, testKeyDeleteArgs, testValueAddArgs } from './lib.mjs';
 import {
   spawn, run, KEY, INGEST, READ_URL, SUP, sleep, iso, Stop, useOut, note, waitFor, startBat, nodeUp, api, nodeStatus, supStatus, waitLive,
-  packets, reconnects, runReader, stopReader, resetReader, gapStats, noDrop, sha256File, hashTree, grepTree, extract, extractOver, quietConfig, portOpen,
+  packets, reconnects, runReader, stopReader, resetReader, gapStats, noDrop, sha256File, hashTree, grepTree, extract, extractOver, quietConfig, writeQuietConfig, portOpen,
   allProcesses, under, runningFrom, killAll, sweepLeftovers, onInterrupt, interrupted, quickStop, tempFolders, useApiPort,
   VARIANTS, exeName, ASSET_PORT, buildVariants, writeReleaseList, assetHost, TAR, discordMessages,
   installCensus, windowCensus, closeWindows, windowsOf, fullScreenApp, foregroundGate, foregroundNow, runCommandParts, verdictOf, SKIPPED,
@@ -204,7 +204,7 @@ async function install(r, { env = {}, label, updates = false, zip = DIST_ZIP, ve
   i.extractMs = await extract(zip, S);
   KNOWN_EXES.set(sha256File(EXE), version);
   i.configShipped = existsSync(CONFIG);
-  quietConfig(join(ROOT, 'app', 'config.example.json'), { port: API_PORT, autoUpdateCheck: updates });
+  writeQuietConfig(ROOT, { port: API_PORT, autoUpdateCheck: updates });
   if (before) await before();
   const t0 = Date.now();
   bat = startBat(ROOT, label, env, { fromApp });
@@ -736,7 +736,7 @@ async function runInstall(r) {
   r.figures = { extractS: i.extractMs / 1000, controlUpS: i.controlUpMs / 1000, wizardToLiveS: i.wizardToLiveMs / 1000, installToLiveS: i.startToLiveMs / 1000 };
   r.checks = {
     noConfigJsonShipped: i.configShipped === false,
-    configCreatedFromExample: i.configCreated,
+    configPresentAfterFirstStart: i.configCreated,
     firstRunStartsNothing: i.firstRun === true && i.coresBeforeWizard === 0,
     setupCheckFoundEverything: i.setupCheck.status === 200 && i.setupCheck.encoder?.works === true && i.setupCheck.failedDeps?.length === 0,
     keyAndConfigSaved: i.keyStatus === 200 && i.saveStatus === 200,
@@ -763,10 +763,8 @@ async function runApp(r) {
   const a = r.app = {};
   const c = {};
   r.install = { zip: basename(DIST_ZIP), sha256: sha256File(DIST_ZIP), extractMs: await extract(DIST_ZIP, S) };
-  quietConfig(join(ROOT, 'app', 'config.example.json'), { port: API_PORT });
-  // The app reads its port from config.json, which the first start writes from the example; on another port than
-  // 7654 it must be there before the app starts.
-  if (API_PORT !== 7654) copyFileSync(join(ROOT, 'app', 'config.example.json'), CONFIG);
+  // The app reads its port from config.json, so it is written before the first start.
+  writeQuietConfig(ROOT, { port: API_PORT });
   const expected = `"${EXE}" ui --tray`;
 
   // A1: double-clicked with nothing running. The app starts START.bat hidden, and the wizard's calls take it live.

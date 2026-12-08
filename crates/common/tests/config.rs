@@ -814,9 +814,6 @@ fn matches_every_config_fixture() {
         if let Some(text) = before {
             std::fs::write(&path, text).unwrap();
         }
-        if let Some(example) = case["example"].as_str() {
-            std::fs::write(d.join("config.example.json"), example).unwrap();
-        }
 
         // Act
         let result = match case.get("patch") {
@@ -854,7 +851,7 @@ fn matches_every_config_fixture() {
         passed += 1;
     }
 
-    assert_eq!(passed, 63);
+    assert_eq!(passed, 62);
 }
 
 #[test]
@@ -895,7 +892,7 @@ fn whole_numbers_are_written_without_a_fraction() {
 #[test]
 fn a_3_0_5_config_gains_auto_start_stream_in_one_write() {
     // Arrange: what 3.0.5 wrote after copying the full example on a fresh install, before the key existed.
-    let case: Json = serde_json::from_str(&std::fs::read_to_string(fixture_dir().join("creates-config-json-from-the-full-example.json")).unwrap()).unwrap();
+    let case: Json = serde_json::from_str(&std::fs::read_to_string(fixture_dir().join("creates-config-json-from-the-built-in-default.json")).unwrap()).unwrap();
     let written = case["after"].as_str().unwrap();
     let key_line = line_holding(written, "\"autoStartStream\"");
     let before = written.replacen(&key_line, "", 1);
@@ -924,7 +921,7 @@ fn a_3_0_5_config_gains_auto_start_stream_in_one_write() {
 #[test]
 fn a_config_written_by_3_0_x_with_auto_start_stream_loads_without_a_write() {
     // Arrange: the full example as a current install holds it.
-    let case: Json = serde_json::from_str(&std::fs::read_to_string(fixture_dir().join("creates-config-json-from-the-full-example.json")).unwrap()).unwrap();
+    let case: Json = serde_json::from_str(&std::fs::read_to_string(fixture_dir().join("creates-config-json-from-the-built-in-default.json")).unwrap()).unwrap();
     let text = case["after"].as_str().unwrap();
     let d = dir("written-with-auto-start");
     let path = d.join("config.json");
@@ -978,7 +975,6 @@ fn read_never_writes_or_creates_the_file() {
     let partial = config_file("read-partial", &base());
     let partial_text = std::fs::read_to_string(&partial).unwrap();
     let missing_dir = dir("read-missing");
-    std::fs::write(missing_dir.join("config.example.json"), r#"{"playlists":[{"id":"PLxxxxxxxxxxxxxxxx"}]}"#).unwrap();
     let missing = missing_dir.join("config.json");
 
     // Act
@@ -989,7 +985,7 @@ fn read_never_writes_or_creates_the_file() {
     assert_eq!(read.port, 7654);
     assert_eq!(std::fs::read_to_string(&partial).unwrap(), partial_text);
     assert!(matches!(refused, Err(ConfigError::File { .. })));
-    assert!(!missing.exists(), "read created config.json from the example");
+    assert!(!missing.exists(), "read created config.json");
 }
 
 #[test]

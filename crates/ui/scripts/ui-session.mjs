@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import { PLAYLIST, SECOND_PLAYLIST, autostartSandbox } from '../../../supervisor/scripts/lib.mjs';
 import {
-  spawn, run, KEY, INGEST, sleep, iso, useOut, note, extract, quietConfig, startBat, nodeUp, portOpen,
+  spawn, run, KEY, INGEST, sleep, iso, useOut, note, extract, writeQuietConfig, startBat, nodeUp, portOpen,
   allProcesses, sweepLeftovers, quickStop, tempFolders, onInterrupt,
   VARIANTS, ASSET_PORT, buildVariants, writeReleaseList, assetHost,
 } from '../../../supervisor/scripts/install-kit.mjs';
@@ -119,13 +119,13 @@ if (await portOpen(1935)) {
 // the install
 
 note('extracting', { zip: ZIP, to: S, ms: await extract(ZIP, S) });
-const example = join(ROOT, 'app', 'config.example.json');
 // The update modes check at start, so the first check stages N+1 for the planned break.
-quietConfig(example, { autoUpdateCheck: LISTED.length > 0 });
+writeQuietConfig(ROOT, { autoUpdateCheck: LISTED.length > 0 });
 // A wizard left at its default ingest then streams to local MediaMTX, never the dummy key to Twitch.
-const config = JSON.parse(readFileSync(example, 'utf8'));
+const configFile = join(ROOT, 'app', 'config.json');
+const config = JSON.parse(readFileSync(configFile, 'utf8'));
 config.supervisor = { ...config.supervisor, ingestUrl: INGEST };
-writeFileSync(example, JSON.stringify(config, null, 2));
+writeFileSync(configFile, JSON.stringify(config, null, 2));
 const env = {
   // This script starts the app itself, so the control process opens no second window.
   STREAMLOOP_FROM_APP: '1',

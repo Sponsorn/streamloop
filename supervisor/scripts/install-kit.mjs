@@ -249,6 +249,13 @@ export function quietConfig(file, overrides = {}) {
   Object.assign(c, { autoOpenAdmin: false, autoUpdateYtdlp: false, autoUpdateCheck: false }, overrides);
   writeFileSync(file, JSON.stringify(c, null, 2));
 }
+/** Writes `app\config.json` of an extracted install before its first start, from the example the ZIP ships (the text
+ *  the exe builds in as its default), with `quietConfig`'s settings: the exe ignores `config.example.json`. */
+export function writeQuietConfig(root, overrides = {}) {
+  const file = join(root, 'app', 'config.json');
+  copyFileSync(join(root, 'app', 'config.example.json'), file);
+  quietConfig(file, overrides);
+}
 export const portOpen = (port) => new Promise((resolve) => {
   const s = net.connect(port, '127.0.0.1');
   s.on('connect', () => { s.destroy(); resolve(true); });
