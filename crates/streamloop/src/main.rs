@@ -1,7 +1,7 @@
 //! One exe. The first argument names the mode (`dispatch::pick`): `supervisor`, `launch`, `protect` and
 //! `check` run the supervisor crate, `control` the control process, `ui` the app, `keeper` the keeper that
-//! restarts the control process. Without a mode word it is the control process under START.bat and the app
-//! otherwise.
+//! restarts the control process, `install` the install without a window. Without a mode word it is the control
+//! process under START.bat and the app otherwise.
 //!
 //! A Windows GUI program, so a double-click opens no console; the console modes attach to their parent's.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
@@ -32,6 +32,7 @@ fn main() {
         Mode::Ui => ui_mode::ui_main(rest),
         Mode::Detach => detach::detach_main(rest),
         Mode::Keeper => keeper::keeper_main(rest),
+        Mode::Install => streamloop_install::cli::install_main(rest),
         Mode::Version => {
             println!("{VERSION}");
             0

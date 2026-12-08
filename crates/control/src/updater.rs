@@ -11,8 +11,10 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use streamloop_common::api::SupervisorStatus;
-use streamloop_common::github::{self, download_allowed, has_dot_segment};
+use streamloop_common::github;
+pub(crate) use streamloop_common::github::url_is_plain;
 use streamloop_common::manifest::{self, Manifest, ManifestError, Part};
+pub(crate) use streamloop_common::manifest::is_sha256_hex;
 use streamloop_common::parts::{parts_to_stage, PartCache};
 use streamloop_common::paths::Layout;
 use streamloop_common::update_files::{undo_pending, StagedRecord};
@@ -812,11 +814,6 @@ impl Drop for CutOffStage<'_> {
     }
 }
 
-/// A URL the manifest or the release names: on an allowed host and with no `.` or `..` in its path.
-pub(crate) fn url_is_plain(url: &str, test_releases_set: bool) -> bool {
-    download_allowed(url, test_releases_set) && !has_dot_segment(url)
-}
-
 /// The release list from the test file when there is one, else from GitHub; `None` for GitHub's 404.
 pub(crate) async fn fetch_release_list(http: &dyn Http, test_releases: Option<&Path>, releases_url: &str, user_agent: &str) -> Result<Option<Vec<GithubRelease>>, String> {
     if let Some(file) = test_releases {
@@ -886,10 +883,6 @@ pub(crate) fn check_downloaded(got: &Downloaded, size: u64, sha256: &str) -> Res
         return Err(WRONG_CHECKSUM.into());
     }
     Ok(())
-}
-
-pub(crate) fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// The `to` of `data\update-rolled-back`: the version that did not come up.

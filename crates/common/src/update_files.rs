@@ -195,6 +195,46 @@ pub fn swap_in(fs: &dyn Fs, layout: &Layout, parts: &[String]) -> Result<(), Swa
     Ok(())
 }
 
+/// The renames a `move_in` made, kept so a step after it that fails can put every old file back.
+#[derive(Debug, Default)]
+pub struct Moved {
+    made: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Moved {
+    /// The `.old` files the move left beside the new ones.
+    pub fn old_files(&self) -> Vec<PathBuf> {
+        self.made.iter().filter(|(from, to)| *to == Layout::old_of(from)).map(|(_, to)| to.clone()).collect()
+    }
+
+    /// Undoes every rename, newest first: each new file goes back where it came from and each `.old` back to its
+    /// live name. Names each rename that could not be undone.
+    pub fn undo(self, fs: &dyn Fs, layout: &Layout) -> Result<(), String> {
+        let mut journal = Journal { fs, layout, made: self.made };
+        let undone = journal.fail(String::new());
+        if undone.undone { Ok(()) } else { Err(undone.reason.trim_start().to_string()) }
+    }
+}
+
+/// Moves each `(new, live)` pair into place, in order: a live file that is there goes to `.old` first. A failure
+/// undoes every rename already made. The `.old` files stay for the caller, who removes them once the move is kept.
+pub fn move_in(fs: &dyn Fs, layout: &Layout, moves: &[(PathBuf, PathBuf)]) -> Result<Moved, SwapError> {
+    let mut journal = Journal::new(fs, layout);
+    for (new, live) in moves {
+        if fs.exists(live) {
+            let old = Layout::old_of(live);
+            if let Err(e) = journal.rename(live, &old) {
+                return Err(journal.could_not_rename(live, &old, &e));
+            }
+        }
+        if let Err(e) = journal.rename(new, live) {
+            let reason = format!("The new {} could not be moved into place ({e}).", journal.shown(live));
+            return Err(journal.fail(reason));
+        }
+    }
+    Ok(Moved { made: journal.made })
+}
+
 /// For each part in the record, then the exe: the new file to `.bad` and `.old` back to live. A part that
 /// had no old file gets only the `.bad`. A failure undoes every rename already made.
 pub fn swap_back(fs: &dyn Fs, layout: &Layout, record: &LandedRecord) -> Result<(), String> {
@@ -456,6 +496,87 @@ mod tests {
         assert!(failed.reason.contains("yt-dlp\\deno.exe.old could not be renamed back either ("), "{}", failed.reason);
         assert!(!fs.exists(&l.part(PARTS[1])), "deno was left between its two renames");
         assert_eq!(fs.content(&l.exe).as_deref(), Some("old exe"));
+    }
+
+    /// An install's own folder: the exe and one part in place, a second part not there yet, and the new files in
+    /// `_install\`.
+    fn installing(l: &Layout) -> (Vec<(PathBuf, &'static str)>, Vec<(PathBuf, PathBuf)>) {
+        let new = |rel: &str| rel.split('/').fold(l.install_tmp.clone(), |p, name| p.join(name));
+        let files = vec![
+            (l.exe.clone(), "old exe"),
+            (l.part(PARTS[0]), "old part"),
+            (new("streamloop.exe"), "new exe"),
+            (new(PARTS[0]), "new part"),
+            (new(PARTS[1]), "new part"),
+        ];
+        let moves = vec![(new(PARTS[0]), l.part(PARTS[0])), (new(PARTS[1]), l.part(PARTS[1])), (new("streamloop.exe"), l.exe.clone())];
+        (files, moves)
+    }
+
+    #[test]
+    fn move_in_keeps_each_live_file_as_old_and_moves_a_new_one_where_there_was_none() {
+        // Arrange
+        let l = layout();
+        let (files, moves) = installing(&l);
+        let fs = FakeFs::new(&files, None);
+        // Act
+        let moved = move_in(&fs, &l, &moves).unwrap();
+        // Assert
+        let ff = l.part(PARTS[0]);
+        assert_eq!(fs.content(&ff).as_deref(), Some("new part"));
+        assert_eq!(fs.content(&Layout::old_of(&ff)).as_deref(), Some("old part"));
+        assert_eq!(fs.content(&l.part(PARTS[1])).as_deref(), Some("new part"));
+        assert!(!fs.exists(&Layout::old_of(&l.part(PARTS[1]))), "a part that was not there has no .old");
+        assert_eq!(fs.content(&l.exe).as_deref(), Some("new exe"));
+        assert_eq!(fs.content(&l.exe_old).as_deref(), Some("old exe"));
+        assert_eq!(moved.old_files(), vec![Layout::old_of(&ff), l.exe_old.clone()]);
+    }
+
+    #[test]
+    fn a_failed_move_in_undoes_every_rename_before_it() {
+        // Arrange: the last rename, the new exe into place, is refused
+        let l = layout();
+        let (files, moves) = installing(&l);
+        let fs = FakeFs::new(&files, Some(5));
+        // Act
+        let failed = move_in(&fs, &l, &moves).unwrap_err();
+        // Assert
+        assert!(failed.reason.starts_with("The new streamloop.exe could not be moved into place ("), "{}", failed.reason);
+        assert!(failed.undone);
+        assert_eq!(fs.names(), names_of(&files));
+        assert_eq!(fs.content(&l.exe).as_deref(), Some("old exe"));
+        assert_eq!(fs.content(&l.part(PARTS[0])).as_deref(), Some("old part"));
+    }
+
+    #[test]
+    fn undoing_a_kept_move_puts_every_old_file_back() {
+        // Arrange
+        let l = layout();
+        let (files, moves) = installing(&l);
+        let fs = FakeFs::new(&files, None);
+        let moved = move_in(&fs, &l, &moves).unwrap();
+        // Act
+        let undone = moved.undo(&fs, &l);
+        // Assert
+        assert_eq!(undone, Ok(()));
+        assert_eq!(fs.names(), names_of(&files));
+        assert_eq!(fs.content(&l.exe).as_deref(), Some("old exe"));
+        assert_eq!(fs.content(&l.part(PARTS[0])).as_deref(), Some("old part"));
+    }
+
+    #[test]
+    fn an_undo_that_cannot_put_a_file_back_names_it() {
+        // Arrange: the five renames of the move work; the undo's first, the new exe back out, is refused
+        let l = layout();
+        let (files, moves) = installing(&l);
+        let fs = FakeFs::new(&files, Some(6));
+        let moved = move_in(&fs, &l, &moves).unwrap();
+        // Act
+        let undone = moved.undo(&fs, &l);
+        // Assert
+        let reason = undone.unwrap_err();
+        assert!(reason.starts_with("streamloop.exe could not be renamed back either ("), "{reason}");
+        assert_eq!(fs.content(&l.part(PARTS[0])).as_deref(), Some("old part"), "the other renames are still undone");
     }
 
     #[test]

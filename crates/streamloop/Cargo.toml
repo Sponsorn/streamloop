@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 streamloop-common = { path = "../common" }
 streamloop-control = { path = "../control" }
+streamloop-install = { path = "../install" }
 streamloop-supervisor = { path = "../../supervisor" }
 streamloop-ui = { path = "../ui" }
 

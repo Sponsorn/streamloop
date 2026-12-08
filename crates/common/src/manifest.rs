@@ -109,6 +109,11 @@ fn check_relative(path: &str) -> Result<(), ManifestError> {
     Ok(())
 }
 
+/// A SHA-256 as a manifest writes it: 64 lowercase hex characters.
+pub fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// The key a release is checked against: the test key only when the test-releases switch is set.
 /// A test key that is not base64 or not 32 bytes is ignored, so a test-signed manifest then fails
 /// against the release key.
@@ -388,6 +393,20 @@ mod tests {
 
         // Assert
         assert_eq!(paths, vec!["ffmpeg/ffmpeg.exe"]);
+    }
+
+    #[test]
+    fn a_sha256_is_64_lowercase_hex_characters() {
+        // Arrange
+        let good = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+        // Act, assert
+        assert!(is_sha256_hex(good));
+        assert!(!is_sha256_hex(&good.to_uppercase()));
+        assert!(!is_sha256_hex(&good[1..]));
+        assert!(!is_sha256_hex(&format!("{good}0")));
+        assert!(!is_sha256_hex(&good.replace('a', "g")));
+        assert!(!is_sha256_hex(""));
     }
 
     #[test]

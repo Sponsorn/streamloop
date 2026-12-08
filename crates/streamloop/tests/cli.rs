@@ -191,3 +191,54 @@ fn streamloop_exe_keeper_with_a_bad_argument_exits_64() {
     assert!(stderr.contains("streamloop.exe keeper"), "{stderr}");
     assert_eq!(out.status.code(), Some(64));
 }
+
+/// `streamloop.exe install` kept off the user's own registry, Start menu and GitHub: test keys, a temp Start menu, a
+/// release list that does not exist and a temp folder for the install log.
+fn install_exe(sandbox: &std::path::Path) -> Command {
+    let tag = format!("{}-{}", std::process::id(), sandbox.file_name().unwrap().to_string_lossy());
+    let mut c = exe();
+    c.arg("install")
+        .env("STREAMLOOP_TEST_UNINSTALL_KEY", format!(r"Software\StreamLoopTest-cli-{tag}\Uninstall\StreamLoop"))
+        .env("STREAMLOOP_TEST_START_MENU_DIR", sandbox.join("start-menu"))
+        .env("STREAMLOOP_TEST_AUTOSTART_KEY", format!(r"Software\StreamLoopTest-cli-{tag}"))
+        .env("STREAMLOOP_TEST_RELEASES", sandbox.join("no-releases.json"))
+        .env("TEMP", sandbox)
+        .env("TMP", sandbox);
+    c
+}
+
+#[test]
+fn streamloop_exe_install_into_a_folder_with_files_exits_1() {
+    // Arrange
+    let sandbox = std::env::temp_dir().join(format!("sl-cli-install-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&sandbox);
+    let dir = sandbox.join("Åsa Öberg").join("StreamLoop");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("notes.txt"), "mine").unwrap();
+
+    // Act
+    let out = install_exe(&sandbox).arg("--dir").arg(&dir).output().unwrap();
+
+    // Assert
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+    let log = std::fs::read_to_string(sandbox.join("streamloop-install.log")).unwrap_or_default();
+    let start_menu = sandbox.join("start-menu").exists();
+    let _ = std::fs::remove_dir_all(&sandbox);
+    assert_eq!(stderr.trim_end(), "That folder already has files in it. Pick an empty folder or a new one.");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(files, ["notes.txt"]);
+    assert!(log.contains("no StreamLoop install"), "{log}");
+    assert!(!start_menu, "nothing was registered");
+}
+
+#[test]
+fn streamloop_exe_install_with_a_bad_argument_exits_64() {
+    // Act
+    let out = exe().args(["install", "--bogus"]).output().unwrap();
+
+    // Assert
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("streamloop.exe install [--dir DIR] [--no-autostart]"), "{stderr}");
+    assert_eq!(out.status.code(), Some(64));
+}

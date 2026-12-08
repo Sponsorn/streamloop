@@ -7,6 +7,7 @@ pub enum Mode {
     Ui,
     Detach,
     Keeper,
+    Install,
     Supervisor,
     Launch,
     Check,
@@ -20,7 +21,7 @@ impl Mode {
     /// `launch` and `supervisor` never do, so the supervisor cannot be on START.bat's console and closing
     /// that window cannot end it.
     pub fn attaches_to_console(self) -> bool {
-        matches!(self, Mode::Control | Mode::Check | Mode::Protect | Mode::Version | Mode::ReleaseKey)
+        matches!(self, Mode::Control | Mode::Install | Mode::Check | Mode::Protect | Mode::Version | Mode::ReleaseKey)
     }
 }
 
@@ -32,6 +33,7 @@ pub fn pick(args: &[String], start_set: bool) -> (Mode, Vec<String>) {
         Some("ui") => Mode::Ui,
         Some("detach") => Mode::Detach,
         Some("keeper") => Mode::Keeper,
+        Some("install") => Mode::Install,
         Some("supervisor") => Mode::Supervisor,
         Some("launch") => Mode::Launch,
         Some("check") => Mode::Check,
@@ -117,6 +119,7 @@ mod tests {
             ("ui", Mode::Ui),
             ("detach", Mode::Detach),
             ("keeper", Mode::Keeper),
+            ("install", Mode::Install),
             ("supervisor", Mode::Supervisor),
             ("launch", Mode::Launch),
             ("check", Mode::Check),
@@ -149,6 +152,7 @@ mod tests {
     fn only_the_console_modes_attach_to_a_console() {
         for (mode, attaches) in [
             (Mode::Control, true),
+            (Mode::Install, true),
             (Mode::Check, true),
             (Mode::Protect, true),
             (Mode::Version, true),

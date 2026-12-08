@@ -12,6 +12,11 @@ pub fn download_allowed(url: &str, test_releases: bool) -> bool {
     url_allowed(url, &ALLOWED_DOWNLOAD_HOSTS, test_releases)
 }
 
+/// A URL a release or its manifest names: one a download may start from, with no `.` or `..` in its path.
+pub fn url_is_plain(url: &str, test_releases: bool) -> bool {
+    download_allowed(url, test_releases) && !has_dot_segment(url)
+}
+
 /// Where a download may be sent on to.
 pub fn redirect_allowed(url: &str, test_releases: bool) -> bool {
     url_allowed(url, &REDIRECT_HOSTS, test_releases)
@@ -98,6 +103,16 @@ mod tests {
         assert!(!download_allowed("https://github.com/a", true));
         assert!(!download_allowed("http://localhost:8791/a", true));
         assert!(!download_allowed("http://127.0.0.1:8791@evil.example/a", true));
+    }
+
+    #[test]
+    fn a_plain_url_is_an_allowed_download_with_no_dot_segment() {
+        assert!(url_is_plain("https://github.com/Sponsorn/streamloop/releases/download/v3.3.0/ffmpeg-8.0.exe", false));
+        assert!(url_is_plain("http://127.0.0.1:8791/ffmpeg-8.0.exe", true));
+        assert!(!url_is_plain("https://github.com/a/../b", false));
+        assert!(!url_is_plain("http://127.0.0.1:8791/a/%2e%2e/b", true));
+        assert!(!url_is_plain("https://example.com/a", false));
+        assert!(!url_is_plain("https://github.com/a", true));
     }
 
     #[test]
