@@ -7188,6 +7188,7 @@ dependencies = [
  "serde",
  "serde_json",
  "streamloop-common",
+ "streamloop-install",
  "tray-icon",
  "ureq",
  "url",

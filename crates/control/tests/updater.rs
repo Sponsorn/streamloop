@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
@@ -60,62 +59,6 @@ fn live(uptime_s: u64) -> SupervisorStatus {
 
 fn no_encoder() -> SupervisorStatus {
     SupervisorStatus { encoder: Some(EncoderStatus { alive: Some(false), uptime_s: Some(None), ..EncoderStatus::default() }), ..SupervisorStatus::default() }
-}
-
-// compare_versions
-
-#[test]
-fn compare_versions_finds_equal_versions_equal() {
-    assert_eq!(compare_versions("1.0.0", "1.0.0"), Ordering::Equal);
-}
-
-#[test]
-fn compare_versions_puts_a_higher_major_first() {
-    assert_eq!(compare_versions("2.0.0", "1.0.0"), Ordering::Greater);
-}
-
-#[test]
-fn compare_versions_puts_a_lower_major_below() {
-    assert_eq!(compare_versions("1.0.0", "2.0.0"), Ordering::Less);
-}
-
-#[test]
-fn compare_versions_compares_minor_versions() {
-    assert_eq!(compare_versions("1.2.0", "1.1.0"), Ordering::Greater);
-    assert_eq!(compare_versions("1.1.0", "1.2.0"), Ordering::Less);
-}
-
-#[test]
-fn compare_versions_compares_patch_versions() {
-    assert_eq!(compare_versions("1.0.2", "1.0.1"), Ordering::Greater);
-    assert_eq!(compare_versions("1.0.1", "1.0.2"), Ordering::Less);
-}
-
-#[test]
-fn compare_versions_ignores_a_leading_v() {
-    assert_eq!(compare_versions("v1.2.0", "1.2.0"), Ordering::Equal);
-    assert_eq!(compare_versions("v2.0.0", "v1.0.0"), Ordering::Greater);
-}
-
-#[test]
-fn compare_versions_counts_a_missing_segment_as_zero() {
-    assert_eq!(compare_versions("1.0", "1.0.0"), Ordering::Equal);
-    assert_eq!(compare_versions("1.0.1", "1.0"), Ordering::Greater);
-    assert_eq!(compare_versions("1.0", "1.0.1"), Ordering::Less);
-}
-
-#[test]
-fn compare_versions_compares_numbers_not_text() {
-    assert_eq!(compare_versions("1.10.0", "1.9.0"), Ordering::Greater);
-    assert_eq!(compare_versions("1.2.10", "1.2.9"), Ordering::Greater);
-}
-
-#[test]
-fn a_dev_build_sorts_below_its_release() {
-    assert_eq!(compare_versions("v3.0.0", "3.0.0-dev"), Ordering::Greater);
-    assert_eq!(compare_versions("3.0.0-dev", "3.0.0"), Ordering::Less);
-    assert_eq!(compare_versions("3.0.0-dev", "3.0.0-dev"), Ordering::Equal);
-    assert_eq!(compare_versions("3.0.1-dev", "3.0.0"), Ordering::Greater);
 }
 
 // pick_release

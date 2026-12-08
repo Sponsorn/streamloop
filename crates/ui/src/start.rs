@@ -109,7 +109,7 @@ pub fn newest_keeper_log(logs: &Path) -> Option<PathBuf> {
         .map(|e| e.path())
 }
 
-fn system_tool(name: &str) -> PathBuf {
+pub(crate) fn system_tool(name: &str) -> PathBuf {
     let system = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));

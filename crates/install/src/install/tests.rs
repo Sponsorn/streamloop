@@ -1107,3 +1107,22 @@ fn free_space_is_read_on_the_drive_of_a_folder_not_made_yet() {
     // Assert
     assert!(free.unwrap() > 0);
 }
+
+#[test]
+fn check_folder_tells_a_new_folder_an_install_and_a_folder_with_other_files() {
+    // Arrange
+    let temp = tempfile::tempdir().unwrap();
+    let new = temp.path().join("new");
+    let install = temp.path().join("install");
+    std::fs::create_dir_all(install.join("app")).unwrap();
+    std::fs::write(install.join("streamloop.exe"), b"x").unwrap();
+    let other = temp.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("notes.txt"), b"x").unwrap();
+
+    // Act
+    let results = (check_folder(&new), check_folder(&install), check_folder(&other));
+
+    // Assert
+    assert_eq!(results, (Ok(false), Ok(true), Err(InstallError::FolderNotEmpty)));
+}

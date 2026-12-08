@@ -18,6 +18,8 @@ pub(crate) use streamloop_common::manifest::is_sha256_hex;
 use streamloop_common::parts::{parts_to_stage, PartCache};
 use streamloop_common::paths::Layout;
 use streamloop_common::update_files::{undo_pending, StagedRecord};
+pub use streamloop_common::version::compare_versions;
+use streamloop_common::version::{js_number, strip_v};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::clock::Clock;
@@ -904,48 +906,6 @@ fn encoder_uptime(sup: Option<&SupervisorStatus>) -> Option<u64> {
 fn hours_until(break_at_s: u64, uptime_s: u64) -> u32 {
     let left = break_at_s.saturating_sub(uptime_s);
     ((left + 1800) / 3600).clamp(1, u64::from(u32::MAX)) as u32
-}
-
-fn strip_v(s: &str) -> &str {
-    s.strip_prefix('v').unwrap_or(s)
-}
-
-/// JavaScript's `Number()` for a version segment: blank is 0, anything not a number is `None` (NaN).
-fn js_number(s: &str) -> Option<f64> {
-    let t = s.trim();
-    if t.is_empty() {
-        return Some(0.0);
-    }
-    t.parse::<f64>().ok().filter(|n| !n.is_nan())
-}
-
-/// Numeric X.Y.Z compare. A suffixed version such as `3.0.0-dev` sorts below its release, a
-/// missing segment counts as 0, and a segment that is not a number compares equal to anything.
-pub fn compare_versions(a: &str, b: &str) -> Ordering {
-    fn split(v: &str) -> (Vec<Option<f64>>, bool) {
-        let mut halves = strip_v(v).splitn(2, '-');
-        let core = halves.next().unwrap_or("");
-        (core.split('.').map(js_number).collect(), halves.next().is_some())
-    }
-    let (pa, suffix_a) = split(a);
-    let (pb, suffix_b) = split(b);
-    for i in 0..pa.len().max(pb.len()) {
-        let na = pa.get(i).copied().unwrap_or(Some(0.0));
-        let nb = pb.get(i).copied().unwrap_or(Some(0.0));
-        if let (Some(x), Some(y)) = (na, nb) {
-            if x > y {
-                return Ordering::Greater;
-            }
-            if x < y {
-                return Ordering::Less;
-            }
-        }
-    }
-    match (suffix_a, suffix_b) {
-        (false, true) => Ordering::Greater,
-        (true, false) => Ordering::Less,
-        _ => Ordering::Equal,
-    }
 }
 
 /// The three numbers of a `vX.Y.Z` or `X.Y.Z` tag.

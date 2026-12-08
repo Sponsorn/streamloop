@@ -18,6 +18,7 @@ ureq = { version = "2", default-features = false, features = ["json"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 url = "2"
 streamloop-common = { path = "../common" }
+streamloop-install = { path = "../install" }
 async-channel = "2"
 anyhow = "1"
 

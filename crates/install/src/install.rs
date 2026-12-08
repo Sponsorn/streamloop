@@ -30,6 +30,7 @@ pub const MB: u64 = 1024 * 1024;
 pub const VIDEO_ROOM: u64 = 1024 * MB;
 const LOG_NAME: &str = "streamloop-install.log";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallRequest {
     pub dir: PathBuf,
     pub autostart: bool,
@@ -116,7 +117,8 @@ pub trait InstallEnv {
     }
 }
 
-fn default_log_path() -> PathBuf {
+/// `%TEMP%\streamloop-install.log`, where every install writes its lines and its full error.
+pub fn default_log_path() -> PathBuf {
     std::env::temp_dir().join(LOG_NAME)
 }
 
@@ -202,6 +204,17 @@ fn folder_kind(layout: &Layout) -> io::Result<Folder> {
         return Ok(Folder::Empty);
     }
     Ok(if layout.exe.is_file() && layout.app_dir.is_dir() { Folder::Install } else { Folder::Taken })
+}
+
+/// What an install does with `dir`, before anything is written: `Ok(true)` for a StreamLoop install, which keeps
+/// its settings, `Ok(false)` for a new or empty folder, `FolderNotEmpty` for a folder of other files.
+pub fn check_folder(dir: &Path) -> Result<bool, InstallError> {
+    match folder_kind(&Layout::new(&full_path(dir))) {
+        Ok(Folder::Taken) => Err(InstallError::FolderNotEmpty),
+        Ok(Folder::Install) => Ok(true),
+        Ok(Folder::Missing | Folder::Empty) => Ok(false),
+        Err(_) => Err(InstallError::CannotWrite),
+    }
 }
 
 fn disk_full(e: &io::Error) -> bool {

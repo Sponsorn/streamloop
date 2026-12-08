@@ -1,9 +1,17 @@
 //! `streamloop.exe ui`: the window. Argument parsing, the working folder and the panic log live here; the window is `streamloop_ui`.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use streamloop_common::paths::{install_root, Layout};
-use streamloop_ui::{ui_log, UiOptions};
+use streamloop_common::version::{compare_versions, VERSION};
+use streamloop_common::procs;
+use streamloop_install::registration::{registered_root, Targets};
+use streamloop_ui::install_window::{open_exe, RealInstaller};
+use streamloop_ui::{ui_log, InstallerOptions, UiOptions};
 
 const USAGE: &str = "Usage: streamloop.exe ui [--root DIR] [--port N] [--tray] [--follow V]";
 const EXIT_USAGE: i32 = 64;
@@ -65,12 +73,118 @@ pub fn ui_main(args: Vec<String>) -> i32 {
     if let Some(dir) = log_dir.clone() {
         log_panics(dir);
     }
+    if root.is_none() {
+        return outside_an_install(&parsed, log_dir.as_deref());
+    }
     streamloop_ui::run(UiOptions {
         root,
         port: parsed.port,
         tray: parsed.tray,
         follow: parsed.follow,
         log_dir,
+    });
+    0
+}
+
+/// What a start outside an install finds.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Entry {
+    /// An install of this version or a newer one is registered: start it.
+    OpenInstalled(PathBuf),
+    /// An older one is registered, with its version (empty when nothing could tell it).
+    InstallOver { installed: String, root: PathBuf },
+    Fresh,
+}
+
+/// `registered` is the root and the version the caller found for it.
+pub fn entry(own_version: &str, registered: Option<(PathBuf, String)>) -> Entry {
+    match registered {
+        None => Entry::Fresh,
+        Some((root, installed)) if compare_versions(&installed, own_version).is_ge() => Entry::OpenInstalled(root),
+        Some((root, installed)) => Entry::InstallOver { installed, root },
+    }
+}
+
+/// The first line of what `streamloop.exe --version` printed.
+pub fn first_line(output: &[u8]) -> Option<String> {
+    let line = String::from_utf8_lossy(output).lines().next()?.trim().to_string();
+    (!line.is_empty()).then_some(line)
+}
+
+/// The installed exe's own version, else the registry's `DisplayVersion`; empty when neither is known.
+pub fn installed_version(root: &Path, display_version: &str, ask_exe: &dyn Fn(&Path) -> Option<String>) -> String {
+    ask_exe(root).unwrap_or_else(|| display_version.to_string())
+}
+
+const VERSION_WAIT: Duration = Duration::from_secs(10);
+
+/// Runs `ROOT\streamloop.exe --version`; none when it cannot start, fails or takes over 10 s.
+fn ask_exe_version(root: &Path) -> Option<String> {
+    let mut child = procs::command(Layout::new(root).exe)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + VERSION_WAIT;
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let mut output = Vec::new();
+    child.stdout.take()?.read_to_end(&mut output).ok()?;
+    status.success().then(|| first_line(&output)).flatten()
+}
+
+/// An autostart or an update's follow start must never open an installer.
+pub fn opens_no_window_without_a_root(args: &UiArgs) -> bool {
+    args.tray || args.follow.is_some()
+}
+
+/// `streamloop.exe` outside an install: opens the registered install when it is as new as this exe, else the
+/// install window.
+fn outside_an_install(args: &UiArgs, log_dir: Option<&Path>) -> i32 {
+    if opens_no_window_without_a_root(args) {
+        if let Some(dir) = log_dir {
+            ui_log::append(dir, &ui_log::stamped("Started outside an install with --tray or --follow, so no window was opened."));
+        }
+        return 0;
+    }
+    let registered = Targets::from_env()
+        .ok()
+        .and_then(|targets| registered_root(&targets))
+        .map(|(root, display)| {
+            let version = installed_version(&root, &display, &ask_exe_version);
+            (root, version)
+        });
+    let over = match entry(VERSION, registered) {
+        Entry::OpenInstalled(root) => {
+            if !open_exe(&root) {
+                if let Some(dir) = log_dir {
+                    ui_log::append(dir, &ui_log::stamped(&format!("The installed StreamLoop in {} could not be started.", root.display())));
+                }
+                return 1;
+            }
+            return 0;
+        }
+        Entry::InstallOver { installed, root } => Some((installed, root)),
+        Entry::Fresh => None,
+    };
+    let Ok(self_exe) = std::env::current_exe() else { return 1 };
+    streamloop_ui::run_installer(InstallerOptions {
+        own_version: VERSION.to_string(),
+        self_exe,
+        default_dir: streamloop_install::cli::default_dir(std::env::var_os("LOCALAPPDATA").as_deref()),
+        over,
+        installer: Arc::new(RealInstaller),
     });
     0
 }
@@ -171,5 +285,90 @@ mod tests {
         // Assert
         assert_eq!(relative, cwd.join("dev").join("root"));
         assert_eq!(trailing.as_os_str(), r"C:\SL");
+    }
+
+    fn registered(version: &str) -> Option<(PathBuf, String)> {
+        Some((PathBuf::from(r"C:\Users\Åsa Öberg\AppData\Local\Programs\StreamLoop"), version.to_string()))
+    }
+
+    #[test]
+    fn entry_opens_the_installed_app_when_it_is_the_same_version_or_newer() {
+        for installed in ["3.3.0", "3.3.1", "3.4.0", "4.0.0"] {
+            // Act
+            let entry = entry("3.3.0", registered(installed));
+
+            // Assert
+            assert_eq!(entry, Entry::OpenInstalled(PathBuf::from(r"C:\Users\Åsa Öberg\AppData\Local\Programs\StreamLoop")), "{installed}");
+        }
+    }
+
+    #[test]
+    fn entry_offers_to_install_over_an_older_install() {
+        for installed in ["3.2.2", "3.3.0-rc.1", "3.3.0-dev", "3.1.0"] {
+            // Act
+            let entry = entry("3.3.0", registered(installed));
+
+            // Assert
+            assert_eq!(
+                entry,
+                Entry::InstallOver { installed: installed.into(), root: PathBuf::from(r"C:\Users\Åsa Öberg\AppData\Local\Programs\StreamLoop") },
+                "{installed}"
+            );
+        }
+    }
+
+    #[test]
+    fn entry_is_fresh_without_a_registered_install() {
+        // Act
+        let entry = entry("3.3.0", None);
+
+        // Assert
+        assert_eq!(entry, Entry::Fresh);
+    }
+
+    #[test]
+    fn an_install_whose_version_is_unknown_counts_as_older() {
+        // Act
+        let entry = entry("3.3.0", registered(""));
+
+        // Assert
+        assert!(matches!(entry, Entry::InstallOver { installed, .. } if installed.is_empty()));
+    }
+
+    #[test]
+    fn the_installed_exe_says_its_version_and_the_registry_is_the_fallback() {
+        // Arrange
+        let root = PathBuf::from(r"C:\SL");
+        let says = |_: &Path| Some("3.3.1".to_string());
+        let silent = |_: &Path| None;
+
+        // Act
+        let from_exe = installed_version(&root, "3.0.0", &says);
+        let from_registry = installed_version(&root, "3.0.0", &silent);
+        let unknown = installed_version(&root, "", &silent);
+
+        // Assert
+        assert_eq!((from_exe.as_str(), from_registry.as_str(), unknown.as_str()), ("3.3.1", "3.0.0", ""));
+    }
+
+    #[test]
+    fn a_version_line_is_the_first_line_of_the_output() {
+        assert_eq!(first_line(b"3.3.0\r\nmore\r\n"), Some("3.3.0".to_string()));
+        assert_eq!(first_line(b"  \r\n"), None);
+        assert_eq!(first_line(b""), None);
+    }
+
+    #[test]
+    fn a_tray_or_follow_start_without_a_root_opens_no_window() {
+        // Arrange
+        let plain = parse_ui_args(&args(&[])).unwrap();
+        let tray = parse_ui_args(&args(&["--tray"])).unwrap();
+        let follow = parse_ui_args(&args(&["--follow", "3.3.0"])).unwrap();
+
+        // Act
+        let quiet = (opens_no_window_without_a_root(&plain), opens_no_window_without_a_root(&tray), opens_no_window_without_a_root(&follow));
+
+        // Assert
+        assert_eq!(quiet, (false, true, true));
     }
 }

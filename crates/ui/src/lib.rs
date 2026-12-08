@@ -10,6 +10,7 @@ pub mod app;
 pub mod cache;
 pub mod dashboard;
 pub mod follow;
+pub mod install_window;
 pub mod instance;
 pub mod logic;
 pub mod logs;
@@ -31,6 +32,8 @@ pub mod webhooks;
 pub mod widgets;
 pub mod window_state;
 pub mod wizard;
+
+pub use install_window::{InstallerOptions, run as run_installer};
 
 use std::{
     path::{Path, PathBuf},
