@@ -733,7 +733,7 @@ async fn a_landing_with_a_staged_part_missing_leaves_the_stream_alone() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_landing_whose_undo_fails_keeps_its_record_and_lands_nothing_until_a_start_puts_the_files_back() {
+async fn a_landing_whose_undo_fails_marks_its_record_and_exits_for_a_start_that_puts_the_files_back() {
     // Arrange: the new deno into place is refused (rename 4), and so is the undo of deno's `.old` (rename 5)
     let mut r = part_landing_rig().await;
     r.deps.fs = FailingFs::at(&[4, 5]);
@@ -743,23 +743,27 @@ async fn a_landing_whose_undo_fails_keeps_its_record_and_lands_nothing_until_a_s
     r.settle().await;
     let kept = LandedRecord::read(&r.layout.landed);
     let deno_missing = !deno.exists();
-    let shutdowns = r.sup.shutdowns.load(Ordering::SeqCst);
-    let landed_again = land(&r.deps).await;
+    let spawned = r.spawns.all().len();
     let staged_again = r.deps.updater.stage().await;
-    let shutdowns_after = r.sup.shutdowns.load(Ordering::SeqCst);
+    let criticals_at_landing = criticals(&r);
     r.deps.fs = Arc::new(RealFs);
     let next_start = confirm_or_roll_back(&r.deps, kept.clone().unwrap(), CONFIRM_WITHIN).await;
-    // Assert: the failure names what stayed out of place, and the record stays marked
-    let reason = result.unwrap_err();
-    let deno_old = Path::new("yt-dlp").join("deno.exe.old").display().to_string();
-    assert!(reason.contains(&format!("{deno_old} could not be renamed back either (")), "{reason}");
+    // Assert: `Ok`, so the caller exits 75; the record is marked and nothing started on the mixed files
+    assert_eq!(result, Ok(()));
     assert_eq!(kept, Some(LandedRecord { undo_failed: true, ..part_record(true, false) }));
     assert!(deno_missing, "deno was left between its two renames");
-    // Assert: nothing landed or staged while the record stood
-    assert_eq!(landed_again, Err(OUT_OF_PLACE.to_string()));
+    assert_eq!(spawned, 0, "no supervisor started on the mixed files");
+    assert!(r.deps.landing_in_progress(), "the read-back and the playlist fetches stay held until the exit");
     assert_eq!(staged_again, Err(OUT_OF_PLACE.to_string()));
-    assert_eq!(shutdowns_after, shutdowns, "the second landing stopped nothing");
-    // Assert: the next start put the files back and dropped the record
+    assert_eq!(r.deps.updater.status().status, UpdateStatus::Error);
+    // Assert: one critical, also on the timeline, names what stayed out of place
+    let deno_old = Path::new("yt-dlp").join("deno.exe.old").display().to_string();
+    assert_eq!(criticals_at_landing.len(), 1, "{criticals_at_landing:?}");
+    let said = &criticals_at_landing[0];
+    assert!(said.contains(&format!("{deno_old} could not be renamed back either (")), "{said}");
+    assert!(said.ends_with(" StreamLoop restarts to put the old files back."), "{said}");
+    assert!(r.timeline().contains(said), "{:?}", r.timeline());
+    // Assert: the next start put the files back and dropped the record, with no second critical
     assert_eq!(next_start, Confirmation::Confirmed);
     for rel in PARTS {
         let live = r.layout.part(rel);
@@ -768,6 +772,12 @@ async fn a_landing_whose_undo_fails_keeps_its_record_and_lands_nothing_until_a_s
     }
     assert_eq!(r.read(&r.layout.exe), OLD_EXE);
     assert!(!r.layout.landed.exists());
+    assert_eq!(criticals(&r), criticals_at_landing);
+}
+
+/// The criticals sent so far, without their `critical: ` prefix.
+fn criticals(r: &Rig) -> Vec<String> {
+    r.posts.all().into_iter().filter_map(|p| p.strip_prefix("critical: ").map(str::to_string)).collect()
 }
 
 #[cfg(windows)]
@@ -1301,17 +1311,25 @@ async fn a_failed_put_back_keeps_the_record_and_a_later_start_finishes_it() {
     let kept = LandedRecord::read(&r.layout.landed);
     let (ffmpeg_live, ffmpeg_old) = (r.read(&ffmpeg), r.read(&Layout::old_of(&ffmpeg)));
     let landed_meanwhile = land(&r.deps).await;
+    r.deps.fs = FailingFs::at(&[1]);
+    let again = confirm_or_roll_back(&r.deps, kept.clone().unwrap(), CONFIRM_WITHIN).await;
+    let (sent_by_two_starts, lines_after_two_starts) = (criticals(&r), r.timeline());
     r.deps.fs = Arc::new(RealFs);
-    let later = confirm_or_roll_back(&r.deps, kept.clone().unwrap(), CONFIRM_WITHIN).await;
+    let later = confirm_or_roll_back(&r.deps, LandedRecord::read(&r.layout.landed).unwrap(), CONFIRM_WITHIN).await;
     // Assert: the first start kept the record, marked, and left ffmpeg's old copy where it was
     assert_eq!(first, Confirmation::Confirmed);
     assert_eq!(kept, Some(LandedRecord { undo_failed: true, ..part_record(true, false) }));
     assert_eq!((ffmpeg_live, ffmpeg_old), (new_part(PARTS[0]), old_part(PARTS[0])));
     assert_eq!(landed_meanwhile, Err(OUT_OF_PLACE.to_string()));
-    let shown = Path::new("ffmpeg").join("ffmpeg.exe").display().to_string();
-    let said = format!("Files from the update to 3.1.1 could not be put back: {shown} could not be renamed to {shown}.bad (");
-    assert!(r.timeline().iter().any(|t| t.starts_with(&said) && t.ends_with(" Restart StreamLoop to try again.")), "{:?}", r.timeline());
     assert_eq!(r.update_state()["result"].as_str(), Some("failed"), "the cut-off landing's progress ended");
+    // Assert: each failing start put its line on the timeline, and only the first sent the critical
+    assert_eq!(again, Confirmation::Confirmed);
+    let shown = Path::new("ffmpeg").join("ffmpeg.exe").display().to_string();
+    let said = format!("StreamLoop could not undo the update to 3.1.1: {shown} could not be renamed to {shown}.bad (");
+    let is_said = |t: &String| t.starts_with(&said) && t.ends_with(" Restart StreamLoop to try again.");
+    assert_eq!(lines_after_two_starts.iter().filter(|t| is_said(t)).count(), 2, "{lines_after_two_starts:?}");
+    assert_eq!(sent_by_two_starts.len(), 1, "{sent_by_two_starts:?}");
+    assert!(is_said(&sent_by_two_starts[0]), "{sent_by_two_starts:?}");
     // Assert: the later start finished the put-back
     assert_eq!(later, Confirmation::Confirmed);
     assert_eq!(r.read(&ffmpeg), old_part(PARTS[0]));
@@ -1398,6 +1416,24 @@ async fn a_new_landing_stops_the_tries_at_the_last_updates_old_files() {
     // Assert
     assert_eq!(outcome, Confirmation::Confirmed);
     assert!(old_ffmpeg.exists(), "no try after the landing began");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_tries_at_the_old_files_stop_once_a_landing_record_is_written() {
+    // Arrange: ffmpeg.exe.old is held at the confirmation
+    let mut r = confirming_parts_rig(part_record(true, false));
+    r.sup.answer(Some(status(NEW, true)));
+    let old_ffmpeg = Layout::old_of(&r.layout.part(PARTS[0]));
+    let fs = Arc::new(HoldingFs { held: old_ffmpeg.clone(), holding: AtomicBool::new(true) });
+    r.deps.fs = fs.clone();
+    let outcome = confirm_or_roll_back(&r.deps, part_record(true, false), CONFIRM_WITHIN).await;
+    // Act: `_update\landed` is written again, by a landing this gate does not see, then the file is let go
+    put(&r.layout.landed, b"{}");
+    fs.holding.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    // Assert
+    assert_eq!(outcome, Confirmation::Confirmed);
+    assert!(old_ffmpeg.exists(), "no try while a landing record is there");
 }
 
 #[tokio::test(start_paused = true)]

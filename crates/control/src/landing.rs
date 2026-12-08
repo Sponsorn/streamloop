@@ -363,7 +363,8 @@ impl Drop for Running<'_> {
 }
 
 /// Steps 1 to 4 of the spec's landing, staging first when nothing is staged (Update Now). A second
-/// call while one runs waits for it and returns its result. On `Ok` the caller exits 75.
+/// call while one runs waits for it and returns its result. On `Ok` the caller exits 75, also after a swap whose
+/// undo failed, so the start after it puts the old files back.
 pub async fn land(deps: &LandingDeps) -> Result<(), String> {
     let joined = {
         let mut current = deps.gate.0.current.lock().unwrap_or_else(|e| e.into_inner());
@@ -474,10 +475,10 @@ fn spawn_swap(fs: Arc<dyn Fs>, layout: Layout, parts: Vec<String>, swap: Arc<Swa
     })
 }
 
-/// For a landing dropped before it saw its swap end. A swap that went through leaves the record and the `.old`
-/// files for the next start to confirm or roll back, and this returns true. A swap that failed has put the parts
-/// back itself; this puts a cut-off exe back, removes the record, and returns false. One whose undo failed keeps
-/// the record, marked for the next start's put-back.
+/// For a landing dropped before it saw its swap end, and true when the next start takes over. A swap that went
+/// through leaves the record and the `.old` files for it to confirm or roll back. One whose undo failed leaves the
+/// record marked and its progress `running`, for the next start's put-back to finish and report. A swap that failed
+/// has put the parts back itself; this puts a cut-off exe back, removes the record, and returns false.
 fn undo_cut_off(fs: &dyn Fs, layout: &Layout, swap: &SwapState, limit: Duration) -> bool {
     let phase = swap.settle(limit);
     if phase == SwapPhase::Swapped {
@@ -485,12 +486,15 @@ fn undo_cut_off(fs: &dyn Fs, layout: &Layout, swap: &SwapState, limit: Duration)
     }
     update_files::restore_cut_off_exe(fs, layout);
     match LandedRecord::read(&layout.landed) {
-        Some(record) if phase == SwapPhase::NotUndone => mark_undo_failed(layout, &record),
+        Some(record) if phase == SwapPhase::NotUndone => {
+            mark_undo_failed(layout, &record);
+            true
+        }
         _ => {
             let _ = std::fs::remove_file(&layout.landed);
+            false
         }
     }
-    false
 }
 
 /// Keeps `_update\landed` marked `undo_failed`, so each start tries the put-back again and nothing is staged or
@@ -499,6 +503,19 @@ fn mark_undo_failed(layout: &Layout, record: &LandedRecord) {
     let marked = LandedRecord { undo_failed: true, ..record.clone() };
     if let Err(e) = marked.write(&layout.landed) {
         tracing::error!(error = %e, "Could not mark _update\\landed");
+    }
+    remove_old_exe_beside_a_marked_record(layout);
+}
+
+/// A marked record's landing never swapped `streamloop.exe`, so a `streamloop.exe.old` beside it is stale, and
+/// `START.bat`'s rollback after a crash would put that older exe back. Blocking file work.
+fn remove_old_exe_beside_a_marked_record(layout: &Layout) {
+    if !layout.exe.is_file() || !layout.exe_old.exists() || !update_files::undo_pending(layout) {
+        return;
+    }
+    match remove_if_there(&layout.exe_old) {
+        Ok(()) => tracing::info!(path = %layout.exe_old.display(), "Removed a stale old exe beside a landing that is to be put back"),
+        Err(err) => tracing::warn!(path = %layout.exe_old.display(), %err, "Could not remove a stale old exe beside a landing that is to be put back"),
     }
 }
 
@@ -584,8 +601,15 @@ impl<'a> Landing<'a> {
 
         self.step(UpdateStep::Swap);
         let record = LandedRecord { from, to, on_air, held: self.held, parts, ..Default::default() };
-        if let Err(reason) = self.swap_in(&record).await {
-            return Err(self.fail_at_swap(reason).await);
+        match self.swap_in(&record).await {
+            Ok(()) => {}
+            Err(failed) if failed.undone => return Err(self.fail_at_swap(failed.reason).await),
+            Err(failed) => {
+                // Files of both versions are in place: `Ok` makes the caller exit 75, and the start after it puts the
+                // old files back before it launches anything.
+                self.fail_with_files_out_of_place(failed.reason).await;
+                return Ok(());
+            }
         }
         self.swapped = true;
 
@@ -635,9 +659,10 @@ impl<'a> Landing<'a> {
     /// The record first, then the renames, the exe's last: Windows lets a running exe be renamed, not overwritten.
     /// When one fails the ones before it are undone and the record goes, so nothing is left to confirm; when an undo
     /// fails too, the record stays for the next start's put-back.
-    async fn swap_in(&mut self, record: &LandedRecord) -> Result<(), String> {
+    async fn swap_in(&mut self, record: &LandedRecord) -> Result<(), SwapError> {
         let layout = &self.deps.layout;
-        record.write(&layout.landed).map_err(|e| format!("_update\\landed could not be written ({e})."))?;
+        let unwritten = |e| SwapError { reason: format!("_update\\landed could not be written ({e})."), undone: true };
+        record.write(&layout.landed).map_err(unwritten)?;
         self.landed_written = true;
         let (swap_layout, parts) = (layout.clone(), record.parts.clone());
         let swapped = spawn_swap(self.deps.fs.clone(), swap_layout, parts, self.swap.clone()).await;
@@ -648,11 +673,10 @@ impl<'a> Landing<'a> {
                 tracing::error!(error = %e, "Could not remove _update\\landed after a landing that failed");
             }
         } else {
-            tracing::error!(reason = %failed.reason, "The landing could not undo its renames; the next start puts the files back");
             mark_undo_failed(layout, record);
         }
         self.landed_written = false;
-        Err(failed.reason)
+        Err(failed)
     }
 
     /// Nothing was stopped yet: the status says why, and the launcher carries on.
@@ -685,6 +709,26 @@ impl<'a> Landing<'a> {
             deps.launcher.launch_now();
         }
         reason
+    }
+
+    /// An undo rename failed too, and the record is marked. The launcher stays held, so no supervisor starts on the
+    /// mixed files before the caller's exit 75; the failure goes out as a critical.
+    async fn fail_with_files_out_of_place(&mut self, reason: String) {
+        let deps = self.deps;
+        tracing::error!(%reason, "The update could not be landed or undone; restarting to put the old files back");
+        deps.updater.landing_failed(&reason);
+        let text = match self.progress.as_mut() {
+            Some(p) => {
+                p.finish(UpdateStep::Swap, UpdateResult::Failed, Some(reason.clone()));
+                failure_text(&p.state)
+            }
+            None => reason,
+        };
+        let text = format!("{text} StreamLoop restarts to put the old files back.");
+        deps.timeline.add(&text);
+        deps.notifier.notify_critical(&text).await;
+        deps.notifier.flush().await;
+        deps.timeline.flush().await;
     }
 }
 
@@ -912,13 +956,13 @@ fn remove_old_files(deps: &LandingDeps, record: &LandedRecord) {
         return;
     }
     tracing::info!(files = ?held, "Files the update replaced are still in use; trying again every 5 s for 2 minutes");
-    let (fs, gate) = (deps.fs.clone(), deps.gate.clone());
+    let (fs, gate, landed) = (deps.fs.clone(), deps.gate.clone(), deps.layout.landed.clone());
     tokio::spawn(async move {
         let until = Instant::now() + OLD_FILE_TRIES_FOR;
         loop {
             tokio::time::sleep(OLD_FILE_RETRY).await;
             // A new landing renames its live files to `.old`, and a try from here on could remove one of those.
-            if gate.landing_in_progress() {
+            if gate.landing_in_progress() || landed.exists() {
                 tracing::info!(files = ?held, "An update is landing; leaving the files the last one replaced");
                 return;
             }
@@ -942,12 +986,14 @@ fn remove_old_files(deps: &LandingDeps, record: &LandedRecord) {
     });
 }
 
-/// At every start: the stale `.old` files (see `remove_stale_old`) and the `.bad` files a rollback set aside, for the
+/// At every start: the stale `.old` files (see `remove_stale_old` and `remove_old_exe_beside_a_marked_record`) and
+/// the `.bad` files a rollback set aside, for the
 /// saved manifest's parts and the rolled-back update's, which may name a part new in it. A part `_update\landed`
 /// names keeps its `.bad`, which a put-back still to finish may need. Blocking file work.
 pub(crate) fn remove_stale_update_files(layout: &Layout) {
     let saved: Vec<String> = parts::saved_manifest(layout).map(|m| m.parts.into_iter().map(|p| p.path).collect()).unwrap_or_default();
     remove_stale_old(layout, &layout.exe);
+    remove_old_exe_beside_a_marked_record(layout);
     for rel in &saved {
         remove_stale_old(layout, &layout.part(rel));
     }
@@ -1037,17 +1083,24 @@ async fn swap_back(deps: &LandingDeps, record: &LandedRecord) -> Result<(), Stri
 }
 
 /// A put-back that failed keeps the record, marked, for the next start. A progress the cut-off landing left
-/// `running` is ended, or every changing route would answer 409 for it.
+/// `running` is ended, or every changing route would answer 409 for it. The critical goes out once per failure: a
+/// record already marked with no progress left running was reported by the start or the landing that marked it.
 async fn keep_for_put_back(deps: &LandingDeps, record: &LandedRecord, reason: &str) {
     tracing::error!(%reason, "A file the cut-off update had replaced could not be put back; keeping its record");
+    let ended_running = match Progress::resume(&deps.layout, deps.clock.as_ref(), &record.to) {
+        Some(mut p) => {
+            let step = p.state.step;
+            p.finish(step, UpdateResult::Failed, Some(RESTARTED.into()));
+            true
+        }
+        None => false,
+    };
     mark_undo_failed(&deps.layout, record);
-    if let Some(mut p) = Progress::resume(&deps.layout, deps.clock.as_ref(), &record.to) {
-        let step = p.state.step;
-        p.finish(step, UpdateResult::Failed, Some(RESTARTED.into()));
-    }
-    let text = format!("Files from the update to {} could not be put back: {reason} Restart StreamLoop to try again.", record.to);
+    let text = format!("StreamLoop could not undo the update to {}: {reason} Restart StreamLoop to try again.", record.to);
     deps.timeline.add(&text);
-    deps.notifier.send(&text, Level::Warn, None).await;
+    if !record.undo_failed || ended_running {
+        deps.notifier.notify_critical(&text).await;
+    }
 }
 
 async fn put_back_cut_off_parts(deps: &LandingDeps, record: &LandedRecord) -> Result<(), String> {
@@ -1184,7 +1237,7 @@ mod tests {
         let left_for_next_start = undo_cut_off(&RealFs, &layout, &swap, Duration::from_secs(10));
         // Assert
         assert!(!failed.unwrap_err().undone);
-        assert!(!left_for_next_start);
+        assert!(left_for_next_start, "the next start finishes the put-back and reports it");
         assert_eq!(LandedRecord::read(&layout.landed), Some(LandedRecord { undo_failed: true, ..record }));
         assert!(layout.exe.exists() && !layout.exe_old.exists(), "the cut-off exe was put back");
     }
@@ -1252,6 +1305,39 @@ mod tests {
         assert!(Layout::old_of(&ffmpeg).exists());
         assert!(Layout::bad_of(&ffmpeg).exists());
         assert!(!Layout::bad_of(&layout.part(&both[1])).exists());
+    }
+
+    #[test]
+    fn marking_a_record_removes_a_stale_old_exe_beside_it() {
+        // Arrange: an old exe that outlived an earlier update's tries
+        let (_dir, layout) = install_with(&["streamloop.exe", "streamloop.exe.old", "_update/staged.json"]);
+        let record = LandedRecord { to: "3.3.1".into(), ..Default::default() };
+
+        // Act
+        mark_undo_failed(&layout, &record);
+
+        // Assert
+        assert!(!layout.exe_old.exists());
+        assert!(layout.exe.exists());
+        assert!(update_files::undo_pending(&layout));
+    }
+
+    #[test]
+    fn a_start_removes_the_old_exe_beside_a_marked_record_only_while_the_exe_is_there() {
+        // Arrange: two installs with a marked record, one of them with its exe cut off
+        let (_a, whole) = install_with(&["streamloop.exe", "streamloop.exe.old", "_update/staged.json"]);
+        let (_b, cut_off) = install_with(&["streamloop.exe.old", "_update/staged.json"]);
+        let marked = LandedRecord { to: "3.3.1".into(), undo_failed: true, ..Default::default() };
+        marked.write(&whole.landed).unwrap();
+        marked.write(&cut_off.landed).unwrap();
+
+        // Act
+        remove_stale_update_files(&whole);
+        remove_stale_update_files(&cut_off);
+
+        // Assert
+        assert!(!whole.exe_old.exists());
+        assert!(cut_off.exe_old.exists(), "the only copy of the exe stays");
     }
 
     #[test]
