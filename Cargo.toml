@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["supervisor", "crates/common", "crates/control", "crates/ui", "crates/streamloop"]
-exclude = ["tokenserver", "vendor/tiny_http"]
+exclude = ["tokenserver", "vendor/tiny_http", "spikes/r5-keeper"]
 
 [workspace.package]
 version = "3.2.2"
