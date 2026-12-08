@@ -1,0 +1,491 @@
+//! The file swap of an update and its undo: the staged parts and then the exe move in by renames, the previous
+//! files stay as `.old` until the update is confirmed, and a rollback puts them back. The control process and the
+//! keeper both run it.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::paths::Layout;
+
+const RENAME_RETRIES: u32 = 3;
+const RENAME_PAUSE: Duration = Duration::from_millis(200);
+
+/// `_update\landed`, and `data\update-rolled-back` after a rollback, where `to` names the version that failed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LandedRecord {
+    pub from: String,
+    pub to: String,
+    /// Whether the encoder was live when the landing began.
+    pub on_air: bool,
+    /// Stopped from the dashboard or waiting for Start before the landing: nothing is launched, and
+    /// the check confirms the update instead of a supervisor answer.
+    #[serde(default)]
+    pub held: bool,
+    /// A rollback that could not put the old exe back, reported once; later starts keep this exe.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rollback_failed: bool,
+    /// The parts this landing replaced, by path below the root with `/` between names. A 3.2.x reader ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<String>,
+}
+
+impl LandedRecord {
+    /// `None` when the file is missing or holds no record.
+    pub fn read(path: &Path) -> Option<LandedRecord> {
+        let text = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+    }
+
+    pub fn write(&self, path: &Path) -> io::Result<()> {
+        std::fs::write(path, serde_json::to_string(self).map_err(io::Error::other)?)
+    }
+}
+
+/// The file operations of a swap, so tests can answer instead of the disk.
+pub trait Fs: Send + Sync {
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    fn exists(&self, p: &Path) -> bool;
+    fn remove(&self, p: &Path) -> io::Result<()>;
+}
+
+pub struct RealFs;
+
+impl Fs for RealFs {
+    /// An antivirus scan or an indexer can hold a file for a moment: three more tries, 200 ms apart.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let mut retry = 0;
+        loop {
+            match std::fs::rename(from, to) {
+                Err(e) if retry < RENAME_RETRIES && held_open(&e) => {
+                    retry += 1;
+                    std::thread::sleep(RENAME_PAUSE);
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn exists(&self, p: &Path) -> bool {
+        p.exists()
+    }
+
+    fn remove(&self, p: &Path) -> io::Result<()> {
+        std::fs::remove_file(p)
+    }
+}
+
+/// Access denied, a sharing violation or a lock violation.
+fn held_open(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// The renames made so far, so a failure can undo them newest first.
+struct Journal<'a> {
+    fs: &'a dyn Fs,
+    layout: &'a Layout,
+    made: Vec<(PathBuf, PathBuf)>,
+}
+
+impl<'a> Journal<'a> {
+    fn new(fs: &'a dyn Fs, layout: &'a Layout) -> Self {
+        Journal { fs, layout, made: Vec::new() }
+    }
+
+    fn shown(&self, p: &Path) -> String {
+        p.strip_prefix(&self.layout.root).unwrap_or(p).display().to_string()
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        self.fs.rename(from, to)?;
+        self.made.push((from.to_path_buf(), to.to_path_buf()));
+        Ok(())
+    }
+
+    /// Undoes every rename made, newest first, and names each one that could not be undone.
+    fn fail(&mut self, reason: String) -> String {
+        let mut left = String::new();
+        while let Some((from, to)) = self.made.pop() {
+            if let Err(e) = self.fs.rename(&to, &from) {
+                left.push_str(&format!(" {} could not be renamed back either ({e}).", self.shown(&to)));
+            }
+        }
+        reason + &left
+    }
+
+    fn could_not_rename(&mut self, from: &Path, to: &Path, e: &io::Error) -> String {
+        let reason = format!("{} could not be renamed to {} ({e}).", self.shown(from), self.shown(to));
+        self.fail(reason)
+    }
+}
+
+/// What a landing replaces, with whether the file must be there: each part, then the exe. A part that is new
+/// in a release has no live file yet.
+fn items(layout: &Layout, parts: &[String]) -> Vec<(PathBuf, bool)> {
+    parts.iter().map(|rel| (layout.part(rel), false)).chain(std::iter::once((layout.exe.clone(), true))).collect()
+}
+
+/// For each part, the live file to `.old` and the staged one in; then the exe the same way, last. A failure
+/// undoes every rename already made, so the old files run, and returns the reason.
+pub fn swap_in(fs: &dyn Fs, layout: &Layout, parts: &[String]) -> Result<(), String> {
+    let mut journal = Journal::new(fs, layout);
+    let staged = parts.iter().map(|rel| layout.staged_part(rel)).chain(std::iter::once(layout.staged_exe.clone()));
+    for ((live, always), staged) in items(layout, parts).into_iter().zip(staged) {
+        if always || fs.exists(&live) {
+            let old = Layout::old_of(&live);
+            if let Err(e) = journal.rename(&live, &old) {
+                return Err(journal.could_not_rename(&live, &old, &e));
+            }
+        }
+        if let Err(e) = journal.rename(&staged, &live) {
+            let reason = format!("The new {} could not be moved into place ({e}).", journal.shown(&live));
+            return Err(journal.fail(reason));
+        }
+    }
+    Ok(())
+}
+
+/// For each part in the record, then the exe: the new file to `.bad` and `.old` back to live. A part that
+/// had no old file gets only the `.bad`. A failure undoes every rename already made.
+pub fn swap_back(fs: &dyn Fs, layout: &Layout, record: &LandedRecord) -> Result<(), String> {
+    let mut journal = Journal::new(fs, layout);
+    for (live, always) in items(layout, &record.parts) {
+        if !always && !fs.exists(&live) {
+            continue;
+        }
+        let bad = Layout::bad_of(&live);
+        if let Err(e) = journal.rename(&live, &bad) {
+            return Err(journal.could_not_rename(&live, &bad, &e));
+        }
+        let old = Layout::old_of(&live);
+        if always || fs.exists(&old) {
+            if let Err(e) = journal.rename(&old, &live) {
+                return Err(journal.could_not_rename(&old, &live, &e));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A file that is not there counts as removed.
+fn removed(fs: &dyn Fs, p: &Path) -> bool {
+    match fs.remove(p) {
+        Ok(()) => true,
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// Removes the `.old` of the exe and of each part in the record; returns the ones that are still there.
+pub fn remove_old_files(fs: &dyn Fs, layout: &Layout, record: &LandedRecord) -> Vec<PathBuf> {
+    items(layout, &record.parts).into_iter().map(|(live, _)| Layout::old_of(&live)).filter(|old| !removed(fs, old)).collect()
+}
+
+/// Removes the exe's `.bad` and the `.bad` of each named part; one that cannot go stays.
+pub fn remove_bad_files(fs: &dyn Fs, layout: &Layout, part_paths: &[String]) {
+    for (live, _) in items(layout, part_paths) {
+        removed(fs, &Layout::bad_of(&live));
+    }
+}
+
+/// An update cut off between its two renames leaves only `streamloop.exe.old`: puts it back.
+/// True when it did.
+pub fn restore_cut_off_exe(fs: &dyn Fs, layout: &Layout) -> bool {
+    !fs.exists(&layout.exe) && fs.exists(&layout.exe_old) && fs.rename(&layout.exe_old, &layout.exe).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+
+    /// Files with their contents, a log of every rename attempted, and an optional attempt that fails (1-based).
+    struct FakeFs {
+        files: Mutex<HashMap<PathBuf, String>>,
+        calls: Mutex<Vec<(PathBuf, PathBuf)>>,
+        fail_call: Option<usize>,
+    }
+
+    impl FakeFs {
+        fn new(files: &[(PathBuf, &str)], fail_call: Option<usize>) -> Self {
+            FakeFs { files: Mutex::new(files.iter().map(|(p, c)| (p.clone(), c.to_string())).collect()), calls: Mutex::new(Vec::new()), fail_call }
+        }
+
+        fn content(&self, p: &Path) -> Option<String> {
+            self.files.lock().unwrap().get(p).cloned()
+        }
+
+        fn names(&self) -> HashSet<PathBuf> {
+            self.files.lock().unwrap().keys().cloned().collect()
+        }
+
+        fn renames(&self) -> Vec<(PathBuf, PathBuf)> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        /// The same files, with the rename attempts counted afresh and the given one failing.
+        fn copy_failing_at(&self, call: usize) -> FakeFs {
+            FakeFs { files: Mutex::new(self.files.lock().unwrap().clone()), calls: Mutex::new(Vec::new()), fail_call: Some(call) }
+        }
+    }
+
+    impl Fs for FakeFs {
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((from.to_path_buf(), to.to_path_buf()));
+            if Some(calls.len()) == self.fail_call {
+                return Err(io::Error::from_raw_os_error(5));
+            }
+            let mut files = self.files.lock().unwrap();
+            let content = files.remove(from).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            files.insert(to.to_path_buf(), content);
+            Ok(())
+        }
+
+        fn exists(&self, p: &Path) -> bool {
+            self.files.lock().unwrap().contains_key(p)
+        }
+
+        fn remove(&self, p: &Path) -> io::Result<()> {
+            self.files.lock().unwrap().remove(p).map(|_| ()).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        }
+    }
+
+    fn layout() -> Layout {
+        Layout::new(Path::new("R:/sl"))
+    }
+
+    const PARTS: [&str; 2] = ["ffmpeg/ffmpeg.exe", "yt-dlp/deno.exe"];
+
+    fn parts() -> Vec<String> {
+        PARTS.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// Two live parts and the exe, each with its staged replacement.
+    fn staged_install(l: &Layout) -> Vec<(PathBuf, &'static str)> {
+        let mut files = vec![(l.exe.clone(), "old exe"), (l.staged_exe.clone(), "new exe")];
+        for rel in PARTS {
+            files.push((l.part(rel), "old part"));
+            files.push((l.staged_part(rel), "new part"));
+        }
+        files
+    }
+
+    fn record() -> LandedRecord {
+        LandedRecord { from: "3.3.0".into(), to: "3.3.1".into(), on_air: true, held: false, rollback_failed: false, parts: parts() }
+    }
+
+    fn names_of(files: &[(PathBuf, &str)]) -> HashSet<PathBuf> {
+        files.iter().map(|(p, _)| p.clone()).collect()
+    }
+
+    #[test]
+    fn swap_in_renames_each_part_then_the_exe_last() {
+        // Arrange
+        let l = layout();
+        let fs = FakeFs::new(&staged_install(&l), None);
+        // Act
+        let result = swap_in(&fs, &l, &parts());
+        // Assert
+        assert_eq!(result, Ok(()));
+        let (ff, deno) = (l.part(PARTS[0]), l.part(PARTS[1]));
+        let expected = vec![
+            (ff.clone(), Layout::old_of(&ff)),
+            (l.staged_part(PARTS[0]), ff.clone()),
+            (deno.clone(), Layout::old_of(&deno)),
+            (l.staged_part(PARTS[1]), deno.clone()),
+            (l.exe.clone(), l.exe_old.clone()),
+            (l.staged_exe.clone(), l.exe.clone()),
+        ];
+        assert_eq!(fs.renames(), expected);
+        assert_eq!(fs.content(&l.exe).as_deref(), Some("new exe"));
+        assert_eq!(fs.content(&l.exe_old).as_deref(), Some("old exe"));
+    }
+
+    #[test]
+    fn with_no_parts_swap_in_does_the_two_exe_renames_of_a_plain_landing() {
+        // Arrange
+        let l = layout();
+        let fs = FakeFs::new(&staged_install(&l), None);
+        // Act
+        swap_in(&fs, &l, &[]).unwrap();
+        // Assert
+        assert_eq!(fs.renames(), vec![(l.exe.clone(), l.exe_old.clone()), (l.staged_exe.clone(), l.exe.clone())]);
+    }
+
+    #[test]
+    fn a_failed_rename_in_the_middle_undoes_every_rename_before_it() {
+        // Arrange: the third rename, the second part's `.old`, is refused
+        let l = layout();
+        let before = staged_install(&l);
+        let fs = FakeFs::new(&before, Some(3));
+        // Act
+        let result = swap_in(&fs, &l, &parts());
+        // Assert
+        let reason = result.unwrap_err();
+        assert!(reason.starts_with("yt-dlp\\deno.exe could not be renamed to yt-dlp\\deno.exe.old ("), "{reason}");
+        assert_eq!(fs.names(), names_of(&before));
+        assert_eq!(fs.content(&l.part(PARTS[0])).as_deref(), Some("old part"));
+        assert_eq!(fs.content(&l.staged_part(PARTS[0])).as_deref(), Some("new part"));
+        assert!(!fs.exists(&Layout::old_of(&l.part(PARTS[0]))));
+    }
+
+    #[test]
+    fn a_failure_moving_the_new_exe_in_puts_the_parts_and_the_old_exe_back() {
+        // Arrange: the sixth rename, the staged exe into place, is refused
+        let l = layout();
+        let before = staged_install(&l);
+        let fs = FakeFs::new(&before, Some(6));
+        // Act
+        let reason = swap_in(&fs, &l, &parts()).unwrap_err();
+        // Assert
+        assert!(reason.starts_with("The new streamloop.exe could not be moved into place ("), "{reason}");
+        assert_eq!(fs.names(), names_of(&before));
+        assert_eq!(fs.content(&l.exe).as_deref(), Some("old exe"));
+        assert_eq!(fs.content(&l.part(PARTS[1])).as_deref(), Some("old part"));
+    }
+
+    #[test]
+    fn swap_back_puts_every_old_file_back_and_keeps_the_new_ones_as_bad() {
+        // Arrange
+        let l = layout();
+        let fs = FakeFs::new(&staged_install(&l), None);
+        swap_in(&fs, &l, &parts()).unwrap();
+        // Act
+        let result = swap_back(&fs, &l, &record());
+        // Assert
+        assert_eq!(result, Ok(()));
+        for (live, old_content, new_content) in [(l.exe.clone(), "old exe", "new exe"), (l.part(PARTS[0]), "old part", "new part"), (l.part(PARTS[1]), "old part", "new part")] {
+            assert_eq!(fs.content(&live).as_deref(), Some(old_content));
+            assert_eq!(fs.content(&Layout::bad_of(&live)).as_deref(), Some(new_content));
+            assert!(!fs.exists(&Layout::old_of(&live)));
+        }
+    }
+
+    #[test]
+    fn a_failed_swap_back_undoes_what_it_renamed() {
+        // Arrange: landed, then the fifth rename of the rollback (the exe to `.bad`) is refused
+        let l = layout();
+        let landing = FakeFs::new(&staged_install(&l), None);
+        swap_in(&landing, &l, &parts()).unwrap();
+        let landed = landing.names();
+        let fs = landing.copy_failing_at(5);
+        // Act
+        let reason = swap_back(&fs, &l, &record()).unwrap_err();
+        // Assert
+        assert!(reason.starts_with("streamloop.exe could not be renamed to streamloop.exe.bad ("), "{reason}");
+        assert_eq!(fs.names(), landed);
+        assert_eq!(fs.content(&l.part(PARTS[0])).as_deref(), Some("new part"));
+        assert_eq!(fs.content(&l.exe).as_deref(), Some("new exe"));
+    }
+
+    #[test]
+    fn a_part_that_is_new_in_this_release_is_moved_in_and_on_rollback_only_set_aside() {
+        // Arrange: no live file for the part
+        let l = layout();
+        let live = l.part(PARTS[0]);
+        let fs = FakeFs::new(&[(l.exe.clone(), "old exe"), (l.staged_exe.clone(), "new exe"), (l.staged_part(PARTS[0]), "new part")], None);
+        let record = LandedRecord { parts: vec![PARTS[0].into()], ..record() };
+        // Act
+        swap_in(&fs, &l, &record.parts).unwrap();
+        // Assert: one rename for the part, no `.old`
+        assert_eq!(fs.renames()[0], (l.staged_part(PARTS[0]), live.clone()));
+        assert_eq!(fs.renames().len(), 3);
+        assert!(!fs.exists(&Layout::old_of(&live)));
+        // Act again
+        swap_back(&fs, &l, &record).unwrap();
+        // Assert: the new file is `.bad` and nothing took its place
+        assert!(!fs.exists(&live));
+        assert_eq!(fs.content(&Layout::bad_of(&live)).as_deref(), Some("new part"));
+        assert_eq!(fs.content(&l.exe).as_deref(), Some("old exe"));
+    }
+
+    #[test]
+    fn a_record_without_parts_reads_from_a_3_2_landed_file() {
+        // Arrange: what 3.2.2 writes
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("landed");
+        let written = r#"{"from":"3.2.1","to":"3.2.2","onAir":true,"held":false}"#;
+        std::fs::write(&path, written).unwrap();
+        // Act
+        let read = LandedRecord::read(&path).unwrap();
+        read.write(&path).unwrap();
+        // Assert
+        assert_eq!(read, LandedRecord { from: "3.2.1".into(), to: "3.2.2".into(), on_air: true, ..Default::default() });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+    }
+
+    #[test]
+    fn a_record_with_parts_names_them_in_camel_case() {
+        // Arrange
+        let record = record();
+        // Act
+        let json = serde_json::to_string(&record).unwrap();
+        // Assert
+        assert!(json.contains(r#""onAir":true"#) && json.contains(r#""parts":["ffmpeg/ffmpeg.exe","yt-dlp/deno.exe"]"#), "{json}");
+        assert_eq!(serde_json::from_str::<LandedRecord>(&json).unwrap(), record);
+    }
+
+    #[test]
+    fn restore_cut_off_exe_renames_old_back_only_when_the_exe_is_missing() {
+        // Arrange
+        let l = layout();
+        let cut_off = FakeFs::new(&[(l.exe_old.clone(), "old exe")], None);
+        let whole = FakeFs::new(&[(l.exe.clone(), "exe"), (l.exe_old.clone(), "old exe")], None);
+        // Act
+        let restored = restore_cut_off_exe(&cut_off, &l);
+        let left_alone = restore_cut_off_exe(&whole, &l);
+        // Assert
+        assert!(restored);
+        assert_eq!(cut_off.content(&l.exe).as_deref(), Some("old exe"));
+        assert!(!left_alone);
+        assert!(whole.renames().is_empty());
+    }
+
+    /// Refuses to remove one path, as an antivirus scan holding it would.
+    struct Holding(FakeFs, PathBuf);
+
+    impl Fs for Holding {
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.0.rename(from, to)
+        }
+
+        fn exists(&self, p: &Path) -> bool {
+            self.0.exists(p)
+        }
+
+        fn remove(&self, p: &Path) -> io::Result<()> {
+            if p == self.1 { Err(io::Error::from_raw_os_error(32)) } else { self.0.remove(p) }
+        }
+    }
+
+    #[test]
+    fn remove_old_files_returns_the_ones_still_held() {
+        // Arrange
+        let l = layout();
+        let held = Layout::old_of(&l.part(PARTS[0]));
+        let fs = Holding(FakeFs::new(&[(l.exe_old.clone(), "o"), (held.clone(), "o")], None), held.clone());
+        // Act
+        let still = remove_old_files(&fs, &l, &record());
+        // Assert
+        assert_eq!(still, vec![held]);
+        assert!(!fs.exists(&l.exe_old));
+    }
+
+    #[test]
+    fn remove_bad_files_removes_the_exes_and_each_named_parts_bad_file() {
+        // Arrange
+        let l = layout();
+        let bad_part = Layout::bad_of(&l.part(PARTS[0]));
+        let fs = FakeFs::new(&[(l.exe_bad.clone(), "b"), (bad_part.clone(), "b"), (l.exe.clone(), "keep")], None);
+        // Act
+        remove_bad_files(&fs, &l, &[PARTS[0].to_string()]);
+        // Assert
+        assert!(!fs.exists(&l.exe_bad));
+        assert!(!fs.exists(&bad_part));
+        assert!(fs.exists(&l.exe));
+    }
+}

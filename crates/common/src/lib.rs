@@ -9,5 +9,6 @@ pub mod playlist;
 pub mod procs;
 pub mod secret;
 pub mod time;
+pub mod update_files;
 pub mod version;
 pub mod ytdlp_temp;

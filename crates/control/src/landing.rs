@@ -13,6 +13,8 @@ use serde_json::Value;
 use streamloop_common::api::SupervisorStatus;
 use streamloop_common::paths::Layout;
 use streamloop_common::time::iso;
+pub use streamloop_common::update_files::LandedRecord;
+use streamloop_common::update_files::{self, Fs, RealFs};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -50,8 +52,6 @@ const PERCENT_POLL: Duration = Duration::from_secs(1);
 const OLD_EXE_RETRY: Duration = Duration::from_secs(5);
 /// for this long.
 const OLD_EXE_TRIES_FOR: Duration = Duration::from_secs(120);
-const RENAME_RETRIES: u32 = 3;
-const RENAME_PAUSE: Duration = Duration::from_millis(200);
 const CHECK_PREFIX: &str = "streamloop-supervisor check:";
 /// Master's text for an update that a restart cut off.
 const RESTARTED: &str = "StreamLoop was restarted during the update.";
@@ -61,35 +61,6 @@ const CLOSED: &str = "StreamLoop was closed before the update could start.";
 
 pub type KillTree = Arc<dyn Fn(u32) + Send + Sync>;
 pub type PidOnPort = Arc<dyn Fn(u16) -> Option<u32> + Send + Sync>;
-
-/// `_update\landed`, and `data\update-rolled-back` after a rollback, where `to` names the version that failed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LandedRecord {
-    pub from: String,
-    pub to: String,
-    /// Whether the encoder was live when the landing began.
-    pub on_air: bool,
-    /// Stopped from the dashboard or waiting for Start before the landing: nothing is launched, and
-    /// the check confirms the update instead of a supervisor answer.
-    #[serde(default)]
-    pub held: bool,
-    /// A rollback that could not put the old exe back, reported once; later starts keep this exe.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub rollback_failed: bool,
-}
-
-impl LandedRecord {
-    /// `None` when the file is missing or holds no record.
-    pub fn read(path: &Path) -> Option<LandedRecord> {
-        let text = std::fs::read_to_string(path).ok()?;
-        serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
-    }
-
-    fn write(&self, path: &Path) -> io::Result<()> {
-        std::fs::write(path, serde_json::to_string(self).map_err(io::Error::other)?)
-    }
-}
 
 /// After `RolledBack` the caller exits 75.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,17 +229,7 @@ fn write_update_state(path: &Path, state: &UpdateState) -> io::Result<()> {
     }
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(state).map_err(io::Error::other)?)?;
-    let mut retry = 0;
-    loop {
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(e) if retry < RENAME_RETRIES && held_open(&e) => {
-                retry += 1;
-                std::thread::sleep(RENAME_PAUSE);
-            }
-            Err(e) => return Err(e),
-        }
-    }
+    RealFs.rename(&tmp, path)
 }
 
 /// Master's `failureText`: "The update to X failed at replacing files: reason. Still on Y."
@@ -277,24 +238,9 @@ fn failure_text(s: &UpdateState) -> String {
     format!("The update to {} failed at {}: {reason}. Still on {}.", s.to, s.step.label(), s.from)
 }
 
-/// An antivirus scan or an indexer can hold a file for a moment: three more tries, 200 ms apart.
 async fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
-    let mut retry = 0;
-    loop {
-        match std::fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(e) if retry < RENAME_RETRIES && held_open(&e) => {
-                retry += 1;
-                tokio::time::sleep(RENAME_PAUSE).await;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-/// Node's EPERM and EBUSY on Windows: access denied, a sharing violation, a lock violation.
-fn held_open(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(5 | 32 | 33))
+    let (from, to) = (from.to_path_buf(), to.to_path_buf());
+    tokio::task::spawn_blocking(move || RealFs.rename(&from, &to)).await.map_err(io::Error::other)?
 }
 
 fn now_iso(clock: &dyn Clock) -> String {
@@ -453,9 +399,7 @@ impl Drop for Landing<'_> {
         if !self.swapped {
             let layout = &self.deps.layout;
             if self.landed_written {
-                if !layout.exe.exists() && layout.exe_old.exists() {
-                    let _ = std::fs::rename(&layout.exe_old, &layout.exe);
-                }
+                update_files::restore_cut_off_exe(&RealFs, layout);
                 let _ = std::fs::remove_file(&layout.landed);
             }
             if let Some(p) = self.progress.as_mut() {
@@ -524,7 +468,7 @@ impl<'a> Landing<'a> {
         stop_supervisor(deps).await;
 
         self.step(UpdateStep::Swap);
-        let record = LandedRecord { from, to, on_air, held: self.held, rollback_failed: false };
+        let record = LandedRecord { from, to, on_air, held: self.held, rollback_failed: false, parts: Vec::new() };
         if let Err(reason) = self.swap_in(&record).await {
             return Err(self.fail_at_swap(reason).await);
         }
@@ -573,24 +517,15 @@ impl<'a> Landing<'a> {
         result
     }
 
-    /// The record first, then the two renames: Windows lets a running exe be renamed, not overwritten.
-    /// When the second rename fails the first is undone and the record goes, so nothing is left to confirm.
+    /// The record first, then the renames: Windows lets a running exe be renamed, not overwritten.
+    /// When one fails the ones before it are undone and the record goes, so nothing is left to confirm.
     async fn swap_in(&mut self, record: &LandedRecord) -> Result<(), String> {
         let layout = &self.deps.layout;
         record.write(&layout.landed).map_err(|e| format!("_update\\landed could not be written ({e})."))?;
         self.landed_written = true;
-        let mut failed = None;
-        if let Err(e) = rename_with_retry(&layout.exe, &layout.exe_old).await {
-            failed = Some(format!("streamloop.exe could not be renamed to streamloop.exe.old ({e})."));
-        } else if let Err(e) = rename_with_retry(&layout.staged_exe, &layout.exe).await {
-            let mut reason = format!("The new streamloop.exe could not be moved into place ({e}).");
-            if let Err(back) = rename_with_retry(&layout.exe_old, &layout.exe).await {
-                // START.bat's preflight renames .old back when streamloop.exe is missing.
-                reason.push_str(&format!(" streamloop.exe.old could not be renamed back either ({back})."));
-            }
-            failed = Some(reason);
-        }
-        let Some(reason) = failed else { return Ok(()) };
+        let (swap_layout, parts) = (layout.clone(), record.parts.clone());
+        let swapped = tokio::task::spawn_blocking(move || update_files::swap_in(&RealFs, &swap_layout, &parts)).await;
+        let Err(reason) = swapped.unwrap_or_else(|e| Err(format!("The file swap stopped ({e})."))) else { return Ok(()) };
         if let Err(e) = std::fs::remove_file(&layout.landed) {
             tracing::error!(error = %e, "Could not remove _update\\landed after a landing that failed");
         }
@@ -856,7 +791,7 @@ async fn roll_back(deps: &LandingDeps, record: &LandedRecord, progress: Option<P
     let layout = &deps.layout;
     tracing::error!(to = %record.to, from = %record.from, %reason, "The update did not come up; rolling back");
     deps.launcher.suspend();
-    if let Err(e) = swap_back(layout).await {
+    if let Err(e) = swap_back(layout, record).await {
         keep_after_failed_rollback(deps, record, progress, &e).await;
         return Confirmation::Confirmed;
     }
@@ -896,17 +831,9 @@ async fn keep_after_failed_rollback(deps: &LandingDeps, record: &LandedRecord, p
     deps.timeline.flush().await;
 }
 
-/// `streamloop.exe` to `.bad`, then `.old` to `streamloop.exe`; the first is undone when the second fails.
-async fn swap_back(layout: &Layout) -> Result<(), String> {
-    rename_with_retry(&layout.exe, &layout.exe_bad).await.map_err(|e| format!("streamloop.exe could not be renamed to streamloop.exe.bad ({e})."))?;
-    if let Err(e) = rename_with_retry(&layout.exe_old, &layout.exe).await {
-        let mut reason = format!("streamloop.exe.old could not be renamed to streamloop.exe ({e}).");
-        if let Err(undo) = rename_with_retry(&layout.exe_bad, &layout.exe).await {
-            reason.push_str(&format!(" streamloop.exe.bad could not be renamed back either ({undo})."));
-        }
-        return Err(reason);
-    }
-    Ok(())
+async fn swap_back(layout: &Layout, record: &LandedRecord) -> Result<(), String> {
+    let (layout, record) = (layout.clone(), record.clone());
+    tokio::task::spawn_blocking(move || update_files::swap_back(&RealFs, &layout, &record)).await.unwrap_or_else(|e| Err(format!("The file swap stopped ({e}).")))
 }
 
 /// Moves `_update\landed` to `data\update-rolled-back`, which keeps the version from landing by itself again.

@@ -388,7 +388,7 @@ const STATE_AT_START: &str = r#"{
 }"#;
 
 fn record(on_air: bool, held: bool) -> LandedRecord {
-    LandedRecord { from: OLD.into(), to: NEW.into(), on_air, held, rollback_failed: false }
+    LandedRecord { from: OLD.into(), to: NEW.into(), on_air, held, rollback_failed: false, parts: Vec::new() }
 }
 
 /// The new control process right after a landing: NEW in place, OLD kept as `.old`, the record in `_update\`.

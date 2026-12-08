@@ -64,6 +64,32 @@ impl Layout {
             twitch_auth: at("data/twitch-auth.json"),
         }
     }
+
+    /// A part's live path; `rel` is below the root with `/` between its names.
+    pub fn part(&self, rel: &str) -> PathBuf {
+        rel.split('/').fold(self.root.clone(), |p, name| p.join(name))
+    }
+
+    /// Where a part waits until the update lands: `_update\parts\<rel>`.
+    pub fn staged_part(&self, rel: &str) -> PathBuf {
+        rel.split('/').fold(self.update_dir.join("parts"), |p, name| p.join(name))
+    }
+
+    /// `p` with `.old` appended to its file name.
+    pub fn old_of(p: &Path) -> PathBuf {
+        with_suffix(p, ".old")
+    }
+
+    /// `p` with `.bad` appended to its file name.
+    pub fn bad_of(p: &Path) -> PathBuf {
+        with_suffix(p, ".bad")
+    }
+}
+
+fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
+    let mut name = p.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    p.with_file_name(name)
 }
 
 /// The newest `yt-dlp-<version>.exe` beside `base`, else `base`. yt-dlp reads its modules from its exe as it runs,
