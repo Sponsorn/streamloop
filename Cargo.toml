@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["supervisor", "crates/common", "crates/control", "crates/ui", "crates/streamloop"]
+members = ["supervisor", "crates/common", "crates/install", "crates/control", "crates/ui", "crates/streamloop"]
 exclude = ["tokenserver", "vendor/tiny_http", "spikes/r5-keeper"]
 
 [workspace.package]

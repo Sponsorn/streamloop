@@ -7137,11 +7137,22 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "streamloop-common",
+ "streamloop-install",
  "tempfile",
  "tokio",
  "tower",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "streamloop-install"
+version = "3.2.2"
+dependencies = [
+ "streamloop-common",
+ "tempfile",
+ "windows 0.62.2",
  "windows-sys 0.59.0",
 ]
 

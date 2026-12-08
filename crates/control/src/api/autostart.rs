@@ -1,5 +1,5 @@
 //! `/autostart`: the `StreamLoop` value under the registry's Run key, which starts one install's
-//! `streamloop.exe ui --tray` at logon (see `autostart_store`). Turning it on in one install moves it there;
+//! `streamloop.exe ui --tray` at logon (see `streamloop_install::autostart`). Turning it on in one install moves it there;
 //! turning it off leaves another install's alone.
 
 use std::sync::Arc;
@@ -12,7 +12,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{error_reply, js_truthy, text_reply, typed_reply, AppState, JsonBody};
-use crate::autostart_store::{disabled, run_command, run_target, same_path};
+use streamloop_common::paths::same_path;
+use streamloop_install::autostart::{disabled, run_command, run_target};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

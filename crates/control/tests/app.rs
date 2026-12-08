@@ -19,7 +19,9 @@ use streamloop_control::clock::SystemClock;
 use streamloop_control::http::{FakeHttp, HttpError};
 use streamloop_control::landing::{LandedRecord, CONFIRM_WITHIN};
 use streamloop_control::launcher::{SpawnHandle, Spawner};
-use streamloop_control::autostart_store::AutostartStore;
+use streamloop_install::autostart::AutostartStore;
+use streamloop_install::registration;
+use streamloop_install::testing::TestTargets;
 use streamloop_control::runner::{FakeRunner, RunError, RunOutput, RunSpec, Runner};
 use streamloop_control::supervisor_client::fake::{Call, FakeSupervisor};
 use streamloop_control::supervisor_client::{ReloadResult, SupervisorApi};
@@ -96,7 +98,9 @@ struct Rig {
     start_bat_runs: Arc<AtomicBool>,
     /// How long a landed update gets to come up before it is rolled back.
     confirm_within: Duration,
-    autostart: Arc<streamloop_control::autostart_store::FakeAutostart>,
+    autostart: Arc<streamloop_install::autostart::FakeAutostart>,
+    /// Where the start registers the install: a test key and a folder, removed when the rig drops.
+    registration: TestTargets,
     /// The root is the exe's own folder: the updater stages, as in an install.
     from_exe: bool,
     /// Ctrl+C or the console closing.
@@ -130,7 +134,8 @@ impl Rig {
             vars: EnvVars::default(),
             start_bat_runs: Arc::new(AtomicBool::new(false)),
             confirm_within: CONFIRM_WITHIN,
-            autostart: Arc::new(streamloop_control::autostart_store::FakeAutostart::new()),
+            autostart: Arc::new(streamloop_install::autostart::FakeAutostart::new()),
+            registration: TestTargets::new(),
             from_exe: false,
             stop,
             stop_rx: Mutex::new(Some(stop_rx)),
@@ -153,6 +158,7 @@ impl Rig {
             spawner: self.spawner.clone(),
             clock: Arc::new(SystemClock),
             autostart: self.autostart.clone(),
+            registration: self.registration.targets.clone(),
             obs_running: Arc::new(|| false),
             kill_tree: Arc::new(|_| {}),
             pid_on_port: Arc::new(|_| None),
@@ -373,6 +379,61 @@ async fn json_of(reply: reqwest::Response) -> Value {
 /// `app.wait()` with a bound, so a control process that never exits fails the test instead of hanging it.
 async fn exit_code(app: App) -> i32 {
     tokio::time::timeout(Duration::from_secs(10), app.wait()).await.expect("the control process exited")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dev_root_never_registers() {
+    // Arrange: a root that did not come from the exe's folder, with an exe in it
+    let rig = Rig::new("PLrealplaylist001");
+    rig.write("streamloop.exe", b"exe");
+    let targets = &rig.registration.targets;
+
+    // Act
+    let app = rig.start().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Assert
+    assert_eq!(registration::registered_root(targets), None);
+    assert!(!rig.registration.start_menu_dir().join("StreamLoop.lnk").exists());
+    drop(app);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_installed_root_registers_itself_at_start_and_follows_an_update_of_its_version() {
+    // Arrange
+    let mut rig = Rig::new("PLrealplaylist001");
+    rig.from_exe = true;
+    rig.write("streamloop.exe", b"exe");
+    rig.write("data/cache/big.mp4", &vec![0; 5_000_000]);
+    let targets = rig.registration.targets.clone();
+    registration::register(&targets, &rig.root, "3.0.0", 1).unwrap();
+
+    // Act
+    let app = rig.start().await;
+
+    // Assert
+    assert_eq!(registration::registered_root(&targets), Some((rig.root.clone(), VERSION.to_string())));
+    let size = streamloop_install::testing::estimated_size(&targets).unwrap();
+    assert!(size >= 1 && size < 100, "the size leaves data\\ out: {size} KB");
+    drop(app);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registration_that_fails_does_not_stop_the_start() {
+    // Arrange: the Start menu "folder" is a file, so the link cannot be written
+    let mut rig = Rig::new("PLrealplaylist001");
+    rig.from_exe = true;
+    rig.write("streamloop.exe", b"exe");
+    std::fs::write(rig.registration.start_menu_dir(), b"a file").unwrap();
+
+    // Act
+    let app = rig.start().await;
+    let status = rig.get("/api/status").await;
+
+    // Assert
+    assert!(status.is_object());
+    assert_eq!(registration::registered_root(&rig.registration.targets), None);
+    drop(app);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

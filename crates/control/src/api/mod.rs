@@ -34,7 +34,7 @@ use streamloop_common::local_only;
 use streamloop_common::paths::Layout;
 use tokio::sync::watch;
 
-use crate::autostart_store::AutostartStore;
+use streamloop_install::autostart::AutostartStore;
 use crate::discord::Notifier;
 use crate::launcher::{Launcher, LauncherState};
 use crate::playlists::PlaylistCache;

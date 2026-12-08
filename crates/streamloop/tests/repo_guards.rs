@@ -34,6 +34,8 @@ fn no_command_new_outside_procs() {
 
     // Assert
     assert!(files.len() > 10, "the scan found only {} files", files.len());
+    let registration = Path::new("crates").join("install").join("src").join("registration.rs");
+    assert!(files.iter().any(|f| f.ends_with(&registration)), "the scan skipped crates/install");
     assert!(offenders.is_empty(), "Command::new outside streamloop_common::procs: {offenders:?}");
 }
 

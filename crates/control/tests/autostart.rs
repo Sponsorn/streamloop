@@ -8,7 +8,7 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use serde_json::json;
 use streamloop_common::paths::Layout;
-use streamloop_control::autostart_store::{disabled, run_command, run_target, AutostartStore, FakeAutostart, Registry};
+use streamloop_install::autostart::{disabled, run_command, run_target, AutostartStore, FakeAutostart, Registry};
 use support::*;
 
 const MINE: &str = r"C:\Users\Emma Ö\StreamLoop 3";

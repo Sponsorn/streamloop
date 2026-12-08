@@ -25,7 +25,7 @@ pub fn open_process(pid: u32, expected_exe: &Path) -> io::Result<Watched> {
     }
     let watched = Watched { handle: handle as usize, pid };
     let image = watched.image()?;
-    if !streamloop_control::autostart_store::same_path(&image, expected_exe) {
+    if !streamloop_common::paths::same_path(&image, expected_exe) {
         let why = format!("process {pid} runs {}, not {}", image.display(), expected_exe.display());
         return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
     }

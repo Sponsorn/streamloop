@@ -17,12 +17,13 @@ use streamloop_common::manifest;
 use streamloop_common::paths::{install_root, Layout, Root};
 use streamloop_common::update_files::RealFs;
 use streamloop_common::version::VERSION;
+use streamloop_install::autostart::{AutostartStore, Registry};
+use streamloop_install::registration::{self, Targets};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
-use crate::autostart_store::{AutostartStore, Registry};
 use crate::api::{self, AppDeps, AppState, ExeUpdates, Protect, RunSetupCheck, Updates};
 use crate::clock::{Clock, SystemClock};
 use crate::discord::{CurrentNotifier, DiscordNotifier, HeldBack, Notifier};
@@ -125,6 +126,9 @@ pub struct Wiring {
     pub clock: Arc<dyn Clock>,
     /// The Run value that starts the app at logon.
     pub autostart: Arc<dyn AutostartStore>,
+    /// Where this install registers itself in Settings, Apps and the Start menu (`STREAMLOOP_TEST_UNINSTALL_KEY`
+    /// and `STREAMLOOP_TEST_START_MENU_DIR` move it).
+    pub registration: Targets,
     pub obs_running: Arc<dyn Fn() -> bool + Send + Sync>,
     pub kill_tree: KillTree,
     pub pid_on_port: PidOnPort,
@@ -155,6 +159,7 @@ impl Wiring {
             spawner: Arc::new(ProcessSpawner),
             clock: Arc::new(SystemClock),
             autostart: Arc::new(Registry::real(vars.test_autostart_key.as_deref())),
+            registration: Targets::from_env(),
             obs_running: Arc::new(setup_check::obs_running),
             kill_tree: Arc::new(streamloop_common::procs::kill_tree),
             pid_on_port: Arc::new(streamloop_common::procs::pid_on_port),
@@ -619,6 +624,7 @@ impl App {
             spawner,
             clock,
             autostart,
+            registration,
             obs_running,
             kill_tree,
             pid_on_port,
@@ -649,6 +655,19 @@ impl App {
             let left = layout.clone();
             if let Err(err) = tokio::task::spawn_blocking(move || handover::remove_start_bat(&left, start_bat_running.as_ref())).await {
                 tracing::error!(%err, "Removing START.bat stopped");
+            }
+        }
+        if root.from_exe {
+            let (root_dir, targets) = (root.dir.clone(), registration);
+            let refreshed = tokio::task::spawn_blocking(move || {
+                let size_kb = registration::install_size_kb(&root_dir);
+                registration::refresh(&targets, &root_dir, VERSION, size_kb)
+            })
+            .await;
+            match refreshed {
+                Ok(Ok(outcome)) => tracing::info!(?outcome, "Checked the entry in Settings, Apps"),
+                Ok(Err(err)) => tracing::warn!(%err, "Could not register StreamLoop in Settings, Apps and the Start menu"),
+                Err(err) => tracing::warn!(%err, "Registering StreamLoop in Settings, Apps stopped"),
             }
         }
         let landed = landed_record(&layout);

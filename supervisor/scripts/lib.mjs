@@ -1,6 +1,9 @@
 // Pure helpers for the supervisor's session/drive/analyze scripts (adapted from spike 5's).
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 export const API = 'http://127.0.0.1:4417';
 /** The real ffmpeg: the one on PATH is a Chocolatey shim, which a kill or suspend does not reach. */
@@ -243,18 +246,30 @@ export function testValueAddArgs(key, sub, name, hex) {
   return ['add', `HKCU\\${key}\\${parts.join('\\')}`, '/v', name, '/t', 'REG_BINARY', '/d', hex, '/f'];
 }
 
-/** Points every control process the script starts at a random test key (STREAMLOOP_TEST_AUTOSTART_KEY), deleted
- *  when the script exits. Call it before the first child process starts. */
+/** The Uninstall entry's subkey under a sandbox's test key. */
+export function uninstallKeyOf(key) {
+  return `${key}\\Uninstall\\StreamLoop`;
+}
+
+/** Points every StreamLoop process the script starts at a random test key (STREAMLOOP_TEST_AUTOSTART_KEY) and, so
+ *  an installed control process never registers in the user's Settings, Apps or Start menu, at a subkey of it for
+ *  the Uninstall entry (STREAMLOOP_TEST_UNINSTALL_KEY) and a temp folder for the Start menu link
+ *  (STREAMLOOP_TEST_START_MENU_DIR). The key and the folder go when the script exits. Call it before the first
+ *  child process starts. */
 export function autostartSandbox() {
   const key = testKeyName();
+  const startMenuDir = mkdtempSync(join(tmpdir(), 'sl-start-menu-'));
   process.env.STREAMLOOP_TEST_AUTOSTART_KEY = key;
+  process.env.STREAMLOOP_TEST_UNINSTALL_KEY = uninstallKeyOf(key);
+  process.env.STREAMLOOP_TEST_START_MENU_DIR = startMenuDir;
   let done = false;
   const cleanup = () => {
     if (done) return;
     done = true;
     const args = testKeyDeleteArgs(key);
     if (args) spawnSync('reg.exe', args, { windowsHide: true, stdio: 'ignore' });
+    rmSync(startMenuDir, { recursive: true, force: true });
   };
   process.on('exit', cleanup);
-  return { key, cleanup };
+  return { key, uninstallKey: uninstallKeyOf(key), startMenuDir, cleanup };
 }

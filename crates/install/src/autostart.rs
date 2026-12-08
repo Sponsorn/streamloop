@@ -3,10 +3,12 @@
 //! `...\Explorer\StartupApproved\Run`, which `GET /api/autostart` honours and a write clears.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use streamloop_common::paths::Layout;
+
+use crate::reg;
 
 /// The value's name under Run and StartupApproved\Run.
 const VALUE: &str = "StreamLoop";
@@ -46,17 +48,6 @@ pub fn disabled(approved: Option<&[u8]>) -> bool {
     approved.and_then(|bytes| bytes.first()).is_some_and(|b| b & 1 == 1)
 }
 
-/// Whether two paths name one file: canonical forms when both exist, else the absolute paths, either way
-/// case-insensitively.
-pub fn same_path(a: &Path, b: &Path) -> bool {
-    let fold = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
-    let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => fold(&a) == fold(&b),
-        _ => fold(&absolute(a)) == fold(&absolute(b)),
-    }
-}
-
 /// The registry. `real(None)` is the user's own Run key; a test key keeps a run off it.
 pub struct Registry {
     run: String,
@@ -79,95 +70,23 @@ impl Registry {
 
 impl AutostartStore for Registry {
     fn run_value(&self) -> io::Result<Option<String>> {
-        Ok(win::get(&self.run, VALUE, win::STRING)?.map(|bytes| {
-            let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-            String::from_utf16_lossy(&units).trim_end_matches('\0').to_string()
-        }))
+        reg::get_string(&self.run, VALUE)
     }
 
     fn set_run_value(&self, command: &str) -> io::Result<()> {
-        let bytes: Vec<u8> = command.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect();
-        win::set(&self.run, VALUE, win::STRING, &bytes)
+        reg::set_string(&self.run, VALUE, command)
     }
 
     fn delete_run_value(&self) -> io::Result<()> {
-        win::delete(&self.run, VALUE)
+        reg::delete(&self.run, VALUE)
     }
 
     fn approved(&self) -> io::Result<Option<Vec<u8>>> {
-        win::get(&self.approved, VALUE, win::BINARY)
+        reg::get(&self.approved, VALUE, reg::BINARY)
     }
 
     fn clear_approved(&self) -> io::Result<()> {
-        win::delete(&self.approved, VALUE)
-    }
-}
-
-mod win {
-    use std::ffi::c_void;
-    use std::io;
-    use std::os::windows::ffi::OsStrExt;
-
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
-    use windows_sys::Win32::System::Registry::{
-        RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_BINARY, REG_SZ, RRF_NOEXPAND, RRF_RT_REG_BINARY,
-        RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
-    };
-
-    pub const STRING: u32 = REG_SZ;
-    pub const BINARY: u32 = REG_BINARY;
-
-    fn wide(text: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect()
-    }
-
-    fn check(code: u32) -> io::Result<()> {
-        if code == ERROR_SUCCESS {
-            Ok(())
-        } else {
-            Err(io::Error::from_raw_os_error(code as i32))
-        }
-    }
-
-    /// The raw bytes of the value `name` under `HKCU\key`, `None` when the key or the value is missing.
-    pub fn get(key: &str, name: &str, kind: u32) -> io::Result<Option<Vec<u8>>> {
-        let (key, name) = (wide(key), wide(name));
-        let flags = if kind == STRING { RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND } else { RRF_RT_REG_BINARY };
-        let mut buf: Vec<u8> = vec![0; 512];
-        loop {
-            let mut size = buf.len() as u32;
-            // SAFETY: both names are NUL-terminated and outlive the call; `buf` holds `size` bytes.
-            let code = unsafe {
-                RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), flags, std::ptr::null_mut(), buf.as_mut_ptr().cast::<c_void>(), &mut size)
-            };
-            match code {
-                ERROR_SUCCESS => {
-                    buf.truncate(size as usize);
-                    return Ok(Some(buf));
-                }
-                ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => return Ok(None),
-                ERROR_MORE_DATA => buf.resize((size as usize).max(buf.len() * 2), 0),
-                other => return Err(io::Error::from_raw_os_error(other as i32)),
-            }
-        }
-    }
-
-    /// Writes the value `name` under `HKCU\key`, creating the key when it is missing.
-    pub fn set(key: &str, name: &str, kind: u32, bytes: &[u8]) -> io::Result<()> {
-        let (key, name) = (wide(key), wide(name));
-        // SAFETY: both names are NUL-terminated and `bytes` is `len` readable bytes.
-        let code = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), kind, bytes.as_ptr().cast::<c_void>(), bytes.len() as u32) };
-        check(code)
-    }
-
-    /// Deletes the value `name` under `HKCU\key`; a missing key or value is already deleted.
-    pub fn delete(key: &str, name: &str) -> io::Result<()> {
-        let (key, name) = (wide(key), wide(name));
-        // SAFETY: both names are NUL-terminated and outlive the call.
-        match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) } {
-            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
-            code => check(code),
-        }
+        reg::delete(&self.approved, VALUE)
     }
 }
 

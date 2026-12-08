@@ -17,7 +17,7 @@ use streamloop_common::encoder::Encoder;
 use streamloop_common::paths::Layout;
 use streamloop_control::api::fake::{FakeLauncher, FakeUpdates};
 use streamloop_control::api::{self, AppDeps, AppState};
-use streamloop_control::autostart_store::FakeAutostart;
+use streamloop_install::autostart::FakeAutostart;
 use streamloop_control::clock::{Clock, SystemClock};
 use streamloop_control::discord::{EmbedField, Level, Notifier};
 use streamloop_control::events::Alert;

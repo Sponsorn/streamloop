@@ -1,6 +1,8 @@
 import { spawnSync } from 'node:child_process';
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
-import { autostartSandbox, testKeyDeleteArgs, testKeyName, testValueAddArgs } from './lib.mjs';
+import { autostartSandbox, testKeyDeleteArgs, testKeyName, testValueAddArgs, uninstallKeyOf } from './lib.mjs';
 
 const PREFIX = String.raw`Software\StreamLoopTest-`;
 
@@ -77,5 +79,33 @@ describe('the autostart test key', () => {
     expect(before).toBe(0);
     expect(after).not.toBe(0);
     expect(process.env.STREAMLOOP_TEST_AUTOSTART_KEY).toBe(box.key);
+  });
+
+  test('keeps the Uninstall entry under the test key and the Start menu links in a temp folder', () => {
+    // Arrange, act
+    const box = autostartSandbox();
+    // Assert
+    expect(process.env.STREAMLOOP_TEST_UNINSTALL_KEY).toBe(`${box.key}\\Uninstall\\StreamLoop`);
+    expect(process.env.STREAMLOOP_TEST_UNINSTALL_KEY).toBe(uninstallKeyOf(box.key));
+    expect(process.env.STREAMLOOP_TEST_UNINSTALL_KEY.startsWith(PREFIX)).toBe(true);
+    expect(process.env.STREAMLOOP_TEST_START_MENU_DIR).toBe(box.startMenuDir);
+    expect(existsSync(box.startMenuDir)).toBe(true);
+    box.cleanup();
+  });
+
+  test('removes the Uninstall entry and the Start menu folder when the sandbox cleans up', () => {
+    // Arrange
+    const box = autostartSandbox();
+    const add = spawnSync('reg.exe', ['add', `HKCU\\${box.uninstallKey}`, '/v', 'DisplayName', '/d', 'x', '/f'], { windowsHide: true });
+    writeFileSync(join(box.startMenuDir, 'StreamLoop.lnk'), 'link');
+    const before = spawnSync('reg.exe', ['query', `HKCU\\${box.uninstallKey}`], { windowsHide: true }).status;
+    // Act
+    box.cleanup();
+    const after = spawnSync('reg.exe', ['query', `HKCU\\${box.uninstallKey}`], { windowsHide: true }).status;
+    // Assert
+    expect(add.status).toBe(0);
+    expect(before).toBe(0);
+    expect(after).not.toBe(0);
+    expect(existsSync(box.startMenuDir)).toBe(false);
   });
 });

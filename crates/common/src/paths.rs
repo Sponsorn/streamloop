@@ -184,6 +184,17 @@ pub fn install_root(flag: Option<&Path>, exe_dir: &Path, env_root: Option<&Path>
     }
 }
 
+/// Whether two paths name one file: canonical forms when both exist, else the absolute paths, either way
+/// case-insensitively.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    let fold = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+    let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => fold(&a) == fold(&b),
+        _ => fold(&absolute(a)) == fold(&absolute(b)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +205,29 @@ mod tests {
             std::fs::create_dir(d.path().join("app")).unwrap();
         }
         d
+    }
+
+    #[test]
+    fn same_path_ignores_case_and_slash_direction_and_resolves_dots_of_existing_files() {
+        // Arrange
+        let dir = scratch("same", false);
+        let exe = dir.path().join("StreamLoop.exe");
+        std::fs::write(&exe, b"").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let spelled = dir.path().join("sub").join("..").join("streamloop.EXE");
+        // Act, assert
+        assert!(same_path(&exe, &spelled));
+        assert!(same_path(Path::new("C:/Users/Emma/StreamLoop/streamloop.exe"), Path::new(r"c:\users\emma\streamloop\STREAMLOOP.exe")));
+        assert!(!same_path(Path::new(r"C:\one\streamloop.exe"), Path::new(r"C:\two\streamloop.exe")));
+    }
+
+    #[test]
+    fn same_path_compares_absolute_paths_when_a_file_is_gone() {
+        // Arrange
+        let dir = scratch("gone", false);
+        let gone = dir.path().join("Ö Gone").join("streamloop.exe");
+        // Act, assert
+        assert!(same_path(&gone, &PathBuf::from(gone.to_string_lossy().to_uppercase())));
     }
 
     fn ytdlp_folder(name: &str, files: &[&str]) -> (tempfile::TempDir, PathBuf) {

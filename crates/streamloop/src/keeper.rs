@@ -201,7 +201,7 @@ pub fn keeper_main(args: Vec<String>) -> i32 {
 /// The root to pass the control process as `--root`, which puts it in dev mode: one that did not come from this exe's
 /// own folder. `detach keeper` and the hand-over name the install's own folder with `--root`, which is the install.
 pub fn dev_root(dir: &Path, from_exe: bool, exe_dir: &Path) -> Option<PathBuf> {
-    let own_install = from_exe || (streamloop_control::autostart_store::same_path(dir, exe_dir) && dir.join("app").is_dir());
+    let own_install = from_exe || (streamloop_common::paths::same_path(dir, exe_dir) && dir.join("app").is_dir());
     (!own_install).then(|| dir.to_path_buf())
 }
 
