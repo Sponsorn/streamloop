@@ -96,6 +96,21 @@ describe('the leak patterns', () => {
     expect(found.map((finding) => finding.kind)).toEqual([kind]);
   });
 
+  it('a_tracked_private_key_pem_fails_the_guard', () => {
+    // Arrange
+    const pem = [
+      sample('-----BEGIN ', 'PRIVATE KEY-----'),
+      'MC4CAQAwBQYDK2VwBCIEIA',
+      sample('-----END ', 'PRIVATE KEY-----'),
+    ].join('\n');
+
+    // Act
+    const found = pem.split('\n').flatMap(findLeaks);
+
+    // Assert
+    expect(found.map((finding) => finding.kind)).toEqual(['private key']);
+  });
+
   it('let the short stream-key placeholders of the Rust tests through', () => {
     // Arrange
     const line = `${sample('live_', '123456', '_', 'SECRETsecret')} ${sample('live_', '987654', '_', 'SeCrEt')}`;
