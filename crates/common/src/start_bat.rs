@@ -69,7 +69,7 @@ mod tests {
     #[test]
     fn sees_a_cmd_running_this_installs_start_bat() {
         use std::os::windows::process::CommandExt;
-        // Arrange: cmd started as `detach start-bat` starts it, on a batch that waits
+        // Arrange: cmd started the way the old `detach start-bat` started it, on a batch that waits
         let root = std::env::temp_dir().join(format!("sl4 Ö (x) common-start-bat-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();

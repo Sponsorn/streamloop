@@ -1,5 +1,6 @@
-//! `detach ui ARGS` and `detach keeper [--root DIR] [--after PID]`: start the app or the keeper through a short-lived intermediate and exit, so what it started has no living parent and
-//! sits outside the caller's job. `launch` does the same for the supervisor.
+//! `detach ui ARGS` and `detach keeper [--root DIR] [--after PID]`: start the app or the keeper through a
+//! short-lived intermediate and exit, so what it started has no living parent and sits outside the caller's job.
+//! `launch` does the same for the supervisor.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -37,7 +38,7 @@ pub fn parse_detach(args: &[String]) -> Result<DetachTarget, String> {
 }
 
 /// DETACHED_PROCESS, since neither the app nor the keeper needs a console.
-pub fn flags(_target: &DetachTarget, breakaway: bool) -> u32 {
+pub fn flags(breakaway: bool) -> u32 {
     DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | if breakaway { CREATE_BREAKAWAY_FROM_JOB } else { 0 }
 }
 
@@ -63,7 +64,7 @@ pub fn detach_command(target: &DetachTarget, exe: &Path, root: &Path) -> Command
         }
     };
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    set_flags(&mut c, flags(target, true));
+    set_flags(&mut c, flags(true));
     c
 }
 
@@ -81,7 +82,7 @@ fn spawn(target: &DetachTarget, exe: &Path, root: &Path) -> std::io::Result<u32>
     let mut breakaway = true;
     loop {
         let mut c = detach_command(target, exe, root);
-        set_flags(&mut c, flags(target, breakaway));
+        set_flags(&mut c, flags(breakaway));
         match c.spawn() {
             Ok(child) => return Ok(child.id()),
             Err(e) if streamloop_supervisor::retry_without_breakaway(&e, breakaway) => breakaway = false,
@@ -90,8 +91,7 @@ fn spawn(target: &DetachTarget, exe: &Path, root: &Path) -> std::io::Result<u32>
     }
 }
 
-/// 0 once it is started, 1 when the start failed or there is no root, 64 for bad
-/// arguments.
+/// 0 once it is started, 1 when the start failed or there is no root, 64 for bad arguments.
 pub fn detach_main(args: Vec<String>) -> i32 {
     // What it starts outlives it, so it must not inherit this process's output pipes: a caller reading them to the end
     // (the control process's hand-over) would wait for it.
@@ -158,13 +158,10 @@ mod tests {
     }
 
     #[test]
-    fn ui_gets_no_console_and_breakaway_only_when_asked() {
-        // Arrange
-        let target = DetachTarget::Ui(vec![]);
-
+    fn the_app_and_the_keeper_get_no_console_and_breakaway_only_when_asked() {
         // Act and Assert
-        assert_eq!(flags(&target, true), DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
-        assert_eq!(flags(&target, false), DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        assert_eq!(flags(true), DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+        assert_eq!(flags(false), DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
 
     #[test]
@@ -194,16 +191,6 @@ mod tests {
         assert_eq!(argv(&without), ["keeper", "--root", "C:\\Temp\\sl4 Ö (x)"]);
         assert_eq!(env_of(&with_after, "STREAMLOOP_START"), Some(None));
         assert_eq!(with_after.get_current_dir(), Some(std::env::temp_dir().as_path()));
-    }
-
-    #[test]
-    fn keeper_gets_no_console_and_breakaway_only_when_asked() {
-        // Arrange
-        let target = DetachTarget::Keeper { root: None, after: Some(4200) };
-
-        // Act and Assert
-        assert_eq!(flags(&target, true), DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
-        assert_eq!(flags(&target, false), DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
 
     #[test]

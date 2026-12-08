@@ -210,7 +210,7 @@ mod tests {
         // Assert
         assert!(!before);
         assert!(while_held);
-        assert!(taken_again.is_none(), "the look must not have left a handle that keeps a second take out");
+        assert!(taken_again.is_none(), "the mutex is still held, so a second take finds it");
         assert!(!after);
     }
 }
