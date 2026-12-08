@@ -275,23 +275,13 @@ fn the_token_server_row_names_the_exe_when_it_is_installed() {
 }
 
 #[test]
-fn the_token_server_row_names_the_script_when_only_the_typescript_fallback_is_installed() {
-    // Arrange
+fn the_setup_check_lists_the_token_server_as_missing_without_the_exe() {
+    // Arrange: node\ and pot\ are there, the exe is not
     let l = Layout::new(Path::new("R:\\sl"));
     let node = l.root.join("node").join("node.exe");
     let script = l.root.join("pot").join("build").join("main.js");
     // Act
-    let row = token_row(&l, &[node, script.clone()]);
-    // Assert
-    assert_eq!(row, Dependency { name: "Token server".into(), ok: true, path: script.to_string_lossy().into_owned() });
-}
-
-#[test]
-fn the_token_server_row_is_missing_and_names_the_exe_when_neither_is_installed() {
-    // Arrange
-    let l = Layout::new(Path::new("R:\\sl"));
-    // Act: node alone is not a token server
-    let row = token_row(&l, &[l.root.join("node").join("node.exe")]);
+    let row = token_row(&l, &[node, script]);
     // Assert
     assert_eq!(row, Dependency { name: "Token server".into(), ok: false, path: l.token_server.to_string_lossy().into_owned() });
 }

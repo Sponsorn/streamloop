@@ -10,8 +10,7 @@ use streamloop_common::paths::Layout as Paths;
 /// Not 4417 (the live supervisor's) and not 4416 (its token server's), so a check never meets either.
 const CHECK_TOKEN_PORT: u16 = 4418;
 
-/// Every tool the supervisor calls, and a token server it can run (`streamloop-pot.exe`, else the TypeScript
-/// fallback an install updated without the full ZIP still has). Returns that server's command on the check's port.
+/// Every tool the supervisor calls, and `streamloop-pot.exe`. Returns the token server's command on the check's port.
 fn check_install(p: &Paths) -> Result<(PathBuf, Vec<String>), String> {
     for path in [&p.ffmpeg, &p.ytdlp, &p.deno, &p.plugins, &p.slate] {
         if !path.exists() {
@@ -54,8 +53,7 @@ pub(crate) fn self_check(args: &Args) -> Result<(), String> {
 }
 
 /// A fresh token server gets as long as token_watchdog gives it before its first ping, so a slow
-/// first start (antivirus scanning a just-installed streamloop-pot.exe, or the TypeScript fallback's node\ and
-/// pot\) does not fail the check.
+/// first start (antivirus scanning a just-installed streamloop-pot.exe) does not fail the check.
 const CHECK_TOKEN_GRACE: Duration = Duration::from_secs(15);
 
 /// Pings every second until the token server answers or exits, or the grace from its spawn is over.
@@ -141,26 +139,16 @@ mod tests {
     }
 
     #[test]
-    fn check_falls_back_to_the_typescript_token_server_without_the_exe() {
+    fn check_reports_a_missing_token_server_even_when_node_and_pot_exist() {
         // Arrange
-        let p = check_root("ts", &["node/node.exe", "pot/build/main.js"]);
-        // Act
-        let (exe, args) = check_install(&p).unwrap();
-        // Assert
-        let _ = std::fs::remove_dir_all(&p.root);
-        assert_eq!(exe, p.root.join("node").join("node.exe"));
-        assert!(args.windows(2).any(|w| *w == ["-p", "4418"]), "{args:?}");
-    }
-
-    #[test]
-    fn check_names_the_token_server_exe_when_no_token_server_is_installed() {
-        // Arrange: node\ alone runs nothing
-        let p = check_root("none", &["node/node.exe"]);
+        let p = check_root("none", &["node/node.exe", "pot/build/main.js"]);
         // Act
         let r = check_install(&p);
         // Assert
         let _ = std::fs::remove_dir_all(&p.root);
-        assert_eq!(r.unwrap_err(), format!("{} is missing", p.token_server.display()));
+        let e = r.unwrap_err();
+        assert_eq!(e, format!("{} is missing", p.token_server.display()));
+        assert!(e.ends_with(r"supervisor\streamloop-pot.exe is missing"), "{e}");
     }
 
     #[test]

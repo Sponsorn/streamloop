@@ -4,7 +4,7 @@ use crate::procs::{command, kill_tree};
 use crate::Logs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use streamloop_common::paths::{Layout as Paths, TokenServer};
+use streamloop_common::paths::Layout as Paths;
 use streamloop_common::playlist::{parse_playlist, PRINT_TEMPLATE};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -419,17 +419,9 @@ pub fn token_server_args(port: u16, data: &Path) -> Vec<String> {
     ["server", "--host", "127.0.0.1", "--port", &port.to_string(), "--data", &data.join("pot").to_string_lossy()].map(String::from).to_vec()
 }
 
-/// The program and arguments of the token server to run, from `Layout::token_server_choice`: `streamloop-pot.exe`
-/// when it is installed, else the TypeScript server when `node\` and `pot\` are still there (an install that took the
-/// exe through the updater, not the full ZIP).
+/// The program and arguments of streamloop-pot.exe when it is installed.
 pub fn token_server_command(paths: &Paths, port: u16) -> Option<(PathBuf, Vec<String>)> {
-    match paths.token_server_choice(|p| p.is_file())? {
-        TokenServer::Exe(exe) => Some((exe, token_server_args(port, &paths.data))),
-        TokenServer::Node { node, script } => {
-            let args = [script.to_string_lossy().into_owned(), "-H".into(), "127.0.0.1".into(), "-p".into(), port.to_string()];
-            Some((node, args.to_vec()))
-        }
-    }
+    paths.token_server.is_file().then(|| (paths.token_server.clone(), token_server_args(port, &paths.data)))
 }
 
 /// Which server answers `/ping`: its `implementation`, else `bgutil VERSION`, else `unknown`. `None` when nothing answers 200.
@@ -565,8 +557,8 @@ mod tests {
     }
 
     #[test]
-    fn prefers_the_rust_token_server() {
-        let root = root_with("rust", &["supervisor/streamloop-pot.exe", "node/node.exe", "pot/build/main.js"]);
+    fn runs_the_token_server_exe_when_it_is_installed() {
+        let root = root_with("rust", &["supervisor/streamloop-pot.exe"]);
         let paths = Paths::new(&root);
 
         let (exe, args) = token_server_command(&paths, 4416).unwrap();
@@ -577,21 +569,8 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_the_typescript_server_when_only_it_is_installed() {
-        let root = root_with("ts", &["node/node.exe", "pot/build/main.js"]);
-        let paths = Paths::new(&root);
-
-        let (exe, args) = token_server_command(&paths, 4416).unwrap();
-
-        assert_eq!(exe, root.join("node").join("node.exe"));
-        assert_eq!(args[0], root.join("pot").join("build").join("main.js").to_string_lossy());
-        assert_eq!(args[1..], ["-H", "127.0.0.1", "-p", "4416"]);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn names_no_token_server_when_neither_is_installed() {
-        let root = root_with("none", &["node/node.exe"]);
+    fn names_no_token_server_when_the_exe_is_not_installed() {
+        let root = root_with("none", &["node/node.exe", "pot/build/main.js"]);
         let paths = Paths::new(&root);
 
         assert!(token_server_command(&paths, 4416).is_none());

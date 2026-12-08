@@ -8,8 +8,7 @@ const UPDATE_PARTS: [&str; 5] = ["node", "supervisor", "ffmpeg", "pot", "yt-dlp"
 /// How the log names a path of 3.0's.
 const LEFTOVER: &str = "a 3.0 leftover";
 
-/// The Node app, the old supervisor exe and the leftovers of 3.0's update swaps, plus `pot\` and `node\` once
-/// `supervisor\streamloop-pot.exe` exists (the TypeScript fallback needs them until then). A path a running process
+/// The Node app, the old supervisor exe and the leftovers of 3.0's update swaps. A path a running process
 /// holds is logged and retried at the next start. `app\config.json`, `app\logs`, `data\` and `_update\` stay.
 /// Blocking file work.
 pub fn remove_3_0_leftovers(layout: &Layout) {
@@ -38,10 +37,6 @@ pub fn remove_3_0_leftovers(layout: &Layout) {
     }
     for path in paths {
         remove(&path, LEFTOVER);
-    }
-    // node\ first: while a fallback server runs, its node.exe is held, and pot\ (its scripts) must stay whole.
-    if layout.token_server.is_file() && remove(&root.join("node"), LEFTOVER) {
-        remove(&root.join("pot"), LEFTOVER);
     }
 }
 
