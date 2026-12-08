@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use streamloop_common::paths::Layout;
 
+use crate::landing::LandingGate;
 use crate::runner::{RunErrorKind, RunSpec, Runner};
 
 /// Between a hand-over that failed and the next try. Until one works the control process stays under `START.bat`,
@@ -31,6 +32,8 @@ pub struct HandOver {
     pub layout: Layout,
     /// This process: the keeper waits for it to end before it starts the control process again.
     pub pid: u32,
+    /// Shared with the app's Quit: a Quit begun first stops the hand-over, and one asked during a try is refused.
+    pub gate: LandingGate,
 }
 
 impl HandOver {
@@ -59,15 +62,17 @@ impl HandOver {
         }
     }
 
-    /// Tries until the keeper has started, `RETRY_EVERY` apart, for as long as `go_on` holds. True once it has.
+    /// Tries until the keeper has started, `RETRY_EVERY` apart, for as long as `go_on` holds and no Quit has begun.
+    /// True once it has; the gate then refuses a Quit until the process exits.
     pub async fn run(&self, go_on: &(dyn Fn() -> bool + Send + Sync)) -> bool {
         loop {
-            if !go_on() {
+            if !go_on() || !self.gate.begin_handover() {
                 return false;
             }
             match self.start_keeper().await {
                 Ok(()) => return true,
                 Err(why) => {
+                    self.gate.end_handover();
                     let why = why.trim_end_matches('.');
                     tracing::warn!("Could not move off START.bat: {why}. StreamLoop keeps running and tries again in 10 minutes.");
                 }
@@ -93,5 +98,27 @@ pub fn remove_start_bat(layout: &Layout, start_bat_running: &dyn Fn(&Path) -> bo
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => tracing::warn!("Could not remove {}: {e}. StreamLoop tries again at the next start.", file.display()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::FakeRunner;
+
+    #[tokio::test]
+    async fn no_detach_runs_once_a_quit_has_begun() {
+        // Arrange
+        let gate = LandingGate::default();
+        assert!(gate.begin_quit());
+        let runner = Arc::new(FakeRunner::new());
+        let hand_over = HandOver { runner: runner.clone(), layout: Layout::new(Path::new(r"C:\SL")), pid: 4242, gate };
+
+        // Act
+        let started = hand_over.run(&|| true).await;
+
+        // Assert
+        assert!(!started);
+        assert!(runner.calls().is_empty());
     }
 }

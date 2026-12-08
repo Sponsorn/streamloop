@@ -13,6 +13,7 @@ use crate::landing::{self, read_update_state, LandingDeps, UpdateResult, UpdateS
 use crate::updater::{UpdateInfo, UpdateStatus};
 
 pub(super) const UPDATE_RUNNING: &str = "An update is running. Try again when it is done.";
+pub(super) const FINISHING_MOVE: &str = "StreamLoop is finishing a move. Try again in a moment.";
 
 /// What the routes ask of the updater and the landing.
 #[async_trait]
@@ -23,9 +24,13 @@ pub trait Updates: Send + Sync {
     fn landing_in_progress(&self) -> bool;
     /// While this process confirms a landed update.
     fn confirming(&self) -> bool;
-    /// The app's Quit, marked as begun unless a landing has begun or a confirmation runs. From then on no landing
-    /// begins and nothing is launched.
+    /// The app's Quit, marked as begun unless a landing or a hand-over to the keeper has begun or a confirmation runs.
+    /// From then on neither begins and nothing is launched.
     fn begin_quit(&self) -> bool;
+    /// While this process starts the keeper that takes over from `START.bat`, and from then until it exits.
+    fn handing_over(&self) -> bool {
+        false
+    }
     /// Stages first when nothing is staged. On `Ok` the caller exits 75.
     async fn land(&self) -> Result<(), String>;
 }
@@ -55,6 +60,10 @@ impl Updates for ExeUpdates {
 
     fn begin_quit(&self) -> bool {
         self.landing.begin_quit()
+    }
+
+    fn handing_over(&self) -> bool {
+        self.landing.gate.handing_over()
     }
 
     async fn land(&self) -> Result<(), String> {

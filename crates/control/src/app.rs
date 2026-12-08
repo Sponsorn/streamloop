@@ -369,6 +369,10 @@ impl Updates for RouteUpdates {
         !self.confirming.load(Ordering::SeqCst) && self.exe.begin_quit()
     }
 
+    fn handing_over(&self) -> bool {
+        self.exe.handing_over()
+    }
+
     async fn land(&self) -> Result<(), String> {
         self.exe.land().await
     }
@@ -513,7 +517,7 @@ impl Control {
         self.keep(tokio::spawn(async move {
             let go_on = {
                 let me = me.clone();
-                move || !me.exit.is_requested() && !me.landing.quitting()
+                move || !me.exit.is_requested()
             };
             if me.hand_over.run(&go_on).await {
                 tracing::info!("Moving off START.bat: StreamLoop closes and starts again in a moment. The stream stays on air.");
@@ -806,7 +810,7 @@ impl App {
             restart_clock: RestartClock::new(),
             test_hls_url: vars.test_hls_url.clone(),
             auth: twitch_auth.clone(),
-            landing: gate,
+            landing: gate.clone(),
         };
         let twitch = twitch_parts.build(&config);
         let confirming = Arc::new(AtomicBool::new(landed.is_some()));
@@ -828,7 +832,7 @@ impl App {
             confirming: confirming.clone(),
             confirm_within,
             under_start_bat: vars.under_start_bat(),
-            hand_over: HandOver { runner: runner.clone(), layout: layout.clone(), pid: std::process::id() },
+            hand_over: HandOver { runner: runner.clone(), layout: layout.clone(), pid: std::process::id(), gate: gate.clone() },
             landing_running: AtomicBool::new(false),
             quit_running: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),

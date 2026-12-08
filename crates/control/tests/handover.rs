@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use streamloop_common::paths::Layout;
 use streamloop_control::handover::{remove_start_bat, should_hand_over, HandOver, RETRY_EVERY};
+use streamloop_control::landing::LandingGate;
 use streamloop_control::runner::{FakeRunner, RunError, RunErrorKind, RunOutput};
 use support::captured_logs;
 
@@ -20,7 +21,7 @@ fn install() -> (tempfile::TempDir, Layout) {
 }
 
 fn hand_over(layout: &Layout, runner: Arc<FakeRunner>) -> HandOver {
-    HandOver { runner, layout: layout.clone(), pid: 4242 }
+    HandOver { runner, layout: layout.clone(), pid: 4242, gate: LandingGate::default() }
 }
 
 fn exited(code: i32, stderr: &str) -> Result<RunOutput, RunError> {
@@ -106,6 +107,29 @@ async fn a_failed_hand_over_is_tried_again_10_minutes_later() {
     assert_eq!(runner.calls().len(), 2);
     assert!(handed_over);
     assert!(captured_logs().text().contains("Could not move off START.bat: no way. StreamLoop keeps running and tries again in 10 minutes."));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_hand_over_mark_goes_after_a_failed_try_and_stays_once_the_keeper_started() {
+    // Arrange: the first detach fails, the second starts the keeper
+    let (_dir, layout) = install();
+    let runner = Arc::new(FakeRunner::new());
+    runner.push(exited(1, ""));
+    runner.push(exited(0, ""));
+    let handover = hand_over(&layout, runner.clone());
+    let gate = handover.gate.clone();
+    let run = tokio::spawn(async move { handover.run(&|| true).await });
+
+    // Act
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let between_tries = gate.handing_over();
+    tokio::time::sleep(RETRY_EVERY).await;
+    let handed_over = run.await.unwrap();
+
+    // Assert
+    assert!(!between_tries, "a Quit may begin while the next try waits");
+    assert!(handed_over);
+    assert!(gate.handing_over(), "the keeper waits for this process, so a Quit now would be lost");
 }
 
 #[tokio::test(start_paused = true)]

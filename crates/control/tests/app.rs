@@ -20,7 +20,7 @@ use streamloop_control::http::{FakeHttp, HttpError};
 use streamloop_control::landing::{LandedRecord, CONFIRM_WITHIN};
 use streamloop_control::launcher::{SpawnHandle, Spawner};
 use streamloop_control::autostart_store::AutostartStore;
-use streamloop_control::runner::{FakeRunner, RunOutput, RunSpec};
+use streamloop_control::runner::{FakeRunner, RunError, RunOutput, RunSpec, Runner};
 use streamloop_control::supervisor_client::fake::{Call, FakeSupervisor};
 use streamloop_control::supervisor_client::{ReloadResult, SupervisorApi};
 use streamloop_control::twitch_auth_store::{self as store, AuthFile, StoredSignIn};
@@ -1597,6 +1597,67 @@ async fn a_hand_over_that_fails_keeps_the_control_process_up_and_says_why() {
     assert!(exited.is_err(), "the control process stays up under START.bat");
     let line = "Could not move off START.bat: The system cannot find the path specified. (os error 3). StreamLoop keeps running and tries again in 10 minutes.";
     assert!(captured_logs().text().contains(line));
+}
+
+/// The rig's runner, with each `detach` held until `release`.
+struct HeldDetach {
+    inner: Arc<FakeRunner>,
+    arrived: AtomicBool,
+    go: Semaphore,
+}
+
+impl HeldDetach {
+    fn new(inner: Arc<FakeRunner>) -> Arc<HeldDetach> {
+        Arc::new(HeldDetach { inner, arrived: AtomicBool::new(false), go: Semaphore::new(0) })
+    }
+
+    fn arrived(&self) -> bool {
+        self.arrived.load(Ordering::SeqCst)
+    }
+
+    fn release(&self) {
+        self.go.add_permits(1);
+    }
+}
+
+#[async_trait]
+impl Runner for HeldDetach {
+    async fn run(&self, spec: RunSpec) -> Result<RunOutput, RunError> {
+        if spec.args.first().is_some_and(|a| a == "detach") {
+            self.arrived.store(true, Ordering::SeqCst);
+            self.go.acquire().await.unwrap().forget();
+        }
+        self.inner.run(spec).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quit_while_the_hand_over_runs_is_refused_and_stops_nothing() {
+    // Arrange: a START.bat started by hand, whose detach is still running when the Quit comes
+    let mut rig = Rig::new("PLrealplaylist001");
+    rig.vars.start = Some("first".into());
+    rig.sup.stop_answering_on_shutdown();
+    rig.runner.push(Ok(RunOutput::ok("")));
+    let held = HeldDetach::new(rig.runner.clone());
+    let mut wiring = rig.wiring();
+    wiring.runner = held.clone();
+    let app = App::start(wiring).await.unwrap_or_else(|code| panic!("the control process did not start: exit {code}"));
+    rig.wait_until("the detach runs", || held.arrived()).await;
+
+    // Act
+    let quit = rig.post("/api/quit", json!({})).await;
+    let status = quit.status();
+    let body = json_of(quit).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    held.release();
+    let code = exit_code(app).await;
+
+    // Assert
+    assert_eq!(status, 409);
+    assert_eq!(body["error"], "StreamLoop is finishing a move. Try again in a moment.");
+    assert_eq!(code, 0, "the hand-over's exit");
+    assert_eq!(rig.supervisor_shutdowns(), 0, "the supervisor streams on under the keeper");
+    assert!(!rig.timeline_on_disk().iter().any(|l| l == QUIT_LINE));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -12,7 +12,7 @@ use streamloop_common::config::ordered::Value as Ordered;
 use streamloop_common::config::{DEFAULT_TEMPLATES, TEMPLATE_VARIABLES};
 
 use super::config::ordered_reply;
-use super::update::{refuse_during_update, UPDATE_RUNNING};
+use super::update::{refuse_during_update, FINISHING_MOVE, UPDATE_RUNNING};
 use super::{error_reply, json_reply, text_reply, typed_reply, AppState};
 use crate::discord::Level;
 use crate::ytdlp_update::update_ytdlp as run_update;
@@ -78,14 +78,15 @@ pub(super) async fn shutdown(State(state): State<Arc<AppState>>) -> Response {
 }
 
 /// The app's Quit. Answers first; half a second later the control process stops the supervisor and exits 0.
-/// Refused during a landing and its confirmation, where Stop alone goes through.
+/// Refused during a landing and its confirmation, where Stop alone goes through, and during the hand-over to the keeper.
 pub(super) async fn quit(State(state): State<Arc<AppState>>) -> Response {
     if let Some(refused) = refuse_during_update(&state) {
         return refused;
     }
-    // Begun before the reply, so no landing can begin in the half second before the quit acts.
+    // Begun before the reply, so no landing or hand-over can begin in the half second before the quit acts.
     if !state.updates.begin_quit() {
-        return error_reply(StatusCode::CONFLICT, UPDATE_RUNNING);
+        let why = if state.updates.handing_over() { FINISHING_MOVE } else { UPDATE_RUNNING };
+        return error_reply(StatusCode::CONFLICT, why);
     }
     let quit = state.trigger_quit.clone();
     tokio::spawn(async move {

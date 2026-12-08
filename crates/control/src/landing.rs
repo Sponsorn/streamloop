@@ -75,8 +75,8 @@ pub enum Confirmation {
 
 type Outcome = Option<Result<(), String>>;
 
-/// One landing at a time, and never beside the app's Quit. Build it with `LandingGate::default()`; clones share
-/// one gate, so the read-back and the playlist fetches see the landing's own.
+/// One landing at a time, and neither a landing nor the hand-over to the keeper beside the app's Quit. Build it with
+/// `LandingGate::default()`; clones share one gate, so the read-back and the playlist fetches see the landing's own.
 #[derive(Clone, Default)]
 pub struct LandingGate(Arc<Gate>);
 
@@ -89,7 +89,9 @@ struct Gate {
     closing: AtomicBool,
     /// The app's Quit has begun, for the rest of the process.
     quitting: AtomicBool,
-    /// Held while a landing or a quit checks the other's flag and sets its own, so the first to take it wins.
+    /// A try to start the keeper runs, or one has worked and this process is about to exit.
+    handing_over: AtomicBool,
+    /// Held while a landing, a hand-over or a quit checks the others' flags and sets its own, so the first wins.
     begin: Mutex<()>,
 }
 
@@ -104,10 +106,30 @@ impl LandingGate {
         true
     }
 
-    /// Marks the quit as begun, unless a landing has begun.
-    fn begin_quit(&self) -> bool {
+    /// Marks a try to start the keeper as begun, unless a quit has begun. Until `end_handover`, no quit begins: the
+    /// keeper starts the control process again once this one has gone, so a Quit would be lost.
+    pub fn begin_handover(&self) -> bool {
         let _one = self.0.begin.lock().unwrap_or_else(|e| e.into_inner());
-        if self.0.in_progress.load(Ordering::SeqCst) {
+        if self.0.quitting.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.0.handing_over.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// A try that did not start the keeper: a quit may begin again.
+    pub fn end_handover(&self) {
+        self.0.handing_over.store(false, Ordering::SeqCst);
+    }
+
+    pub fn handing_over(&self) -> bool {
+        self.0.handing_over.load(Ordering::SeqCst)
+    }
+
+    /// Marks the quit as begun, unless a landing or a hand-over has begun.
+    pub(crate) fn begin_quit(&self) -> bool {
+        let _one = self.0.begin.lock().unwrap_or_else(|e| e.into_inner());
+        if self.0.in_progress.load(Ordering::SeqCst) || self.0.handing_over.load(Ordering::SeqCst) {
             return false;
         }
         self.0.quitting.store(true, Ordering::SeqCst);
@@ -146,8 +168,8 @@ impl LandingDeps {
         self.gate.landing_in_progress()
     }
 
-    /// The app's Quit. False when a landing has begun; otherwise, from now until the process exits, no landing
-    /// begins and nothing is launched, Start included. Asked again, it answers true again.
+    /// The app's Quit. False when a landing or a hand-over to the keeper has begun; otherwise, from now until the
+    /// process exits, neither begins and nothing is launched, Start included. Asked again, it answers true again.
     pub fn begin_quit(&self) -> bool {
         if !self.gate.begin_quit() {
             return false;
@@ -1326,6 +1348,36 @@ mod tests {
         // Assert
         assert!(!whole.exe_old.exists());
         assert!(cut_off.exe_old.exists(), "the only copy of the exe stays");
+    }
+
+    #[test]
+    fn a_quit_is_refused_while_a_hand_over_runs_and_begins_once_a_try_has_failed() {
+        // Arrange
+        let gate = LandingGate::default();
+        assert!(gate.begin_handover());
+
+        // Act
+        let during = gate.begin_quit();
+        gate.end_handover();
+        let after = gate.begin_quit();
+
+        // Assert
+        assert!(!during);
+        assert!(after);
+    }
+
+    #[test]
+    fn no_hand_over_begins_once_a_quit_has_begun() {
+        // Arrange
+        let gate = LandingGate::default();
+        assert!(gate.begin_quit());
+
+        // Act
+        let begun = gate.begin_handover();
+
+        // Assert
+        assert!(!begun);
+        assert!(!gate.handing_over());
     }
 
     #[test]
