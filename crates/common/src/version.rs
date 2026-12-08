@@ -20,7 +20,8 @@ pub fn js_number(s: &str) -> Option<f64> {
 
 /// Numeric X.Y.Z compare. A suffixed version such as `3.0.0-dev` or `3.3.0-rc.1` sorts below its release, a
 /// missing segment counts as 0, and a segment that is not a number compares equal to anything. Two different
-/// suffixes on the same numbers compare equal (the updater's recorded behaviour; it never sees two).
+/// suffixes on the same numbers compare equal, as the updater's recorded fixtures hold, so `3.3.0-rc.1` and
+/// `3.3.0-rc.2` are Equal; a caller that must tell two such builds apart also compares the strings.
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
     fn split(v: &str) -> (Vec<Option<f64>>, bool) {
         let mut halves = strip_v(v).splitn(2, '-');

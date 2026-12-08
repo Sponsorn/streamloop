@@ -2,15 +2,16 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::cmp::Ordering;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use streamloop_common::paths::{install_root, Layout};
-use streamloop_common::version::{compare_versions, VERSION};
+use streamloop_common::paths::{install_root, same_path, Layout};
+use streamloop_common::version::{compare_versions, strip_v, VERSION};
 use streamloop_common::procs;
 use streamloop_install::registration::{registered_root, Targets};
-use streamloop_ui::install_window::{open_exe, RealInstaller};
+use streamloop_ui::install_window::{open_exe, RealInstaller, OPENED_BY_INSTALLER};
 use streamloop_ui::{ui_log, InstallerOptions, UiOptions};
 
 const USAGE: &str = "Usage: streamloop.exe ui [--root DIR] [--port N] [--tray] [--follow V]";
@@ -96,12 +97,43 @@ pub enum Entry {
     Fresh,
 }
 
-/// `registered` is the root and the version the caller found for it.
+/// `registered` is the root and the version the caller found for it. A version that compares equal but is written
+/// differently (`3.3.0-rc.1` against `3.3.0-rc.2`) is not the same build, so it counts as older.
 pub fn entry(own_version: &str, registered: Option<(PathBuf, String)>) -> Entry {
     match registered {
         None => Entry::Fresh,
-        Some((root, installed)) if compare_versions(&installed, own_version).is_ge() => Entry::OpenInstalled(root),
+        Some((root, installed)) if is_as_new(&installed, own_version) => Entry::OpenInstalled(root),
         Some((root, installed)) => Entry::InstallOver { installed, root },
+    }
+}
+
+fn is_as_new(installed: &str, own: &str) -> bool {
+    match compare_versions(installed, own) {
+        Ordering::Greater => true,
+        Ordering::Equal => strip_v(installed) == strip_v(own),
+        Ordering::Less => false,
+    }
+}
+
+/// `entry`, except that it never starts an install that cannot start itself: this very exe, a folder with no
+/// `app\` beside its exe (it would find no root, read the same registration and start itself again), or any
+/// start that an earlier start of this exe made (`opened_by_installer`). Those get the window, which offers to
+/// install into the registered folder.
+pub fn guarded_entry(
+    own_version: &str,
+    registered: Option<(PathBuf, String)>,
+    self_exe: &Path,
+    opened_by_installer: bool,
+    has_app_dir: &dyn Fn(&Path) -> bool,
+) -> Entry {
+    let installed = registered.as_ref().map(|(_, version)| version.clone());
+    match (entry(own_version, registered), installed) {
+        (Entry::OpenInstalled(root), Some(installed))
+            if opened_by_installer || same_path(&Layout::new(&root).exe, self_exe) || !has_app_dir(&root) =>
+        {
+            Entry::InstallOver { installed, root }
+        }
+        (other, _) => other,
     }
 }
 
@@ -165,7 +197,9 @@ fn outside_an_install(args: &UiArgs, log_dir: Option<&Path>) -> i32 {
             let version = installed_version(&root, &display, &ask_exe_version);
             (root, version)
         });
-    let over = match entry(VERSION, registered) {
+    let Ok(self_exe) = std::env::current_exe() else { return 1 };
+    let opened_by_installer = std::env::var_os(OPENED_BY_INSTALLER).is_some();
+    let over = match guarded_entry(VERSION, registered, &self_exe, opened_by_installer, &|root| Layout::new(root).app_dir.is_dir()) {
         Entry::OpenInstalled(root) => {
             if !open_exe(&root) {
                 if let Some(dir) = log_dir {
@@ -178,7 +212,6 @@ fn outside_an_install(args: &UiArgs, log_dir: Option<&Path>) -> i32 {
         Entry::InstallOver { installed, root } => Some((installed, root)),
         Entry::Fresh => None,
     };
-    let Ok(self_exe) = std::env::current_exe() else { return 1 };
     streamloop_ui::run_installer(InstallerOptions {
         own_version: VERSION.to_string(),
         self_exe,
@@ -287,8 +320,10 @@ mod tests {
         assert_eq!(trailing.as_os_str(), r"C:\SL");
     }
 
+    const OLD: &str = r"C:\Users\Åsa Öberg\AppData\Local\Programs\StreamLoop";
+
     fn registered(version: &str) -> Option<(PathBuf, String)> {
-        Some((PathBuf::from(r"C:\Users\Åsa Öberg\AppData\Local\Programs\StreamLoop"), version.to_string()))
+        Some((PathBuf::from(OLD), version.to_string()))
     }
 
     #[test]
@@ -315,6 +350,51 @@ mod tests {
                 "{installed}"
             );
         }
+    }
+
+    #[test]
+    fn entry_offers_rc2_over_rc1() {
+        // Act
+        let entry = entry("3.3.0-rc.2", registered("3.3.0-rc.1"));
+
+        // Assert
+        assert!(matches!(entry, Entry::InstallOver { ref installed, .. } if installed == "3.3.0-rc.1"), "{entry:?}");
+        assert!(matches!(super::entry("3.3.0-rc.1", registered("v3.3.0-rc.1")), Entry::OpenInstalled(_)), "the same rc is the same build");
+    }
+
+    fn guarded(self_exe: &str, marked: bool, has_app: bool) -> Entry {
+        guarded_entry("3.3.0", registered("3.3.0"), Path::new(self_exe), marked, &|_| has_app)
+    }
+
+    #[test]
+    fn a_registered_install_that_is_this_very_exe_is_offered_the_window_not_opened() {
+        // Arrange
+        let own = format!(r"{OLD}\streamloop.exe");
+
+        // Act
+        let entry = guarded(&own, false, true);
+
+        // Assert
+        assert!(matches!(entry, Entry::InstallOver { .. }), "{entry:?}");
+    }
+
+    #[test]
+    fn a_registered_install_without_an_app_folder_is_offered_the_window_not_opened() {
+        // Act
+        let entry = guarded(r"C:\Users\Åsa Öberg\Downloads\streamloop.exe", false, false);
+
+        // Assert
+        assert!(matches!(entry, Entry::InstallOver { ref root, .. } if root == Path::new(OLD)), "{entry:?}");
+    }
+
+    #[test]
+    fn a_start_marked_as_opened_by_the_installer_never_opens_an_install_again() {
+        // Act
+        let (marked, unmarked) = (guarded(r"C:\Downloads\streamloop.exe", true, true), guarded(r"C:\Downloads\streamloop.exe", false, true));
+
+        // Assert
+        assert!(matches!(marked, Entry::InstallOver { .. }), "{marked:?}");
+        assert_eq!(unmarked, Entry::OpenInstalled(PathBuf::from(OLD)));
     }
 
     #[test]

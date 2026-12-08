@@ -41,6 +41,7 @@ pub const SHOW_DETAILS: &str = "Show details";
 pub const CLOSE: &str = "Close";
 pub const NOT_STARTED: &str = "StreamLoop is installed, but it did not start. Start it from the Start menu.";
 pub const PICK_A_FOLDER: &str = "Pick a folder to install in.";
+pub const CLOSE_REFUSED: &str = "StreamLoop is installing. It closes by itself when it is done.";
 
 /// "StreamLoop OLD is installed on this PC. Install NEW over it? ..." with `installed` empty when nothing could
 /// tell the version.
@@ -100,12 +101,14 @@ pub struct Model {
     phase: Phase,
     progress_text: Option<String>,
     request: Option<InstallRequest>,
+    /// A close was refused while installing.
+    close_refused: bool,
 }
 
 impl Model {
     pub fn new(opts: &InstallerOptions) -> Model {
         let folder = opts.over.as_ref().map(|(_, root)| root.clone()).or_else(|| opts.default_dir.clone());
-        let mut model = Model {
+        let model = Model {
             own_version: opts.own_version.clone(),
             self_exe: opts.self_exe.clone(),
             over: opts.over.clone(),
@@ -116,8 +119,8 @@ impl Model {
             phase: Phase::Choosing,
             progress_text: None,
             request: None,
+            close_refused: false,
         };
-        model.look_at_folder(opts.installer.as_ref());
         model
     }
 
@@ -154,20 +157,39 @@ impl Model {
         if self.stops && self.progress_text.is_none() { STOPS_WHILE_INSTALLING } else { self.progress_text.as_deref().unwrap_or(INSTALLING) }
     }
 
-    fn look_at_folder(&mut self, installer: &dyn Installer) {
-        self.stops = match &self.folder {
-            Some(dir) => installer.check_folder(dir) == Ok(true) && installer.running(dir),
-            None => false,
-        };
+    /// Forgets whether the folder's StreamLoop runs; the folder to ask `running` about, when it holds an install.
+    /// Asking can take a moment, so the window does it off its thread and answers with `stops_answer`.
+    pub fn look_at_folder(&mut self, installer: &dyn Installer) -> Option<PathBuf> {
+        self.stops = false;
+        self.folder.clone().filter(|dir| installer.check_folder(dir) == Ok(true))
     }
 
-    /// The folder the person picked; none (the picker was cancelled) keeps the folder as it was.
-    pub fn picked(&mut self, paths: Option<Vec<PathBuf>>, installer: &dyn Installer) {
-        if let Some(dir) = paths.and_then(|p| p.into_iter().next()) {
-            self.folder = Some(dir);
-            self.folder_note = None;
-            self.look_at_folder(installer);
+    /// What `running` said of `dir`; ignored when the person has moved on to another folder meanwhile.
+    pub fn stops_answer(&mut self, dir: &Path, running: bool) {
+        if self.folder.as_deref() == Some(dir) {
+            self.stops = running;
         }
+    }
+
+    /// The folder the person picked, to ask `running` about; none (the picker was cancelled) keeps the folder as
+    /// it was.
+    pub fn picked(&mut self, paths: Option<Vec<PathBuf>>, installer: &dyn Installer) -> Option<PathBuf> {
+        let dir = paths.and_then(|p| p.into_iter().next())?;
+        self.folder = Some(dir);
+        self.folder_note = None;
+        self.look_at_folder(installer)
+    }
+
+    /// The window's close button and Alt+F4: refused while the install runs, since ending the process then would
+    /// leave the files half moved; the window says so instead.
+    pub fn refuse_close(&mut self) -> bool {
+        let installing = self.phase == Phase::Installing;
+        self.close_refused = installing;
+        installing
+    }
+
+    pub fn close_refused(&self) -> bool {
+        self.close_refused
     }
 
     /// Install or Install over it: the request to run, or none when the folder is refused, which the window then
@@ -238,8 +260,27 @@ pub struct InstallView {
 }
 
 impl InstallView {
-    pub fn new(opts: &InstallerOptions) -> InstallView {
-        InstallView { model: Model::new(opts), installer: opts.installer.clone() }
+    pub fn new(opts: &InstallerOptions, cx: &mut Context<Self>) -> InstallView {
+        let mut view = InstallView { model: Model::new(opts), installer: opts.installer.clone() };
+        view.look_at_folder(cx);
+        view
+    }
+
+    /// Whether the folder's StreamLoop runs is asked on a background thread, and the window updates when it
+    /// answers.
+    fn look_at_folder(&mut self, cx: &mut Context<Self>) {
+        let installer = self.installer.clone();
+        let Some(dir) = self.model.look_at_folder(installer.as_ref()) else { return };
+        let asked = dir.clone();
+        let answer = cx.background_spawn(async move { installer.running(&asked) });
+        cx.spawn(async move |this, cx| {
+            let running = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.model.stops_answer(&dir, running);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn model(&self) -> &Model {
@@ -335,7 +376,9 @@ impl InstallView {
             if let Ok(Ok(paths)) = answer.await {
                 let _ = this.update(cx, |this, cx| {
                     let installer = this.installer.clone();
-                    this.model.picked(paths, installer.as_ref());
+                    if this.model.picked(paths, installer.as_ref()).is_some() {
+                        this.look_at_folder(cx);
+                    }
                     cx.notify();
                 });
             }
@@ -441,6 +484,7 @@ impl Render for InstallView {
                 .gap_3()
                 .child(Self::heading(TITLE))
                 .child(Label::new(self.model.installing_text().to_string()))
+                .children(self.model.close_refused().then(|| Label::new(CLOSE_REFUSED).text_color(rgb(MUTED))))
                 .into_any_element(),
             Phase::Failed(error) => self.failed(&error, cx),
             Phase::NotStarted => div()
@@ -459,6 +503,10 @@ impl Render for InstallView {
 
 /// The window, opened and run until it closes.
 pub fn run(opts: InstallerOptions) {
+    // One install window at a time: a second one could run a second install into the same folder.
+    let Some(_lock) = streamloop_common::instance::claim_installer(streamloop_common::instance::INSTALLER_MUTEX) else {
+        return;
+    };
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         theme::init(cx);
@@ -477,8 +525,26 @@ pub fn open(cx: &mut App, opts: &InstallerOptions) -> gpui::AnyWindowHandle {
         ..Default::default()
     };
     let opts = opts.clone();
-    let (handle, _) = gpui_kit::open_window(options, cx, move |_, cx| cx.new(|_| InstallView::new(&opts))).expect("open the install window");
+    let (handle, _) = gpui_kit::open_window(options, cx, move |window, cx| build_view(&opts, window, cx)).expect("open the install window");
     handle
+}
+
+/// The view, with the window's close refused while the install runs.
+fn build_view(opts: &InstallerOptions, window: &mut Window, cx: &mut App) -> gpui::Entity<InstallView> {
+    let view = cx.new(|cx| InstallView::new(opts, cx));
+    let watched = view.clone();
+    window.on_window_should_close(cx, move |_, cx| {
+        let refused = watched.update(cx, |view, cx| {
+            let refused = view.model.refuse_close();
+            cx.notify();
+            refused
+        });
+        if !refused {
+            cx.quit();
+        }
+        !refused
+    });
+    view
 }
 
 /// Notepad on the install's log, by full path.
@@ -488,10 +554,20 @@ pub fn details_command(log: &Path) -> Command {
     c
 }
 
+/// Set on the exe this window or the entry starts: a start that carries it and finds no install around it shows
+/// the window and never starts an install again, so two exes cannot start each other for ever.
+pub const OPENED_BY_INSTALLER: &str = "STREAMLOOP_OPENED_BY_INSTALLER";
+
+/// `ROOT\streamloop.exe` with no arguments and the marker.
+pub fn open_command(root: &Path) -> Command {
+    let mut c = procs::command(Layout::new(root).exe);
+    c.env(OPENED_BY_INSTALLER, "1").stdout(Stdio::null()).stderr(Stdio::null());
+    c
+}
+
 /// `ROOT\streamloop.exe` with no arguments, as a double-click starts it; a thread of its own reaps it.
 pub fn open_exe(root: &Path) -> bool {
-    let started = procs::command(Layout::new(root).exe).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-    match started {
+    match open_command(root).spawn() {
         Ok(mut child) => {
             std::thread::spawn(move || child.wait());
             true
@@ -615,7 +691,7 @@ mod tests {
         cx.update(crate::theme::init);
         let opts = opts.clone();
         let (handle, view) = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| cx.new(|_| InstallView::new(&opts))).unwrap()
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| build_view(&opts, window, cx)).unwrap()
         });
         cx.run_until_parked();
         (view, handle)
@@ -678,6 +754,94 @@ mod tests {
         let requests = fake.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!((requests[0].dir.as_path(), requests[0].autostart, requests[0].version.as_str()), (Path::new(DEFAULT), true, "3.3.0"));
+    }
+
+    /// A window whose install has begun and not ended, as while the parts download.
+    fn installing(cx: &mut TestAppContext, fake: &Arc<Fake>) -> (gpui::Entity<InstallView>, AnyWindowHandle) {
+        let (view, window) = open_window(cx, &options(fake, None));
+        let installer: Arc<dyn Installer> = fake.clone();
+        view.update(cx, |v, cx| {
+            v.model.begin(installer.as_ref()).unwrap();
+            v.model.step(Step::Downloading(Progress { received: 42 * 1024 * 1024, total: 150 * 1024 * 1024 }));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (view, window)
+    }
+
+    #[gpui::test]
+    fn the_window_paints_the_downloaded_megabytes_while_the_install_runs(cx: &mut TestAppContext) {
+        // Arrange
+        let fake = Fake::new(vec![]);
+
+        // Act
+        let (view, window) = installing(cx, &fake);
+
+        // Assert
+        assert_eq!(phase(cx, &view), Phase::Installing);
+        assert!(shows(cx, window, "Installing StreamLoop... Downloading 42 of 150 MB."));
+    }
+
+    #[gpui::test]
+    fn closing_the_window_is_refused_while_installing_and_says_why(cx: &mut TestAppContext) {
+        // Arrange
+        let fake = Fake::new(vec![]);
+        let (view, window) = installing(cx, &fake);
+        assert!(!shows(cx, window, CLOSE_REFUSED));
+
+        // Act
+        crate::test_support::close(cx, window);
+
+        // Assert
+        assert_eq!(phase(cx, &view), Phase::Installing, "the window is still there and the install goes on");
+        assert!(shows(cx, window, CLOSE_REFUSED));
+        assert_eq!(CLOSE_REFUSED, "StreamLoop is installing. It closes by itself when it is done.");
+    }
+
+    #[test]
+    fn a_close_is_refused_only_while_installing() {
+        // Arrange
+        let fake = Fake::new(vec![]);
+        let mut model = Model::new(&options(&fake, None));
+        let before = model.refuse_close();
+        model.begin(fake.as_ref()).unwrap();
+
+        // Act
+        let during = model.refuse_close();
+        model.finished(Err(InstallError::DownloadStopped));
+        let after = model.refuse_close();
+
+        // Assert
+        assert_eq!((before, during, after), (false, true, false));
+    }
+
+    #[gpui::test]
+    fn the_stop_note_arrives_when_the_background_check_answers(cx: &mut TestAppContext) {
+        // Arrange
+        let fake = Fake::new(vec![]);
+        *fake.runs.lock().unwrap() = true;
+        *fake.folder.lock().unwrap() = Ok(true);
+        let (view, _) = open_window(cx, &options(&fake, None));
+
+        // Act
+        cx.run_until_parked();
+
+        // Assert
+        assert!(view.read_with(cx, |v, _| v.model().stops()));
+    }
+
+    #[test]
+    fn a_slow_answer_about_an_earlier_folder_is_ignored() {
+        // Arrange
+        let fake = Fake::new(vec![]);
+        let mut model = Model::new(&options(&fake, None));
+        model.picked(Some(vec![PathBuf::from(r"D:\Other")]), fake.as_ref());
+
+        // Act
+        model.stops_answer(Path::new(DEFAULT), true);
+
+        // Assert
+        assert!(!model.stops());
     }
 
     #[test]
@@ -863,12 +1027,25 @@ mod tests {
         // Act
         model.picked(None, fake.as_ref());
         let kept = model.folder().map(Path::to_path_buf);
-        model.picked(Some(vec![PathBuf::from(r"D:\Stream Loop")]), fake.as_ref());
+        let to_ask = model.picked(Some(vec![PathBuf::from(r"D:\Stream Loop")]), fake.as_ref());
+        model.stops_answer(Path::new(r"D:\Stream Loop"), true);
 
         // Assert
         assert_eq!(kept, Some(PathBuf::from(DEFAULT)));
         assert_eq!(model.folder(), Some(Path::new(r"D:\Stream Loop")));
+        assert_eq!(to_ask, Some(PathBuf::from(r"D:\Stream Loop")), "a folder that holds an install is asked about");
         assert!(model.stops(), "a picked folder that holds a running install says it stops");
+    }
+
+    #[test]
+    fn the_installed_exe_is_started_with_the_marker_that_stops_a_loop() {
+        // Act
+        let command = open_command(Path::new(r"C:\SL"));
+
+        // Assert
+        let marker = command.get_envs().find(|(k, _)| *k == OPENED_BY_INSTALLER).and_then(|(_, v)| v);
+        assert_eq!(marker.map(|v| v.to_string_lossy().into_owned()), Some("1".to_string()));
+        assert!(command.get_program().to_string_lossy().ends_with(r"streamloop.exe"));
     }
 
     #[test]

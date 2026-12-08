@@ -27,6 +27,22 @@ pub fn names(root: Option<&Path>) -> InstanceNames {
     InstanceNames { app: name("app"), show: name("show"), keeper: name("keeper"), quit: name("quit") }
 }
 
+/// The mutex of the install window: one per Windows session, whatever folder it installs into.
+pub const INSTALLER_MUTEX: &str = r"Local\StreamLoop-installer";
+
+/// What an install window holds for as long as it runs; `None` inside when Windows refused the mutex, which
+/// counts as free so the window still opens.
+pub struct InstallerLock(#[allow(dead_code)] Option<NamedMutex>);
+
+/// The install window's lock under `name` (`INSTALLER_MUTEX`), or `None` when another install window holds it.
+pub fn claim_installer(name: &str) -> Option<InstallerLock> {
+    match NamedMutex::create(name) {
+        Created::Ours(mutex) => Some(InstallerLock(Some(mutex))),
+        Created::Refused => Some(InstallerLock(None)),
+        Created::AlreadyExists => None,
+    }
+}
+
 /// A named mutex this process made. While it is held, a second `take` of the name, from any process of the same
 /// Windows session, gets `None`; the name is free again once it is dropped or the process ends.
 pub struct NamedMutex(sys::Handle);
@@ -135,6 +151,23 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_install_window_does_not_get_the_lock_until_the_first_lets_go() {
+        // Arrange
+        let name = format!(r"Local\StreamLoop-installer-test-{}", std::process::id());
+        let first = claim_installer(&name);
+
+        // Act
+        let second = claim_installer(&name);
+        drop(first);
+        let third = claim_installer(&name);
+
+        // Assert
+        assert!(second.is_none());
+        assert!(third.is_some());
+        assert_eq!(INSTALLER_MUTEX, r"Local\StreamLoop-installer");
+    }
 
     #[test]
     fn every_name_carries_one_hash_of_the_root_whatever_its_case() {
