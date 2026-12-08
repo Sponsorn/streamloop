@@ -31,6 +31,10 @@ pub fn has_dot_segment(url: &str) -> bool {
 }
 
 fn url_allowed(url: &str, hosts: &[&str], test_hook: bool) -> bool {
+    // The url crate reads a backslash as a slash, so one anywhere can hide a `..` from the checks here.
+    if url.contains('\\') {
+        return false;
+    }
     let Some((scheme, rest)) = url.split_once("://") else { return false };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains(['@', '\\', '[', ']']) || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -67,6 +71,7 @@ mod tests {
             "http://127.0.0.1:8791/a",
             "github.com/a",
             "https://github.com:8443/a",
+            "https://github.com/a/b\\..\\c",
         ];
         // Act and assert
         for url in allowed {

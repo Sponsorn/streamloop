@@ -13,6 +13,8 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
     pub timeout: Option<Duration>,
+    /// The most bytes of answer to accept; a longer one is an error and nothing of it is kept.
+    pub max_body: Option<u64>,
 }
 
 impl HttpRequest {
@@ -27,6 +29,7 @@ impl HttpRequest {
             headers: vec![("content-type".into(), "application/json".into())],
             body: Some(body.to_string().into_bytes()),
             timeout: None,
+            max_body: None,
         }
     }
 }
@@ -110,6 +113,48 @@ pub trait Http: Send + Sync {
         let _ = progress;
         self.download(url, dest).await
     }
+
+    /// Streams a GET to `dest`, hashing as it writes, for a file whose length is known. A Content-Length other
+    /// than `size` is refused before `dest` is created, and the body stops at the first chunk that would pass
+    /// `size`; on any error `dest` is removed. The default runs `download_with_progress` and checks afterwards,
+    /// for wrappers that only know that one.
+    async fn download_exact(&self, url: &str, dest: &Path, size: u64, progress: &Progress<'_>) -> Result<Downloaded, HttpError> {
+        let result = self.download_with_progress(url, dest, progress).await;
+        let checked = match result {
+            Ok(_) => hash_file(dest, size).await,
+            Err(e) => Err(e),
+        };
+        if checked.is_err() {
+            let _ = std::fs::remove_file(dest);
+        }
+        checked
+    }
+}
+
+/// What a download wrote: its length and SHA-256 in lowercase hex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Downloaded {
+    pub len: u64,
+    pub sha256: String,
+}
+
+/// Said for a body, or a Content-Length, that is longer than the file is known to be.
+pub const WRONG_SIZE: &str = "a downloaded file is not the size it should be";
+
+async fn hash_file(path: &Path, size: u64) -> Result<Downloaded, HttpError> {
+    let file = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<Downloaded, HttpError> {
+        let io = |e: std::io::Error| HttpError::other(e.to_string());
+        let mut hashing = streamloop_common::parts::Hashing::new(std::io::sink());
+        std::io::copy(&mut std::fs::File::open(&file).map_err(io)?, &mut hashing).map_err(io)?;
+        let (_, sha256, len) = hashing.finish();
+        if len > size {
+            return Err(HttpError::other(WRONG_SIZE));
+        }
+        Ok(Downloaded { len, sha256 })
+    })
+    .await
+    .map_err(|e| HttpError::other(e.to_string()))?
 }
 
 /// Bytes received so far, and the expected total when known.
@@ -135,20 +180,35 @@ impl Chunks for reqwest::Response {
     }
 }
 
-async fn write_body(body: &mut dyn Chunks, dest: &Path, expected: Option<u64>, progress: &Progress<'_>, stall: Duration) -> Result<u64, HttpError> {
+async fn write_body(body: &mut dyn Chunks, dest: &Path, expected: Option<u64>, limit: Option<u64>, progress: &Progress<'_>, stall: Duration) -> Result<Downloaded, HttpError> {
+    use std::io::Write;
     use tokio::io::AsyncWriteExt;
     let io = |e: std::io::Error| HttpError::other(e.to_string());
     let mut file = tokio::fs::File::create(dest).await.map_err(io)?;
+    let mut hashing = streamloop_common::parts::Hashing::new(std::io::sink());
     let mut total = 0u64;
-    loop {
-        let chunk = tokio::time::timeout(stall, body.next_chunk()).await.map_err(|_| stalled(stall))??;
-        let Some(chunk) = chunk else { break };
-        file.write_all(&chunk).await.map_err(io)?;
-        total += chunk.len() as u64;
-        progress(total, expected);
+    let outcome: Result<(), HttpError> = async {
+        loop {
+            let chunk = tokio::time::timeout(stall, body.next_chunk()).await.map_err(|_| stalled(stall))??;
+            let Some(chunk) = chunk else { break };
+            if limit.is_some_and(|max| total + chunk.len() as u64 > max) {
+                return Err(HttpError::other(WRONG_SIZE));
+            }
+            file.write_all(&chunk).await.map_err(io)?;
+            hashing.write_all(&chunk).map_err(io)?;
+            total += chunk.len() as u64;
+            progress(total, expected);
+        }
+        file.flush().await.map_err(io)
     }
-    file.flush().await.map_err(io)?;
-    Ok(total)
+    .await;
+    drop(file);
+    if let Err(e) = outcome {
+        let _ = std::fs::remove_file(dest);
+        return Err(e);
+    }
+    let (_, sha256, len) = hashing.finish();
+    Ok(Downloaded { len, sha256 })
 }
 
 pub struct ReqwestHttp {
@@ -238,14 +298,27 @@ impl Http for ReqwestHttp {
         if let Some(t) = req.timeout {
             builder = builder.timeout(t);
         }
-        let res = builder.send().await.map_err(map_error)?;
+        let mut res = builder.send().await.map_err(map_error)?;
         let status = res.status().as_u16();
         let headers = res
             .headers()
             .iter()
             .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), v.to_string())))
             .collect();
-        let body = res.bytes().await.map_err(map_error)?.to_vec();
+        let Some(max) = req.max_body else {
+            let body = res.bytes().await.map_err(map_error)?.to_vec();
+            return Ok(HttpResponse { status, headers, body });
+        };
+        if res.content_length().is_some_and(|n| n > max) {
+            return Err(HttpError::other(WRONG_SIZE));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = res.chunk().await.map_err(map_error)? {
+            if body.len() as u64 + chunk.len() as u64 > max {
+                return Err(HttpError::other(WRONG_SIZE));
+            }
+            body.extend_from_slice(&chunk);
+        }
         Ok(HttpResponse { status, headers, body })
     }
 
@@ -260,7 +333,40 @@ impl Http for ReqwestHttp {
             return Err(HttpError::other(format!("HTTP {}", res.status().as_u16())));
         }
         let expected = res.content_length();
-        write_body(&mut res, dest, expected, progress, DOWNLOAD_STALL).await
+        write_body(&mut res, dest, expected, None, progress, DOWNLOAD_STALL).await.map(|d| d.len)
+    }
+
+    async fn download_exact(&self, url: &str, dest: &Path, size: u64, progress: &Progress<'_>) -> Result<Downloaded, HttpError> {
+        let answer = tokio::time::timeout(DOWNLOAD_STALL, self.client.get(url).send()).await.map_err(|_| stalled(DOWNLOAD_STALL))?;
+        let mut res = answer.map_err(map_error)?;
+        if !res.status().is_success() {
+            return Err(HttpError::other(format!("HTTP {}", res.status().as_u16())));
+        }
+        let expected = res.content_length();
+        if expected.is_some_and(|n| n != size) {
+            return Err(HttpError::other(WRONG_SIZE));
+        }
+        write_body(&mut res, dest, expected, Some(size), progress, DOWNLOAD_STALL).await
+    }
+}
+
+/// A body handed out in chunks of `piece` bytes.
+struct VecChunks {
+    body: Vec<u8>,
+    at: usize,
+    piece: usize,
+}
+
+#[async_trait]
+impl Chunks for VecChunks {
+    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, HttpError> {
+        if self.at >= self.body.len() {
+            return Ok(None);
+        }
+        let end = (self.at + self.piece).min(self.body.len());
+        let chunk = self.body[self.at..end].to_vec();
+        self.at = end;
+        Ok(Some(chunk))
     }
 }
 
@@ -330,7 +436,33 @@ impl FakeHttp {
 #[async_trait]
 impl Http for FakeHttp {
     async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        self.answer(req)
+        let max = req.max_body;
+        let res = self.answer(req)?;
+        if max.is_some_and(|max| res.body.len() as u64 > max) {
+            return Err(HttpError::other(WRONG_SIZE));
+        }
+        Ok(res)
+    }
+
+    /// The body arrives in pieces of 16 bytes, so a cap stops it early as a real connection's would.
+    async fn download_exact(&self, url: &str, dest: &Path, size: u64, progress: &Progress<'_>) -> Result<Downloaded, HttpError> {
+        let stalled = {
+            let mut stalls = self.stalls.lock().unwrap();
+            stalls.iter().position(|(p, _)| url.starts_with(p.as_str())).map(|i| stalls.remove(i).1)
+        };
+        if let Some(first) = stalled {
+            self.requests.lock().unwrap().push(HttpRequest::get(url));
+            return write_body(&mut StalledBody { first: Some(first) }, dest, None, Some(size), progress, DOWNLOAD_STALL).await;
+        }
+        let res = self.answer(HttpRequest::get(url))?;
+        if !(200..300).contains(&res.status) {
+            return Err(HttpError::other(format!("HTTP {}", res.status)));
+        }
+        let expected: Option<u64> = res.header("content-length").and_then(|v| v.parse().ok());
+        if expected.is_some_and(|n| n != size) {
+            return Err(HttpError::other(WRONG_SIZE));
+        }
+        write_body(&mut VecChunks { body: res.body, at: 0, piece: 16 }, dest, expected, Some(size), progress, DOWNLOAD_STALL).await
     }
 
     async fn download(&self, url: &str, dest: &Path) -> Result<u64, HttpError> {
@@ -345,7 +477,7 @@ impl Http for FakeHttp {
         };
         if let Some(first) = stalled {
             self.requests.lock().unwrap().push(HttpRequest::get(url));
-            return write_body(&mut StalledBody { first: Some(first) }, dest, None, progress, DOWNLOAD_STALL).await;
+            return write_body(&mut StalledBody { first: Some(first) }, dest, None, None, progress, DOWNLOAD_STALL).await.map(|d| d.len);
         }
         let res = self.answer(HttpRequest::get(url))?;
         if !(200..300).contains(&res.status) {

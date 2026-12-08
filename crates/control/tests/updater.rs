@@ -1676,6 +1676,7 @@ async fn a_part_with_a_url_off_github_or_a_dot_segment_or_a_bad_hash_is_refused(
     let cases: Vec<(&str, fn(&mut PartSpec))> = vec![
         ("a foreign host", |p| p.url = Some("https://example.com/slate.mp4".into())),
         ("a dot segment", |p| p.url = Some(format!("{GH_DOWNLOADS}/v{NEXT}/../../evil/slate.mp4"))),
+        ("a backslash", |p| p.url = Some(format!("{GH_DOWNLOADS}/v{NEXT}/a\\..\\b"))),
         ("a short hash", |p| p.sha256 = Some("abcd".into())),
         ("an upper-case hash", |p| p.sha256 = Some(sha256_hex(&p.bytes).to_ascii_uppercase())),
     ];
@@ -1775,6 +1776,8 @@ async fn an_earlier_staging_is_replaced_by_the_next_one() {
     h.offer_with(NEXT, &[PartSpec::new("supervisor/slate.mp4", b"the new slate")]);
     std::fs::create_dir_all(h.layout.staged_part("yt-dlp/deno.exe").parent().unwrap()).unwrap();
     std::fs::write(h.layout.staged_part("yt-dlp/deno.exe"), b"stale").unwrap();
+    std::fs::write(&h.layout.staged_record, b"{}").unwrap();
+    std::fs::write(h.layout.update_dir.join("staged.json.tmp"), b"{").unwrap();
     h.runner.push(Ok(RunOutput::ok(NEXT)));
     let updater = h.updater();
     // Act
@@ -1788,4 +1791,212 @@ async fn an_earlier_staging_is_replaced_by_the_next_one() {
 fn an_rc_tag_with_all_its_assets_is_still_not_offered() {
     let releases = [pre("v3.4.0-rc.2")];
     assert_eq!(picked(&releases, "3.3.0"), None);
+}
+
+// Bounds on what the network can make the updater write
+
+/// Answers every request with `body` and its Content-Length, on 127.0.0.1.
+async fn fixed_server(body: Vec<u8>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                }
+                let mut answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+                answer.extend_from_slice(&body);
+                let _ = socket.write_all(&answer).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    base
+}
+
+#[tokio::test]
+async fn a_real_download_of_the_manifests_size_is_hashed_as_it_is_written() {
+    // Arrange
+    let base = fixed_server(EXE_BYTES.to_vec()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("a.part");
+    // Act
+    let got = updater_http(true).download_exact(&format!("{base}/x"), &dest, EXE_BYTES.len() as u64, &|_, _| {}).await.unwrap();
+    // Assert
+    assert_eq!((got.len, got.sha256), (EXE_BYTES.len() as u64, sha256_hex(EXE_BYTES)));
+    assert_eq!(std::fs::read(&dest).unwrap(), EXE_BYTES);
+}
+
+#[tokio::test]
+async fn a_real_download_longer_than_the_manifest_says_is_refused_and_leaves_no_file() {
+    // Arrange: the server's Content-Length is 1,000 and the manifest says 40
+    let base = fixed_server(vec![7u8; 1000]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("a.part");
+    // Act
+    let err = updater_http(true).download_exact(&format!("{base}/x"), &dest, 40, &|_, _| {}).await.unwrap_err();
+    // Assert
+    assert_eq!(err.message, "a downloaded file is not the size it should be");
+    assert!(!dest.exists());
+}
+
+/// Passes everything to `inner`, and records the most bytes a download reported.
+struct Watching {
+    inner: Arc<FakeHttp>,
+    most: Arc<Mutex<u64>>,
+}
+
+#[async_trait]
+impl Http for Watching {
+    async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        self.inner.send(req).await
+    }
+
+    async fn download(&self, url: &str, dest: &Path) -> Result<u64, HttpError> {
+        self.inner.download(url, dest).await
+    }
+
+    async fn download_exact(&self, url: &str, dest: &Path, size: u64, progress: &Progress<'_>) -> Result<streamloop_control::http::Downloaded, HttpError> {
+        let most = self.most.clone();
+        self.inner
+            .download_exact(url, dest, size, &move |got, total| {
+                let mut m = most.lock().unwrap();
+                *m = (*m).max(got);
+                progress(got, total);
+            })
+            .await
+    }
+}
+
+#[tokio::test]
+async fn a_part_that_streams_more_than_its_size_stops_near_the_size_and_leaves_nothing() {
+    // Arrange: the manifest says 40 bytes and the server holds 1,000
+    let h = Harness::new();
+    let mut slate = PartSpec::new("supervisor/slate.mp4", &[5u8; 1000]);
+    slate.size = Some(40);
+    h.offer_with(NEXT, &[slate]);
+    h.runner.push(Ok(RunOutput::ok(NEXT)));
+    let most = Arc::new(Mutex::new(0));
+    let updater = Updater::new(h.options(Arc::new(Watching { inner: h.http.clone(), most: most.clone() })));
+    // Act
+    updater.check().await;
+    updater.wait_for_stage().await;
+    // Assert
+    assert!(*most.lock().unwrap() <= 40, "{} bytes were written", most.lock().unwrap());
+    assert_eq!(updater.status().notice.as_deref(), Some("The download failed: a downloaded file is not the size it should be. It is tried again at the next check."));
+    assert!(h.update_files().is_empty(), "{:?}", h.update_files());
+    assert_eq!(updater.staged_version(), None);
+}
+
+#[tokio::test]
+async fn a_part_whose_content_length_differs_from_its_size_is_refused() {
+    // Arrange
+    let h = Harness::new();
+    let slate = PartSpec::new("supervisor/slate.mp4", b"the new slate");
+    h.offer_with(NEXT, &[slate.clone()]);
+    h.http.route(&slate.url(GH_DOWNLOADS, NEXT), |_| {
+        let mut res = HttpResponse::new(200, "the new slate");
+        res.headers.push(("content-length".into(), "5000".into()));
+        Ok(res)
+    });
+    h.runner.push(Ok(RunOutput::ok(NEXT)));
+    let updater = h.updater();
+    // Act
+    updater.check().await;
+    updater.wait_for_stage().await;
+    // Assert
+    assert!(updater.status().notice.unwrap().contains("not the size it should be"));
+    assert!(h.update_files().is_empty());
+}
+
+/// Writes some bytes of a part to `dest` and then drops the connection.
+struct DroppingHttp {
+    inner: Arc<FakeHttp>,
+    drops: String,
+}
+
+#[async_trait]
+impl Http for DroppingHttp {
+    async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        self.inner.send(req).await
+    }
+
+    async fn download(&self, url: &str, dest: &Path) -> Result<u64, HttpError> {
+        self.inner.download(url, dest).await
+    }
+
+    async fn download_exact(&self, url: &str, dest: &Path, size: u64, progress: &Progress<'_>) -> Result<streamloop_control::http::Downloaded, HttpError> {
+        if url == self.drops {
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::write(dest, b"half of").unwrap();
+            return Err(HttpError::other("the connection was reset"));
+        }
+        self.inner.download_exact(url, dest, size, progress).await
+    }
+}
+
+#[tokio::test]
+async fn a_connection_dropped_mid_part_leaves_no_part_no_folder_and_no_record() {
+    // Arrange: the exe arrives whole, then the slate's connection drops after a few bytes
+    let h = Harness::new();
+    let deno = PartSpec::new("yt-dlp/deno.exe", b"deno, whole");
+    let slate = PartSpec::new("supervisor/slate.mp4", b"the new slate");
+    h.offer_with(NEXT, &[deno, slate.clone()]);
+    h.runner.push(Ok(RunOutput::ok(NEXT)));
+    let http = Arc::new(DroppingHttp { inner: h.http.clone(), drops: slate.url(GH_DOWNLOADS, NEXT) });
+    let updater = Updater::new(h.options(http));
+    // Act
+    updater.check().await;
+    updater.wait_for_stage().await;
+    // Assert
+    assert_eq!(updater.status().notice.as_deref(), Some("The download failed: the connection was reset. It is tried again at the next check."));
+    assert!(!h.staged_parts_dir().exists());
+    assert!(!h.layout.staged_record.exists());
+    assert!(h.update_files().is_empty(), "{:?}", h.update_files());
+    assert_eq!(updater.staged_version(), None);
+}
+
+#[tokio::test]
+async fn an_oversized_manifest_is_refused_before_it_is_read() {
+    // Arrange: 2 MiB of manifest
+    let h = Harness::new();
+    h.offer(NEXT);
+    h.http.respond(&manifest_url(NEXT), 200, &" ".repeat(2 * 1024 * 1024));
+    let updater = h.updater();
+    // Act
+    updater.check().await;
+    updater.wait_for_stage().await;
+    // Assert
+    let notice = updater.status().notice.unwrap();
+    assert!(notice.starts_with("The download failed: the manifest file could not be read (a downloaded file is not the size it should be)"), "{notice}");
+    assert!(h.update_files().is_empty());
+}
+
+#[tokio::test]
+async fn an_asset_url_with_a_dot_segment_or_a_backslash_is_never_offered() {
+    for (what, base) in [
+        ("a dot segment", format!("{GH_DOWNLOADS}/../../evil")),
+        ("a backslash", format!("{GH_DOWNLOADS}\\..\\evil")),
+    ] {
+        // Arrange
+        let h = Harness::new();
+        h.http.respond(GITHUB_RELEASES_URL, 200, &json!([release_json(NEXT, &complete_names(NEXT), &base)]).to_string());
+        let updater = h.updater();
+        // Act
+        let info = updater.check().await;
+        // Assert
+        assert_eq!(info.status, UpdateStatus::Error, "{what}");
+        assert!(info.error.unwrap().starts_with("Untrusted download URL domain: "), "{what}");
+        assert_eq!(h.http.requests().len(), 1, "{what}: only the release list was asked for");
+    }
 }

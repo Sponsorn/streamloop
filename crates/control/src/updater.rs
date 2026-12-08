@@ -13,13 +13,13 @@ use serde::{Deserialize, Serialize};
 use streamloop_common::api::SupervisorStatus;
 use streamloop_common::github::{self, download_allowed, has_dot_segment};
 use streamloop_common::manifest::{self, Manifest, ManifestError, Part};
-use streamloop_common::parts::{parts_to_stage, Hashing, PartCache};
+use streamloop_common::parts::{parts_to_stage, PartCache};
 use streamloop_common::paths::Layout;
 use streamloop_common::update_files::StagedRecord;
 use tokio::sync::OwnedMutexGuard;
 
 use crate::clock::Clock;
-use crate::http::{Http, HttpErrorKind, HttpRequest, ReqwestHttp};
+use crate::http::{Downloaded, Http, HttpErrorKind, HttpRequest, ReqwestHttp};
 use crate::runner::{RunErrorKind, RunSpec, Runner};
 
 pub const GITHUB_RELEASES_URL: &str = "https://api.github.com/repos/Sponsorn/streamloop/releases?per_page=50";
@@ -42,7 +42,9 @@ const STAGE_CUT_OFF: &str = "it stopped before it finished";
 const GITHUB_SILENT: &str = "GitHub did not answer within 10 seconds.";
 const UPDATE_NOW: &str = "Update Now installs it and restarts the stream.";
 const NOT_SIGNED: &str = "it was not signed by StreamLoop";
-const WRONG_SIZE: &str = "a downloaded file is not the size it should be";
+const WRONG_SIZE: &str = crate::http::WRONG_SIZE;
+/// A manifest or a signature is a few KB; anything near this size is not one.
+const SMALL_ASSET_MAX: u64 = 1024 * 1024;
 const WRONG_CHECKSUM: &str = "the checksum does not match";
 /// Said by `stage` while a control process under `START.bat` runs: it hands over to the keeper soon, and a part
 /// landed under `START.bat` could not be rolled back by it.
@@ -567,7 +569,7 @@ impl Inner {
         };
         let assets = select_release_assets(release).expect("pick_release takes only releases with an exe, a manifest and its signature");
         for url in [&assets.exe_url, &assets.manifest_url, &assets.signature_url] {
-            if !self.allowed(url) {
+            if !self.url_is_plain(url) {
                 return Err(format!("Untrusted download URL domain: {url}"));
             }
         }
@@ -605,6 +607,7 @@ impl Inner {
         let mut req = HttpRequest::get(url);
         req.headers = vec![("User-Agent".into(), self.user_agent())];
         req.timeout = Some(GITHUB_TIMEOUT);
+        req.max_body = Some(SMALL_ASSET_MAX);
         let res = match tokio::time::timeout(GITHUB_TIMEOUT, self.http.send(req)).await {
             Err(_) => return Err(format!("{url} did not answer within 10 seconds")),
             Ok(Err(e)) => return Err(e.message),
@@ -759,8 +762,8 @@ impl Inner {
             }
         };
         tracing::info!(%url, "Downloading a file of the update");
-        let outcome = match self.http.download_with_progress(url, dest, &report).await {
-            Ok(_) => check_file(dest, size, sha256).await,
+        let outcome = match self.http.download_exact(url, dest, size, &report).await {
+            Ok(got) => check_downloaded(&got, size, sha256),
             Err(e) => Err(e.message),
         };
         if outcome.is_err() {
@@ -789,7 +792,11 @@ impl Inner {
 
     /// Removes everything an earlier staging left, `_update\landed` aside.
     fn clear_staging(&self) -> Result<(), String> {
-        for file in [self.part_path(), self.layout.staged_exe.clone(), self.layout.staged_record.clone(), self.layout.staged_manifest.clone()] {
+        // The record goes first: if a later removal fails, no marker is left beside a changed set of files.
+        let mut record_tmp = self.layout.staged_record.clone().into_os_string();
+        record_tmp.push(".tmp");
+        let files = [self.layout.staged_record.clone(), PathBuf::from(record_tmp), self.layout.staged_manifest.clone(), self.part_path(), self.layout.staged_exe.clone()];
+        for file in files {
             if let Err(e) = std::fs::remove_file(&file) {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     return Err(format!("an earlier {} could not be removed ({e})", file.display()));
@@ -850,24 +857,14 @@ fn remove_file(path: &Path) {
 
 /// A downloaded file is what the manifest says: the size first, which tells a cut-off download from a wrong one,
 /// then the SHA-256.
-async fn check_file(path: &Path, size: u64, sha256: &str) -> Result<(), String> {
-    let file = path.to_path_buf();
-    let (hash, len) = tokio::task::spawn_blocking(move || -> std::io::Result<(String, u64)> {
-        let mut hashing = Hashing::new(std::io::sink());
-        std::io::copy(&mut std::fs::File::open(&file)?, &mut hashing)?;
-        let (_, hash, len) = hashing.finish();
-        Ok((hash, len))
-    })
-    .await
-    .map_err(|e| format!("a downloaded file could not be checked ({e})"))?
-    .map_err(|e| format!("a downloaded file could not be read ({e})"))?;
-    if len < size {
+fn check_downloaded(got: &Downloaded, size: u64, sha256: &str) -> Result<(), String> {
+    if got.len < size {
         return Err(STAGE_CUT_OFF.into());
     }
-    if len != size {
+    if got.len != size {
         return Err(WRONG_SIZE.into());
     }
-    if hash != sha256 {
+    if got.sha256 != sha256 {
         return Err(WRONG_CHECKSUM.into());
     }
     Ok(())

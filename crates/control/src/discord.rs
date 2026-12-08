@@ -510,6 +510,7 @@ impl Inner {
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: Some(body.to_compact().into_bytes()),
             timeout: Some(POST_TIMEOUT),
+            max_body: None,
         };
         match self.http.send(req).await {
             Ok(res) if res.status == 429 => {
