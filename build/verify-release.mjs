@@ -1,6 +1,6 @@
 // node build/verify-release.mjs <zip>
 // Checks a release ZIP against the install layout, then runs its streamloop.exe with --version and
-// its token server until /ping answers, and expects the version in the ZIP's file name from both.
+// its token server until /ping answers, and expects the version in the ZIP's file name from the exe and the version in tokenserver/Cargo.toml from the token server.
 // A streamloop-vX.Y.Z.exe beside the ZIP must be the same file as the one inside.
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -46,6 +46,11 @@ if (!name) {
   process.exit(2);
 }
 const version = name[1];
+const potVersion = readFileSync(join(import.meta.dirname, '..', 'tokenserver', 'Cargo.toml'), 'utf-8').match(/^version = "(\d+\.\d+\.\d+)"/m)?.[1];
+if (!potVersion) {
+  console.error('no version line in tokenserver/Cargo.toml');
+  process.exit(1);
+}
 
 const entries = execFileSync(TAR, ['-tf', zip], { encoding: 'utf-8', maxBuffer: 1 << 28, windowsHide: true })
   .split(/\r?\n/)
@@ -63,7 +68,7 @@ async function checkExes(work) {
   const printed = execFileSync(exe, ['--version'], { encoding: 'utf-8', cwd: work, timeout: 10000, windowsHide: true }).trim();
   if (printed !== version) return `${basename(zip)}: streamloop.exe --version printed "${printed}", expected "${version}"`;
   const pot = await tokenServerIdentity(join(work, 'streamloop', 'supervisor', 'streamloop-pot.exe'), work);
-  if (pot !== `streamloop-pot ${version}`) return `${basename(zip)}: the token server gave ${JSON.stringify(pot)}, expected "streamloop-pot ${version}"`;
+  if (pot !== `streamloop-pot ${potVersion}`) return `${basename(zip)}: the token server gave ${JSON.stringify(pot)}, expected "streamloop-pot ${potVersion}"`;
   const loose = join(dirname(zip), `streamloop-v${version}.exe`);
   const hash = (p) => createHash('sha256').update(readFileSync(p)).digest('hex');
   if (existsSync(loose) && hash(loose) !== hash(exe)) return `${basename(loose)} differs from the streamloop.exe inside ${basename(zip)}`;
@@ -81,4 +86,4 @@ if (problem) {
   console.error(problem);
   process.exit(1);
 }
-console.log(`${basename(zip)}: ${entries.length} entries, layout complete, streamloop.exe --version ${version}, token server streamloop-pot ${version}`);
+console.log(`${basename(zip)}: ${entries.length} entries, layout complete, streamloop.exe --version ${version}, token server streamloop-pot ${potVersion}`);

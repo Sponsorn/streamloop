@@ -121,7 +121,7 @@ fn the_release_build_ships_no_node_and_writes_no_node_version() {
 }
 
 #[test]
-fn token_server_and_workspace_versions_match() {
+fn the_token_server_has_its_own_version() {
     // Arrange
     let manifest = read("tokenserver/Cargo.toml");
     let version = manifest
@@ -130,5 +130,10 @@ fn token_server_and_workspace_versions_match() {
         .expect("a version line in tokenserver/Cargo.toml");
 
     // Assert
-    assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    let parts: Vec<&str> = version.split('.').collect();
+    assert!(
+        parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())),
+        "the token server's version {version:?} is not a plain X.Y.Z"
+    );
+    assert_ne!(version, env!("CARGO_PKG_VERSION"), "the token server carries the workspace's version, not its own");
 }

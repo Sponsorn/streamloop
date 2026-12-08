@@ -421,6 +421,13 @@ mod tests {
     }
 
     #[test]
+    fn ping_names_the_token_servers_own_version() {
+        let (_, b) = handle("GET", "/ping", None, b"", &Fake { fail: false }, 1.0);
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["implementation"], "streamloop-pot 1.0.0");
+    }
+
+    #[test]
     fn get_pot_refuses_anything_but_json() {
         let (s, b) = handle("POST", "/get_pot", Some("text/plain"), b"{}", &Fake { fail: false }, 1.0);
         assert_eq!(s, 415);
