@@ -371,7 +371,7 @@ pub async fn land(deps: &LandingDeps) -> Result<(), String> {
         }
     };
     let mut running = Running { gate: &deps.gate, went_through: false };
-    let mut landing = Landing { deps, progress: None, held: false, suspended: false, landed_written: false, swapped: false, ended: false };
+    let mut landing = Landing { deps, progress: None, held: false, suspended: false, landed_written: false, swapped: false, swap_in_flight: Arc::new(AtomicBool::new(false)), ended: false };
     let result = landing.run().await;
     landing.ended = true;
     running.went_through = result.is_ok();
@@ -387,7 +387,37 @@ struct Landing<'a> {
     suspended: bool,
     landed_written: bool,
     swapped: bool,
+    /// True while the blocking swap runs, which keeps going after this landing is dropped.
+    swap_in_flight: Arc<AtomicBool>,
     ended: bool,
+}
+
+/// Clears the flag when the blocking swap ends, however it ends.
+struct ClearOnDrop(Arc<AtomicBool>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Runs the swap on a blocking thread, with `in_flight` set from before it starts until it ends.
+fn spawn_swap(fs: Arc<dyn Fs>, layout: Layout, parts: Vec<String>, in_flight: Arc<AtomicBool>) -> tokio::task::JoinHandle<Result<(), String>> {
+    in_flight.store(true, Ordering::SeqCst);
+    tokio::task::spawn_blocking(move || {
+        let _clear = ClearOnDrop(in_flight);
+        update_files::swap_in(fs.as_ref(), &layout, &parts)
+    })
+}
+
+/// For a landing dropped before its swap: puts a cut-off exe back and removes the record. While the swap
+/// still runs it does neither, so the next start confirms or rolls back whatever the swap leaves.
+fn undo_unswapped(layout: &Layout, swap_in_flight: &AtomicBool) {
+    if swap_in_flight.load(Ordering::SeqCst) {
+        return;
+    }
+    update_files::restore_cut_off_exe(&RealFs, layout);
+    let _ = std::fs::remove_file(&layout.landed);
 }
 
 impl Drop for Landing<'_> {
@@ -396,11 +426,9 @@ impl Drop for Landing<'_> {
             return;
         }
         // After the swap the next start confirms the update, so its progress stays `running` for that check.
-        if !self.swapped {
-            let layout = &self.deps.layout;
+        if !self.swapped && !self.swap_in_flight.load(Ordering::SeqCst) {
             if self.landed_written {
-                update_files::restore_cut_off_exe(&RealFs, layout);
-                let _ = std::fs::remove_file(&layout.landed);
+                undo_unswapped(&self.deps.layout, &self.swap_in_flight);
             }
             if let Some(p) = self.progress.as_mut() {
                 let step = p.state.step;
@@ -524,7 +552,7 @@ impl<'a> Landing<'a> {
         record.write(&layout.landed).map_err(|e| format!("_update\\landed could not be written ({e})."))?;
         self.landed_written = true;
         let (swap_layout, parts) = (layout.clone(), record.parts.clone());
-        let swapped = tokio::task::spawn_blocking(move || update_files::swap_in(&RealFs, &swap_layout, &parts)).await;
+        let swapped = spawn_swap(Arc::new(RealFs), swap_layout, parts, self.swap_in_flight.clone()).await;
         let Err(reason) = swapped.unwrap_or_else(|e| Err(format!("The file swap stopped ({e})."))) else { return Ok(()) };
         if let Err(e) = std::fs::remove_file(&layout.landed) {
             tracing::error!(error = %e, "Could not remove _update\\landed after a landing that failed");
@@ -854,6 +882,47 @@ async fn keep_rolled_back(layout: &Layout, record: &LandedRecord) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    /// Blocks every rename until the test sends a go-ahead.
+    struct BlockedFs(Mutex<mpsc::Receiver<()>>);
+
+    impl Fs for BlockedFs {
+        fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
+            self.0.lock().unwrap().recv().unwrap();
+            Ok(())
+        }
+
+        fn exists(&self, _: &Path) -> bool {
+            true
+        }
+
+        fn remove(&self, _: &Path) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_landing_dropped_while_the_swap_runs_leaves_the_record_for_the_next_start() {
+        // Arrange: a swap blocked inside its first rename, and the record on disk
+        let (_dir, layout) = install_with(&["_update/landed"]);
+        let (go, wait) = mpsc::channel();
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let swap = spawn_swap(Arc::new(BlockedFs(Mutex::new(wait))), layout.clone(), Vec::new(), in_flight.clone());
+        // Act: the landing is dropped now
+        undo_unswapped(&layout, &in_flight);
+        // Assert
+        assert!(in_flight.load(Ordering::SeqCst));
+        assert!(layout.landed.exists());
+        // Act: the swap ends, and a later drop may clean up
+        go.send(()).unwrap();
+        go.send(()).unwrap();
+        swap.await.unwrap().unwrap();
+        undo_unswapped(&layout, &in_flight);
+        // Assert
+        assert!(!in_flight.load(Ordering::SeqCst));
+        assert!(!layout.landed.exists());
+    }
 
     /// An install in a temp folder holding `files`, each a path below the root with `/` between its parts.
     fn install_with(files: &[&str]) -> (tempfile::TempDir, Layout) {
