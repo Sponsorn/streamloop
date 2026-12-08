@@ -107,12 +107,24 @@ for (const part of manifest.parts) {
   if (typeof part.update !== 'boolean' || !part.version) fail(`${part.path}: no version or update flag`);
   const file = join(dist, 'parts', decodeURIComponent(part.url.split('/').pop()));
   if (!existsSync(file)) {
+    if (part.url.startsWith(`${RELEASE_DOWNLOAD_BASE}/v${version}/`)) fail(`${part.path}: the manifest names ${basename(file)} as an asset of this release, but dist\\parts has no such file`);
     notes.push(`${part.path} is hosted by an earlier release`);
     continue;
   }
   if (sha256Of(file) !== part.sha256 || statSync(file).size !== part.size) fail(`${basename(file)} differs from the manifest's checksum or size`);
   hosted.set(part.path, file);
 }
+const uploadFile = join(dist, 'upload.txt');
+if (!existsSync(uploadFile)) fail('upload.txt is missing');
+const listedUploads = readFileSync(uploadFile, 'utf-8').split(/\r?\n/).filter(Boolean);
+const expectedUploads = [
+  `streamloop-v${version}.exe`, `streamloop-v${version}.json`, `streamloop-v${version}.json.sig`,
+  ...(version === BRIDGE_VERSION ? [`streamloop-v${version}.zip`, `streamloop-v${version}.sha256`, `streamloop-v${version}.exe.sha256`] : []),
+  ...manifest.parts.filter((p) => p.url.startsWith(`${RELEASE_DOWNLOAD_BASE}/v${version}/`)).map((p) => `parts\\${decodeURIComponent(p.url.split('/').pop())}`),
+];
+for (const line of listedUploads) if (!existsSync(join(dist, ...line.split('\\')))) fail(`upload.txt lists ${line}, which is not in ${dist}`);
+const missingUploads = expectedUploads.filter((f) => !listedUploads.includes(f));
+if (missingUploads.length) fail(`upload.txt does not list: ${missingUploads.join(', ')}`);
 if (manifest.parts.find((p) => p.path === 'yt-dlp/yt-dlp.exe').update !== false) fail('yt-dlp must be install only');
 
 const pot = manifest.parts.find((p) => p.path === 'supervisor/streamloop-pot.exe');

@@ -1,5 +1,5 @@
 // Pure helpers for the release manifest: no network, no files, so tests call them directly.
-import { createPrivateKey, generateKeyPairSync, sign } from 'node:crypto';
+import { createPrivateKey, createPublicKey, generateKeyPairSync, sign } from 'node:crypto';
 import { PART_PATHS } from './release-layout.js';
 
 export const BRIDGE_VERSION = '3.3.0';
@@ -31,7 +31,8 @@ export function buildManifest({ version, exe, parts, previous }) {
     const part = parts.find((p) => p.path === path);
     if (!part) throw new Error(`the build made no part for ${path}`);
     const hosted = previous?.parts?.find((p) => p.path === part.path && p.sha256 === part.sha256);
-    let url = hosted?.url;
+    // The previous manifest was downloaded unverified, so only a StreamLoop release asset url is carried over.
+    let url = typeof hosted?.url === 'string' && hosted.url.startsWith(`${RELEASE_DOWNLOAD_BASE}/v`) ? hosted.url : undefined;
     if (!url) {
       const asset = partAssetName(part.path, part.version, part.sha256);
       url = `${RELEASE_DOWNLOAD_BASE}/v${version}/${asset}`;
@@ -64,4 +65,21 @@ export function makeTestKeyPair() {
     privatePem: privateKey.export({ type: 'pkcs8', format: 'pem' }),
     publicKeyB64: spki.subarray(spki.length - 32).toString('base64'),
   };
+}
+
+/** The lines of upload.txt: the release's own files (the bridge ZIP and checksums too), then the new part assets. */
+export function uploadLines(version, upload) {
+  const { always, bridge } = releaseOutputs(version);
+  return [...always, ...bridge, ...upload.map((asset) => `parts\\${asset}`)];
+}
+
+/** The public key of a PEM private key, as base64 of its 32 raw bytes. Throws when the PEM does not parse. */
+export function publicKeyB64FromPem(privatePem) {
+  const spki = createPublicKey(createPrivateKey(privatePem)).export({ type: 'spki', format: 'der' });
+  return spki.subarray(spki.length - 32).toString('base64');
+}
+
+/** Whether two base64 public keys are the same 32 bytes. */
+export function sameKey(a, b) {
+  return Buffer.from(a.trim(), 'base64').equals(Buffer.from(b.trim(), 'base64'));
 }

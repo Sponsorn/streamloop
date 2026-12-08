@@ -7,6 +7,9 @@ import {
   partAssetName,
   releaseOutputs,
   signManifest,
+  uploadLines,
+  publicKeyB64FromPem,
+  sameKey,
 } from '../manifest.mjs';
 import { PART_PATHS } from '../release-layout.js';
 
@@ -122,5 +125,44 @@ describe('signManifest', () => {
     const key = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), raw]), format: 'der', type: 'spki' });
     expect(verify(null, bytes, key, Buffer.from(sig, 'base64'))).toBe(true);
     expect(verify(null, Buffer.from('{"version":"3.3.1"}\n'), key, Buffer.from(sig, 'base64'))).toBe(false);
+  });
+});
+
+describe('fix round 1', () => {
+  test('a part url that is not a StreamLoop release asset is never carried over and the part counts as new', () => {
+    // Arrange
+    const first = buildManifest({ version: '3.3.0', exe, parts: builtParts(), previous: null }).manifest;
+    const tampered = { ...first, parts: first.parts.map((p) => (p.path === 'ffmpeg/ffmpeg.exe' ? { ...p, url: 'https://evil.example/ffmpeg.exe' } : p)) };
+
+    // Act
+    const next = buildManifest({ version: '3.3.1', exe, parts: builtParts(), previous: tampered });
+
+    // Assert
+    expect(next.manifest.parts.find((p) => p.path === 'ffmpeg/ffmpeg.exe').url).toContain('/download/v3.3.1/ffmpeg-8.0.exe');
+    expect(next.upload).toEqual(['ffmpeg-8.0.exe']);
+  });
+
+  test('the bridge version lists the ZIP and both checksum files for upload', () => {
+    // Act
+    const lines = uploadLines('3.3.0', ['ffmpeg-8.0.exe']);
+
+    // Assert
+    expect(lines).toEqual([
+      'streamloop-v3.3.0.exe', 'streamloop-v3.3.0.json', 'streamloop-v3.3.0.json.sig',
+      'streamloop-v3.3.0.zip', 'streamloop-v3.3.0.sha256', 'streamloop-v3.3.0.exe.sha256',
+      'parts\\ffmpeg-8.0.exe',
+    ]);
+    expect(uploadLines('3.3.1', [])).toEqual(['streamloop-v3.3.1.exe', 'streamloop-v3.3.1.json', 'streamloop-v3.3.1.json.sig']);
+  });
+
+  test('a PEM public half equals its own key and differs from another', () => {
+    // Arrange
+    const a = makeTestKeyPair();
+    const b = makeTestKeyPair();
+
+    // Act + Assert
+    expect(sameKey(publicKeyB64FromPem(a.privatePem), a.publicKeyB64)).toBe(true);
+    expect(sameKey(publicKeyB64FromPem(a.privatePem), b.publicKeyB64)).toBe(false);
+    expect(() => publicKeyB64FromPem('not a key')).toThrow();
   });
 });

@@ -29,7 +29,7 @@ import { mkdirSync, cpSync, existsSync, rmSync, writeFileSync, readFileSync, sta
 import { join, resolve } from 'path';
 import { pipeline } from 'stream/promises';
 import { BRIDGE_ZIP_LAYOUT } from './release-layout.js';
-import { buildManifest, makeTestKeyPair, partAssetName, releaseOutputs, signManifest } from './manifest.mjs';
+import { buildManifest, makeTestKeyPair, partAssetName, publicKeyB64FromPem, releaseOutputs, sameKey, signManifest, uploadLines } from './manifest.mjs';
 
 // Every part's bytes change only on purpose: each download is checked against its SHA-256 and a mismatch fails the build.
 // The checksums come from the publishers' own files (deno's .sha256sum, yt-dlp's SHA2-256SUMS, gyan.dev's and the plugin's release).
@@ -102,7 +102,16 @@ async function main() {
   let privatePem;
   let testKey = null;
   if (signingKey) {
-    privatePem = readFileSync(signingKey, 'utf-8');
+    try {
+      privatePem = readFileSync(signingKey, 'utf-8');
+    } catch {
+      throw new Error(`STREAMLOOP_SIGNING_KEY names ${signingKey}, which cannot be read`);
+    }
+    try {
+      publicKeyB64FromPem(privatePem);
+    } catch {
+      throw new Error(`STREAMLOOP_SIGNING_KEY names ${signingKey}, which is not an Ed25519 private key in PEM form`);
+    }
   } else {
     testKey = makeTestKeyPair();
     privatePem = testKey.privatePem;
@@ -119,6 +128,12 @@ async function main() {
   execSync('cargo build --release -p streamloop', { cwd: ROOT, stdio: 'inherit', windowsHide: true });
   const builtExe = join(ROOT, 'target', 'release', 'streamloop.exe');
   cpSync(builtExe, join(DIST, exeFilename));
+  if (!testKey) {
+    const builtIn = execFileSync(join(DIST, exeFilename), ['--release-key'], { encoding: 'utf-8', timeout: 10000, windowsHide: true }).trim();
+    if (!sameKey(publicKeyB64FromPem(privatePem), builtIn)) {
+      throw new Error('The key named by STREAMLOOP_SIGNING_KEY is not the release key built into streamloop.exe (RELEASE_PUBLIC_KEY), so installs would refuse this release. Nothing was signed.');
+    }
+  }
 
   // tokenserver/ is no workspace member: its .cargo/config.toml (static CRT) applies only from its own folder.
   // RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS in the environment override that file and drop +crt-static, so the build runs without them.
@@ -174,13 +189,13 @@ async function main() {
     writeFileSync(join(DIST, 'test-release-key.txt'), testKey.publicKeyB64);
     writeFileSync(join(DIST, 'TEST-SIGNED'), 'Signed with a throwaway key. Do not upload.\n');
   }
-  writeFileSync(join(DIST, 'upload.txt'), `${[...outputs.always, ...upload.map((a) => `parts\\${a}`)].join('\r\n')}\r\n`);
+  writeFileSync(join(DIST, 'upload.txt'), `${uploadLines(version, upload).join('\r\n')}\r\n`);
   console.log(`Parts to upload: ${upload.length} of ${partInputs.length}`);
 
   if (outputs.bridge.length) await writeBridge(version, exeFilename, files);
   rmSync(WORK, { recursive: true, force: true });
 
-  execFileSync(process.execPath, [join(ROOT, 'build', 'verify-release.mjs'), DIST], { stdio: 'inherit', windowsHide: true });
+  execFileSync(process.execPath, [join(ROOT, 'build', 'verify-release.mjs'), DIST, ...(testKey ? [] : ['--release'])], { stdio: 'inherit', windowsHide: true });
 
   console.log('\nRelease built:');
   for (const f of [...outputs.always, ...outputs.bridge, 'upload.txt']) console.log(`  ${join(DIST, f)}`);
