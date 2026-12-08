@@ -9,7 +9,6 @@
 mod detach;
 mod dispatch;
 mod keeper;
-#[cfg_attr(not(test), expect(dead_code, reason = "only a keeper started with --adopt opens a process by PID, and keeper_main refuses --adopt"))]
 mod process_watch;
 mod ui_mode;
 

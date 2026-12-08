@@ -3,6 +3,7 @@
 
 use std::io;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::keeper::Running;
 
@@ -75,6 +76,27 @@ impl Running for Watched {
     fn wait(&mut self) -> Option<i32> {
         None
     }
+
+    #[cfg(windows)]
+    fn wait_for(&mut self, timeout: Duration) -> Option<Option<i32>> {
+        ended_within(self.raw(), timeout).then(|| self.wait())
+    }
+
+    #[cfg(not(windows))]
+    fn wait_for(&mut self, _timeout: Duration) -> Option<Option<i32>> {
+        Some(None)
+    }
+}
+
+/// Waits up to `timeout` for the process behind `handle`; false only when it still runs then. A wait that fails counts
+/// as an end, so the caller goes on to read the exit code, which fails the same way.
+#[cfg(windows)]
+pub fn ended_within(handle: windows_sys::Win32::Foundation::HANDLE, timeout: Duration) -> bool {
+    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+    use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+    let ms = u32::try_from(timeout.as_millis()).unwrap_or(INFINITE - 1).min(INFINITE - 1);
+    // SAFETY: the caller keeps the handle open for the call.
+    unsafe { WaitForSingleObject(handle, ms) != WAIT_TIMEOUT }
 }
 
 #[cfg(windows)]
@@ -135,6 +157,20 @@ mod tests {
         assert_eq!(watched.pid(), child.id());
         assert_eq!(code, Some(75));
         let _ = child.wait();
+    }
+
+    #[test]
+    fn a_watched_process_is_waited_on_for_at_most_the_timeout() {
+        // Arrange: cmd.exe that exits 75 after about a second
+        let child = cmd("ping -n 2 127.0.0.1 >nul & exit 75");
+        let mut watched = open_process(child.id(), &system32().join("cmd.exe")).expect("cmd.exe is the expected exe");
+
+        // Act
+        let early = watched.wait_for(Duration::from_millis(50));
+        let late = watched.wait_for(Duration::from_secs(30));
+
+        // Assert
+        assert_eq!((early, late), (None, Some(Some(75))));
     }
 
     #[test]
