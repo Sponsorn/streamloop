@@ -237,6 +237,29 @@ pub fn put_back_cut_off_parts(fs: &dyn Fs, layout: &Layout, parts: &[String]) ->
     if failed.is_empty() { Ok(()) } else { Err(failed.join(" ")) }
 }
 
+/// After a rollback: moves `_update\landed` to `data\update-rolled-back`, so that version waits for Update Now, or
+/// writes it there when the move fails; then removes `_update\` once the record has left. Returns what went wrong.
+pub fn keep_rolled_back(fs: &dyn Fs, layout: &Layout, record: &LandedRecord) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Err(e) = std::fs::create_dir_all(&layout.data) {
+        problems.push(format!("Could not create data ({e})."));
+    }
+    if let Err(e) = fs.rename(&layout.landed, &layout.rolled_back) {
+        problems.push(format!("Could not move _update\\landed ({e}); writing data\\update-rolled-back instead."));
+        if let Err(e) = record.write(&layout.rolled_back).and_then(|()| fs.remove(&layout.landed)) {
+            problems.push(format!("Could not record the rollback ({e})."));
+        }
+    }
+    if !fs.exists(&layout.landed) {
+        if let Err(e) = std::fs::remove_dir_all(&layout.update_dir) {
+            if e.kind() != io::ErrorKind::NotFound {
+                problems.push(format!("Could not remove _update ({e})."));
+            }
+        }
+    }
+    problems
+}
+
 /// A file that is not there counts as removed.
 fn removed(fs: &dyn Fs, p: &Path) -> bool {
     match fs.remove(p) {
@@ -687,6 +710,71 @@ mod tests {
         assert!(reason.starts_with("yt-dlp\\deno.exe could not be renamed to yt-dlp\\deno.exe.bad ("), "{reason}");
         assert_eq!(fs.content(&l.part(PARTS[0])).as_deref(), Some("old part"));
         assert_eq!(fs.content(&l.part(PARTS[1])).as_deref(), Some("new part"));
+    }
+
+    /// The disk, with every rename refused, and every remove too when `removes` is false.
+    struct Refusing {
+        removes: bool,
+    }
+
+    impl Fs for Refusing {
+        fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(5))
+        }
+
+        fn exists(&self, p: &Path) -> bool {
+            RealFs.exists(p)
+        }
+
+        fn remove(&self, p: &Path) -> io::Result<()> {
+            if self.removes { RealFs.remove(p) } else { Err(io::Error::from_raw_os_error(5)) }
+        }
+    }
+
+    /// A temp install whose rollback is done, with the record still in `_update\` beside what was staged.
+    fn rolled_back_install() -> (tempfile::TempDir, Layout) {
+        let dir = tempfile::tempdir().unwrap();
+        let l = Layout::new(dir.path());
+        std::fs::create_dir_all(&l.update_dir).unwrap();
+        std::fs::write(&l.staged_record, "{}").unwrap();
+        record().write(&l.landed).unwrap();
+        (dir, l)
+    }
+
+    #[test]
+    fn keep_rolled_back_moves_the_record_to_data_and_removes_update() {
+        // Arrange: no `data\` yet
+        let (_dir, l) = rolled_back_install();
+        // Act
+        let problems = keep_rolled_back(&RealFs, &l, &record());
+        // Assert
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(LandedRecord::read(&l.rolled_back), Some(record()));
+        assert!(!l.landed.exists() && !l.update_dir.exists());
+    }
+
+    #[test]
+    fn keep_rolled_back_writes_the_record_when_the_move_is_refused() {
+        // Arrange
+        let (_dir, l) = rolled_back_install();
+        // Act
+        let problems = keep_rolled_back(&Refusing { removes: true }, &l, &record());
+        // Assert
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(LandedRecord::read(&l.rolled_back), Some(record()));
+        assert!(!l.landed.exists() && !l.update_dir.exists());
+    }
+
+    #[test]
+    fn keep_rolled_back_leaves_update_while_the_record_is_still_there() {
+        // Arrange: the move refused, and `landed` held so it cannot go either
+        let (_dir, l) = rolled_back_install();
+        // Act
+        let problems = keep_rolled_back(&Refusing { removes: false }, &l, &record());
+        // Assert
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(LandedRecord::read(&l.landed), Some(record()));
+        assert!(l.staged_record.exists());
     }
 
     #[test]

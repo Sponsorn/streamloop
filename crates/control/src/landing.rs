@@ -254,11 +254,6 @@ fn failure_text(s: &UpdateState) -> String {
     format!("The update to {} failed at {}: {reason}. Still on {}.", s.to, s.step.label(), s.from)
 }
 
-async fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
-    let (from, to) = (from.to_path_buf(), to.to_path_buf());
-    tokio::task::spawn_blocking(move || RealFs.rename(&from, &to)).await.map_err(io::Error::other)?
-}
-
 fn now_iso(clock: &dyn Clock) -> String {
     iso(clock.now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64))
 }
@@ -1038,14 +1033,13 @@ fn remove_with(fs: &dyn Fs, path: &Path) -> io::Result<()> {
 }
 
 async fn roll_back(deps: &LandingDeps, record: &LandedRecord, progress: Option<Progress<'_>>, reason: String) -> Confirmation {
-    let layout = &deps.layout;
     tracing::error!(to = %record.to, from = %record.from, %reason, "The update did not come up; rolling back");
     deps.launcher.suspend();
     if let Err(e) = swap_back(deps, record).await {
         keep_after_failed_rollback(deps, record, progress, &e).await;
         return Confirmation::Confirmed;
     }
-    keep_rolled_back(layout, record).await;
+    keep_rolled_back(deps, record).await;
     stop_supervisor(deps).await;
     // A held stream stays held; anything else goes back on air on the old exe.
     if !record.held && !deps.launcher.is_stopped_by_user() {
@@ -1115,23 +1109,13 @@ async fn put_back_cut_off_parts(deps: &LandingDeps, record: &LandedRecord) -> Re
 }
 
 /// Moves `_update\landed` to `data\update-rolled-back`, which keeps the version from landing by itself again.
-async fn keep_rolled_back(layout: &Layout, record: &LandedRecord) {
-    if let Err(e) = std::fs::create_dir_all(&layout.data) {
-        tracing::warn!(error = %e, "Could not create data");
-    }
-    if let Err(e) = rename_with_retry(&layout.landed, &layout.rolled_back).await {
-        tracing::warn!(error = %e, "Could not move _update\\landed; writing data\\update-rolled-back instead");
-        if let Err(e) = record.write(&layout.rolled_back).and_then(|()| std::fs::remove_file(&layout.landed)) {
-            tracing::error!(error = %e, "Could not record the rollback");
-        }
-    }
-    // Once the record has left, `_update\` holds only what the failed version was staged with.
-    if !layout.landed.exists() {
-        if let Err(e) = std::fs::remove_dir_all(&layout.update_dir) {
-            if e.kind() != io::ErrorKind::NotFound {
-                tracing::warn!(error = %e, "Could not remove _update");
-            }
-        }
+async fn keep_rolled_back(deps: &LandingDeps, record: &LandedRecord) {
+    let (fs, layout, record) = (deps.fs.clone(), deps.layout.clone(), record.clone());
+    let problems = tokio::task::spawn_blocking(move || update_files::keep_rolled_back(fs.as_ref(), &layout, &record))
+        .await
+        .unwrap_or_else(|e| vec![format!("Could not record the rollback ({e}).")]);
+    for problem in problems {
+        tracing::warn!("{problem}");
     }
 }
 

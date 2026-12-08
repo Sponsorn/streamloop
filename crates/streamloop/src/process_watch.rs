@@ -139,16 +139,40 @@ mod tests {
 
     #[test]
     fn a_pid_with_no_process_is_refused() {
-        // Arrange: a PID that was taken and is free again, with nothing holding the process open
+        // Arrange: a PID that was taken and is free again, and an exe no process runs, so a reused PID is refused too
         let mut child = cmd("exit 0");
         let pid = child.id();
         child.wait().unwrap();
         drop(child);
+        let nowhere = std::env::temp_dir().join(format!("sl-keeper-watch-none-{}", std::process::id())).join("streamloop.exe");
 
         // Act
-        let opened = open_process(pid, &system32().join("cmd.exe"));
+        let opened = open_process(pid, &nowhere);
 
         // Assert
         assert!(opened.is_err());
+    }
+
+    #[test]
+    fn a_process_whose_exe_was_renamed_to_old_while_it_runs_is_refused() {
+        // Arrange: ping copied in as the install's exe, then renamed to `.old` as a landing renames it
+        let dir = tempfile::Builder::new().prefix("sl-keeper-watch-renamed-").tempdir().unwrap();
+        let exe = dir.path().join("streamloop.exe");
+        std::fs::copy(system32().join("PING.EXE"), &exe).unwrap();
+        let mut c = streamloop_common::procs::command(&exe);
+        c.args(["-n", "30", "127.0.0.1"]).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut running = c.spawn().unwrap();
+        let before = open_process(running.id(), &exe).map(|w| w.pid());
+        std::fs::rename(&exe, dir.path().join("streamloop.exe.old")).unwrap();
+
+        // Act
+        let after = open_process(running.id(), &exe);
+        let _ = running.kill();
+        let _ = running.wait();
+
+        // Assert
+        assert_eq!(before.ok(), Some(running.id()), "the copy is accepted under its own name");
+        let refused = after.err().expect("a process running from streamloop.exe.old is refused");
+        assert!(refused.to_string().contains("streamloop.exe.old"), "{refused}");
     }
 }

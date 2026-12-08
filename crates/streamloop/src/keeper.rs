@@ -219,6 +219,11 @@ fn roll_back_after_crash(k: &Keeper<'_>) -> bool {
     if !k.fs.exists(&l.landed) || !k.fs.exists(&l.exe_old) || !k.fs.exists(&l.exe) {
         return false;
     }
+    // Still staged, the landing never swapped the exe: the `.old` beside it is stale and the record is the control
+    // process's to put back.
+    if k.fs.exists(&l.staged_exe) {
+        return false;
+    }
     let record = LandedRecord::read(&l.landed);
     if record.as_ref().is_some_and(|r| r.undo_failed) {
         return false;
@@ -227,7 +232,7 @@ fn roll_back_after_crash(k: &Keeper<'_>) -> bool {
     let record = record.unwrap_or_default();
     match update_files::swap_back(k.fs, l, &record) {
         Ok(()) => {
-            keep_rolled_back(k, &record);
+            update_files::keep_rolled_back(k.fs, l, &record);
             log(k, "[RECOVER] The updated StreamLoop stopped before it was confirmed, so the previous version is back.");
             true
         }
@@ -235,19 +240,6 @@ fn roll_back_after_crash(k: &Keeper<'_>) -> bool {
             log(k, &format!("[WARN] The updated StreamLoop stopped before it was confirmed, and the previous version could not be put back yet: {reason} StreamLoop tries again the next time it stops."));
             false
         }
-    }
-}
-
-/// Moves `_update\landed` to `data\update-rolled-back`, which keeps that version from landing by itself again, then
-/// removes what is left in `_update\`, as the control process's rollback does.
-fn keep_rolled_back(k: &Keeper<'_>, record: &LandedRecord) {
-    let l = k.layout;
-    let _ = std::fs::create_dir_all(&l.data);
-    if k.fs.rename(&l.landed, &l.rolled_back).is_err() {
-        let _ = record.write(&l.rolled_back).and_then(|()| k.fs.remove(&l.landed));
-    }
-    if !k.fs.exists(&l.landed) {
-        let _ = std::fs::remove_dir_all(&l.update_dir);
     }
 }
 
@@ -662,6 +654,31 @@ mod tests {
         assert_eq!(script.words(), [StartWord::First]);
         assert_eq!(script.seen()[0].exe.as_deref(), Some("old exe"));
         assert!(!l.exe_old.exists());
+    }
+
+    #[test]
+    fn a_crash_before_the_exe_swap_beside_a_stale_old_restarts_without_a_rollback() {
+        // Arrange: a stale exe `.old`, and a landing that wrote its record but swapped nothing before the crash
+        let (_dir, l) = install();
+        let landing_began = |l: &Layout| {
+            put(&l.exe_old, "older exe");
+            put(&l.staged_exe, "new exe");
+            put(&l.staged_part(PART), "new part");
+            landed(false).write(&l.landed).unwrap();
+        };
+        let script = Script::new(&l, vec![exits_after(1, landing_began), exits(0)]);
+
+        // Act
+        let (ended, _) = with_keeper(&l, &script, &RealFs, run_loop);
+
+        // Assert: nothing renamed, the record left for the control process's put-back
+        assert_eq!(ended, 0);
+        assert_eq!(script.words(), [StartWord::First, StartWord::Restart]);
+        assert_eq!(script.seen()[1].exe.as_deref(), Some("old exe"));
+        assert_eq!(text(&l.part(PART)).as_deref(), Some("old part"));
+        assert_eq!(text(&l.exe_old).as_deref(), Some("older exe"));
+        assert!(!l.exe_bad.exists() && !Layout::bad_of(&l.part(PART)).exists() && !l.rolled_back.exists());
+        assert_eq!(LandedRecord::read(&l.landed), Some(landed(false)));
     }
 
     #[test]
