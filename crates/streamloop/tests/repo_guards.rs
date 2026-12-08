@@ -36,3 +36,25 @@ fn no_command_new_outside_procs() {
     assert!(files.len() > 10, "the scan found only {} files", files.len());
     assert!(offenders.is_empty(), "Command::new outside streamloop_common::procs: {offenders:?}");
 }
+
+#[test]
+fn the_control_process_never_starts_the_app() {
+    // Arrange: the window opens from the app only, so no control process source names the `ui` mode
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let mut files = vec![];
+    rust_files(&root.join("crates").join("control").join("src"), &mut files);
+
+    // Act
+    let offenders: Vec<String> = files
+        .iter()
+        .filter(|f| {
+            let text = std::fs::read_to_string(f).unwrap();
+            text.contains("\"ui\"") || text.contains("\"detach ui")
+        })
+        .map(|f| f.strip_prefix(&root).unwrap_or(f).display().to_string())
+        .collect();
+
+    // Assert
+    assert!(files.len() > 10, "the scan found only {} files", files.len());
+    assert!(offenders.is_empty(), "the control process builds a `detach ui` command: {offenders:?}");
+}

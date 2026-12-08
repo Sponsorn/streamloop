@@ -1774,21 +1774,3 @@ async fn they_stay_under_start_bat_itself() {
     assert!(rig.layout().start_bat.exists());
     assert!(rig.layout().readme.exists());
 }
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_control_process_never_opens_the_window() {
-    // Arrange: the keeper's first start, the start that START.bat's `first` opened the window at
-    let mut rig = Rig::new("PLrealplaylist001");
-    rig.vars.start = Some("first".into());
-    rig.vars.keeper = true;
-
-    // Act
-    let app = rig.start().await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    // Assert: nothing ran `detach ui` or the app
-    let ui = |args: &[String]| args.iter().any(|a| a == "ui");
-    assert!(!rig.runner.calls().iter().any(|c| ui(&c.args)));
-    assert!(!rig.spawner.0.lock().unwrap().iter().any(|args| ui(args)));
-    drop(app);
-}
