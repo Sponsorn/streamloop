@@ -101,6 +101,8 @@ struct Rig {
     autostart: Arc<streamloop_install::autostart::FakeAutostart>,
     /// Where the start registers the install: a test key and a folder, removed when the rig drops.
     registration: TestTargets,
+    /// Replaces the registration the start runs, to hold it.
+    registrar: Option<streamloop_control::app::Registrar>,
     /// The root is the exe's own folder: the updater stages, as in an install.
     from_exe: bool,
     /// Ctrl+C or the console closing.
@@ -136,6 +138,7 @@ impl Rig {
             confirm_within: CONFIRM_WITHIN,
             autostart: Arc::new(streamloop_install::autostart::FakeAutostart::new()),
             registration: TestTargets::new(),
+            registrar: None,
             from_exe: false,
             stop,
             stop_rx: Mutex::new(Some(stop_rx)),
@@ -158,7 +161,10 @@ impl Rig {
             spawner: self.spawner.clone(),
             clock: Arc::new(SystemClock),
             autostart: self.autostart.clone(),
-            registration: self.registration.targets.clone(),
+            registration: self.registrar.clone().unwrap_or_else(|| {
+                let targets = self.registration.targets.clone();
+                Arc::new(move |root: &Path| registration::refresh(&targets, root, VERSION, registration::install_size_kb(root)))
+            }),
             obs_running: Arc::new(|| false),
             kill_tree: Arc::new(|_| {}),
             pid_on_port: Arc::new(|_| None),
@@ -410,9 +416,11 @@ async fn an_installed_root_registers_itself_at_start_and_follows_an_update_of_it
 
     // Act
     let app = rig.start().await;
+    let expected = Some((rig.root.clone(), VERSION.to_string()));
+    rig.wait_until("the entry follows the version", || registration::registered_root(&targets) == expected).await;
 
     // Assert
-    assert_eq!(registration::registered_root(&targets), Some((rig.root.clone(), VERSION.to_string())));
+    assert_eq!(registration::registered_root(&targets), expected);
     let size = streamloop_install::testing::estimated_size(&targets).unwrap();
     assert!(size >= 1 && size < 100, "the size leaves data\\ out: {size} KB");
     drop(app);
@@ -429,10 +437,46 @@ async fn a_registration_that_fails_does_not_stop_the_start() {
     // Act
     let app = rig.start().await;
     let status = rig.get("/api/status").await;
+    rig.wait_until("the failure is logged", || captured_logs().text().contains("Could not register StreamLoop in Settings, Apps")).await;
 
     // Assert
     assert!(status.is_object());
     assert_eq!(registration::registered_root(&rig.registration.targets), None);
+    drop(app);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_launcher_starts_while_the_registration_is_still_running() {
+    // Arrange: a registration that does not return until released
+    let mut rig = Rig::new("PLrealplaylist001");
+    rig.launchable();
+    rig.sup.set_status(None);
+    rig.from_exe = true;
+    for rel in streamloop_common::paths::PART_PATHS {
+        rig.write(rel, b"part");
+    }
+    let (entered, release) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    rig.registrar = Some({
+        let (entered, release) = (entered.clone(), release.clone());
+        Arc::new(move |_: &Path| {
+            entered.store(true, Ordering::SeqCst);
+            let began = Instant::now();
+            while !release.load(Ordering::SeqCst) && began.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(registration::Refresh::Registered)
+        })
+    });
+
+    // Act
+    let started = tokio::time::timeout(Duration::from_secs(3), rig.start()).await;
+    let app = started.expect("the start did not wait for the registration");
+    rig.wait_until("the registration began", || entered.load(Ordering::SeqCst)).await;
+    rig.wait_for(RELAUNCH_WITHIN, "the launcher spawns the supervisor", || rig.spawns() > 0).await;
+
+    // Assert
+    assert!(!release.load(Ordering::SeqCst), "the registration was still held when the launcher spawned");
+    release.store(true, Ordering::SeqCst);
     drop(app);
 }
 

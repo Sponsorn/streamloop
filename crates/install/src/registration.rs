@@ -1,6 +1,7 @@
 //! The install's entry in Settings, Apps and its Start menu link. One install per Windows user is registered; an
 //! entry that points at another install is never changed here.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -26,21 +27,38 @@ pub struct Targets {
 impl Targets {
     /// The real places, unless `STREAMLOOP_TEST_UNINSTALL_KEY` (an HKCU subkey) or `STREAMLOOP_TEST_START_MENU_DIR`
     /// names a stand-in. Only the environment is read, never `config.json`.
-    pub fn from_env() -> Targets {
-        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    pub fn from_env() -> io::Result<Targets> {
+        let var = |name: &str| std::env::var(name).ok();
         Targets::from_vars(var("STREAMLOOP_TEST_UNINSTALL_KEY").as_deref(), var("STREAMLOOP_TEST_START_MENU_DIR").as_deref())
     }
 
-    pub fn from_vars(uninstall_key: Option<&str>, start_menu_dir: Option<&str>) -> Targets {
-        Targets {
-            uninstall_key: uninstall_key.map(|k| k.trim_matches('\\').to_string()).unwrap_or_else(|| REAL_KEY.to_string()),
-            start_menu_dir: start_menu_dir.map(PathBuf::from).unwrap_or_else(programs_folder),
-        }
+    /// A value that is empty once its spaces and backslashes are trimmed counts as unset, so a stray `\` can never
+    /// name the root of HKCU. Fails only when the real Start menu folder cannot be found.
+    pub fn from_vars(uninstall_key: Option<&str>, start_menu_dir: Option<&str>) -> io::Result<Targets> {
+        let key = uninstall_key.map(|k| k.trim_matches(|c: char| c == '\\' || c.is_whitespace())).filter(|k| !k.is_empty());
+        let dir = start_menu_dir.filter(|d| !d.trim().is_empty());
+        Ok(Targets {
+            uninstall_key: key.map(str::to_string).unwrap_or_else(|| REAL_KEY.to_string()),
+            start_menu_dir: match dir {
+                Some(dir) => PathBuf::from(dir),
+                None => programs_folder()?,
+            },
+        })
+    }
+}
+
+/// The warning for exactly one of the two test switches set, since the other then points at the user's real entry
+/// or Start menu; `None` when both or neither is set.
+pub fn half_set_warning(uninstall_key: Option<&str>, start_menu_dir: Option<&str>) -> Option<&'static str> {
+    match (uninstall_key.is_some(), start_menu_dir.is_some()) {
+        (true, false) => Some("STREAMLOOP_TEST_UNINSTALL_KEY is set without STREAMLOOP_TEST_START_MENU_DIR: the Start menu link goes to the user's own Start menu"),
+        (false, true) => Some("STREAMLOOP_TEST_START_MENU_DIR is set without STREAMLOOP_TEST_UNINSTALL_KEY: the entry goes to the user's own Settings, Apps"),
+        _ => None,
     }
 }
 
 /// The user's Start menu Programs folder.
-fn programs_folder() -> PathBuf {
+fn programs_folder() -> io::Result<PathBuf> {
     // SAFETY: the call returns a COM-allocated, NUL-terminated string that is freed once it is copied.
     let known = unsafe {
         SHGetKnownFolderPath(&FOLDERID_Programs, KF_FLAG_DEFAULT, None).ok().map(|p| {
@@ -50,11 +68,17 @@ fn programs_folder() -> PathBuf {
         })
     };
     match known {
-        Some(Ok(path)) => PathBuf::from(path),
-        _ => {
-            let appdata = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
-            appdata.join("Microsoft").join("Windows").join("Start Menu").join("Programs")
-        }
+        Some(Ok(path)) => Ok(PathBuf::from(path)),
+        _ => programs_fallback(std::env::var_os("APPDATA")),
+    }
+}
+
+/// The Programs folder from `%APPDATA%`, which must be an absolute path: a relative one would put the link under
+/// the working folder.
+fn programs_fallback(appdata: Option<OsString>) -> io::Result<PathBuf> {
+    match appdata.map(PathBuf::from).filter(|p| p.is_absolute()) {
+        Some(appdata) => Ok(appdata.join("Microsoft").join("Windows").join("Start Menu").join("Programs")),
+        None => Err(io::Error::new(io::ErrorKind::NotFound, "the Start menu folder could not be found")),
     }
 }
 
@@ -72,13 +96,17 @@ fn exe_of(root: &Path) -> PathBuf {
     root.join("streamloop.exe")
 }
 
-/// `"ROOT\streamloop.exe" uninstall`.
+/// `"ROOT\streamloop.exe" uninstall`, as the text a person or a log reads; the registry gets the lossless form.
 pub fn uninstall_string(root: &Path) -> String {
-    format!("\"{}\" uninstall", exe_of(root).display())
+    uninstall_command(root, "").to_string_lossy().into_owned()
 }
 
-fn quiet_uninstall_string(root: &Path) -> String {
-    format!("{} --quiet", uninstall_string(root))
+fn uninstall_command(root: &Path, extra: &str) -> OsString {
+    let mut text = OsString::from("\"");
+    text.push(exe_of(root));
+    text.push("\" uninstall");
+    text.push(extra);
+    text
 }
 
 /// Size of everything under `root` except `data\`, in whole KB rounded up.
@@ -100,8 +128,8 @@ pub fn install_size_kb(root: &Path) -> u64 {
     walk(root, true).div_ceil(1024)
 }
 
-/// Writes the entry and the link. The link goes first, so a failure leaves nothing registered and the next start
-/// tries again.
+/// Writes the link and then the entry, so a failure leaves no entry and the next start tries again; a link already
+/// written stays and is overwritten then.
 pub fn register(t: &Targets, root: &Path, version: &str, size_kb: u64) -> io::Result<()> {
     let exe = exe_of(root);
     std::fs::create_dir_all(&t.start_menu_dir)?;
@@ -110,10 +138,10 @@ pub fn register(t: &Targets, root: &Path, version: &str, size_kb: u64) -> io::Re
     reg::set_string(key, "DisplayName", NAME)?;
     reg::set_string(key, "DisplayVersion", version)?;
     reg::set_string(key, "Publisher", NAME)?;
-    reg::set_string(key, "DisplayIcon", &exe.display().to_string())?;
-    reg::set_string(key, "InstallLocation", &root.display().to_string())?;
-    reg::set_string(key, "UninstallString", &uninstall_string(root))?;
-    reg::set_string(key, "QuietUninstallString", &quiet_uninstall_string(root))?;
+    reg::set_os_string(key, "DisplayIcon", exe.as_os_str())?;
+    reg::set_os_string(key, "InstallLocation", root.as_os_str())?;
+    reg::set_os_string(key, "UninstallString", &uninstall_command(root, ""))?;
+    reg::set_os_string(key, "QuietUninstallString", &uninstall_command(root, " --quiet"))?;
     reg::set_dword(key, "NoModify", 1)?;
     reg::set_dword(key, "NoRepair", 1)?;
     set_size(key, size_kb)
@@ -124,7 +152,7 @@ fn set_size(key: &str, size_kb: u64) -> io::Result<()> {
 }
 
 fn entry_root(t: &Targets) -> Option<PathBuf> {
-    reg::get_string(&t.uninstall_key, "InstallLocation").ok().flatten().filter(|s| !s.is_empty()).map(PathBuf::from)
+    reg::get_os_string(&t.uninstall_key, "InstallLocation").ok().flatten().filter(|s| !s.is_empty()).map(PathBuf::from)
 }
 
 /// The root and `DisplayVersion` of the entry, when it exists and its `streamloop.exe` does.
@@ -212,6 +240,7 @@ mod tests {
     use super::*;
     use crate::reg;
     use crate::testing::TestTargets;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows::core::{Interface, HSTRING};
     use windows::Win32::Foundation::S_FALSE;
     use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
@@ -447,13 +476,69 @@ mod tests {
     #[test]
     fn the_targets_follow_the_test_switches_and_default_to_the_real_places() {
         // Arrange, act
-        let test = Targets::from_vars(Some(r"Software\StreamLoopTest-x\Uninstall\StreamLoop"), Some(r"C:\Temp\menu"));
-        let real = Targets::from_vars(None, None);
+        let test = Targets::from_vars(Some(r"Software\StreamLoopTest-x\Uninstall\StreamLoop"), Some(r"C:\Temp\menu")).unwrap();
+        let real = Targets::from_vars(None, None).unwrap();
 
         // Assert
         assert_eq!(test.uninstall_key, r"Software\StreamLoopTest-x\Uninstall\StreamLoop");
         assert_eq!(test.start_menu_dir, PathBuf::from(r"C:\Temp\menu"));
         assert_eq!(real.uninstall_key, r"Software\Microsoft\Windows\CurrentVersion\Uninstall\StreamLoop");
         assert!(real.start_menu_dir.ends_with(r"Start Menu\Programs"), "{}", real.start_menu_dir.display());
+    }
+
+    #[test]
+    fn a_switch_that_is_empty_after_trimming_counts_as_unset() {
+        // Arrange, act
+        let blank = Targets::from_vars(Some(r"\"), Some("  ")).unwrap();
+        let spaced = Targets::from_vars(Some(" \\ \\ "), Some("")).unwrap();
+
+        // Assert
+        for t in [blank, spaced] {
+            assert_eq!(t.uninstall_key, r"Software\Microsoft\Windows\CurrentVersion\Uninstall\StreamLoop");
+            assert!(t.start_menu_dir.ends_with(r"Start Menu\Programs"), "{}", t.start_menu_dir.display());
+        }
+    }
+
+    #[test]
+    fn there_is_no_start_menu_folder_when_the_shell_and_appdata_name_none() {
+        // Arrange, act
+        let none = programs_fallback(None);
+        let relative = programs_fallback(Some("AppData".into()));
+        let absolute = programs_fallback(Some(r"C:\Users\Emma\AppData\Roaming".into()));
+
+        // Assert
+        assert!(none.is_err());
+        assert!(relative.is_err());
+        assert_eq!(absolute.unwrap(), PathBuf::from(r"C:\Users\Emma\AppData\Roaming\Microsoft\Windows\Start Menu\Programs"));
+    }
+
+    #[test]
+    fn only_one_of_the_two_switches_set_is_warned_about() {
+        // Arrange, act, assert
+        assert!(half_set_warning(Some("k"), None).unwrap().contains("STREAMLOOP_TEST_START_MENU_DIR"));
+        assert!(half_set_warning(None, Some("d")).unwrap().contains("STREAMLOOP_TEST_UNINSTALL_KEY"));
+        assert_eq!(half_set_warning(Some("k"), Some("d")), None);
+        assert_eq!(half_set_warning(None, None), None);
+    }
+
+    #[test]
+    fn a_root_with_an_unpaired_surrogate_is_written_unchanged() {
+        // Arrange
+        let (tt, dir) = (TestTargets::new(), tempfile::tempdir().unwrap());
+        let t = &tt.targets;
+        let mut name: Vec<u16> = "Odd ".encode_utf16().collect();
+        name.push(0xD800);
+        let root = dir.path().join(std::ffi::OsString::from_wide(&name));
+
+        // Act
+        register(t, &root, "3.3.0", 1).unwrap();
+
+        // Assert
+        assert_eq!(reg::get_os_string(&t.uninstall_key, "InstallLocation").unwrap(), Some(root.clone().into_os_string()));
+        let uninstall = reg::get_os_string(&t.uninstall_key, "UninstallString").unwrap().unwrap();
+        assert!(uninstall.encode_wide().any(|u| u == 0xD800));
+        assert_eq!(registered_root(t), None, "no exe there, so no live entry");
+        unregister(t, &root).unwrap();
+        assert!(reg::get_string(&t.uninstall_key, "DisplayName").unwrap().is_none());
     }
 }

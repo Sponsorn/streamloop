@@ -85,6 +85,10 @@ pub struct EnvVars {
     /// `STREAMLOOP_TEST_AUTOSTART_KEY`: a subkey of HKCU used in place of the Run key, so a run never touches
     /// the user's own entry.
     pub test_autostart_key: Option<String>,
+    /// `STREAMLOOP_TEST_UNINSTALL_KEY` and `STREAMLOOP_TEST_START_MENU_DIR` move the Settings, Apps entry and the
+    /// Start menu link, so a run never registers in the user's own.
+    pub test_uninstall_key: Option<String>,
+    pub test_start_menu_dir: Option<String>,
     /// `STREAMLOOP_TEST_BREAK_AT_S` moves the planned break.
     pub policy: BreakPolicy,
 }
@@ -101,6 +105,8 @@ impl EnvVars {
             test_releases: updater::test_releases_from_env(),
             test_release_key: var("STREAMLOOP_TEST_RELEASE_KEY"),
             test_autostart_key: var("STREAMLOOP_TEST_AUTOSTART_KEY"),
+            test_uninstall_key: var("STREAMLOOP_TEST_UNINSTALL_KEY"),
+            test_start_menu_dir: var("STREAMLOOP_TEST_START_MENU_DIR"),
             policy: BreakPolicy::from_env(),
         }
     }
@@ -111,6 +117,9 @@ impl EnvVars {
         self.start.is_some() && !self.keeper
     }
 }
+
+/// Registers or refreshes the install at the root it is given.
+pub type Registrar = Arc<dyn Fn(&Path) -> std::io::Result<registration::Refresh> + Send + Sync>;
 
 /// Everything the control process talks to, so tests can put fakes behind a real socket.
 pub struct Wiring {
@@ -126,9 +135,9 @@ pub struct Wiring {
     pub clock: Arc<dyn Clock>,
     /// The Run value that starts the app at logon.
     pub autostart: Arc<dyn AutostartStore>,
-    /// Where this install registers itself in Settings, Apps and the Start menu (`STREAMLOOP_TEST_UNINSTALL_KEY`
-    /// and `STREAMLOOP_TEST_START_MENU_DIR` move it).
-    pub registration: Targets,
+    /// Registers the install at this root in Settings, Apps and the Start menu, or refreshes its entry. It runs on a
+    /// blocking thread outside dev mode.
+    pub registration: Registrar,
     pub obs_running: Arc<dyn Fn() -> bool + Send + Sync>,
     pub kill_tree: KillTree,
     pub pid_on_port: PidOnPort,
@@ -159,7 +168,13 @@ impl Wiring {
             spawner: Arc::new(ProcessSpawner),
             clock: Arc::new(SystemClock),
             autostart: Arc::new(Registry::real(vars.test_autostart_key.as_deref())),
-            registration: Targets::from_env(),
+            registration: {
+                let (key, dir) = (vars.test_uninstall_key.clone(), vars.test_start_menu_dir.clone());
+                Arc::new(move |root: &Path| {
+                    let targets = Targets::from_vars(key.as_deref(), dir.as_deref())?;
+                    registration::refresh(&targets, root, VERSION, registration::install_size_kb(root))
+                })
+            },
             obs_running: Arc::new(setup_check::obs_running),
             kill_tree: Arc::new(streamloop_common::procs::kill_tree),
             pid_on_port: Arc::new(streamloop_common::procs::pid_on_port),
@@ -658,17 +673,12 @@ impl App {
             }
         }
         if root.from_exe {
-            let (root_dir, targets) = (root.dir.clone(), registration);
-            let refreshed = tokio::task::spawn_blocking(move || {
-                let size_kb = registration::install_size_kb(&root_dir);
-                registration::refresh(&targets, &root_dir, VERSION, size_kb)
-            })
-            .await;
-            match refreshed {
-                Ok(Ok(outcome)) => tracing::info!(?outcome, "Checked the entry in Settings, Apps"),
-                Ok(Err(err)) => tracing::warn!(%err, "Could not register StreamLoop in Settings, Apps and the Start menu"),
-                Err(err) => tracing::warn!(%err, "Registering StreamLoop in Settings, Apps stopped"),
-            }
+            // Detached: only a log line follows, so nothing in the start waits on the shell.
+            let root_dir = root.dir.clone();
+            tokio::task::spawn_blocking(move || match registration(&root_dir) {
+                Ok(outcome) => tracing::info!(?outcome, "Checked the entry in Settings, Apps"),
+                Err(err) => tracing::warn!(%err, "Could not register StreamLoop in Settings, Apps and the Start menu"),
+            });
         }
         let landed = landed_record(&layout);
 
@@ -677,6 +687,9 @@ impl App {
         }
         if vars.test_hooks {
             tracing::warn!("STREAMLOOP_TEST_HOOKS=1: POST /api/test/exit-75 is open");
+        }
+        if let Some(warning) = registration::half_set_warning(vars.test_uninstall_key.as_deref(), vars.test_start_menu_dir.as_deref()) {
+            tracing::warn!("{warning}");
         }
         if vars.test_autostart_key.is_some() {
             tracing::warn!("STREAMLOOP_TEST_AUTOSTART_KEY is set: autostart is kept off the user's own entries");
