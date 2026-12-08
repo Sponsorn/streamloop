@@ -10,6 +10,7 @@ pub mod launcher;
 pub mod logging;
 pub mod playlists;
 pub mod readback;
+pub mod repair;
 pub mod runner;
 pub mod setup_check;
 pub mod supervisor_client;

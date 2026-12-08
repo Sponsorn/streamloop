@@ -543,13 +543,8 @@ impl Inner {
         (*staged == offered.version && self.layout.staged_exe.is_file() && self.layout.staged_record.is_file()).then(|| staged.clone())
     }
 
-    fn allowed(&self, url: &str) -> bool {
-        download_allowed(url, self.test_releases.is_some())
-    }
-
-    /// A URL the manifest or the release names: on an allowed host and with no `.` or `..` in its path.
     fn url_is_plain(&self, url: &str) -> bool {
-        self.allowed(url) && !has_dot_segment(url)
+        url_is_plain(url, self.test_releases.is_some())
     }
 
     fn part_path(&self) -> PathBuf {
@@ -583,44 +578,12 @@ impl Inner {
 
     /// The release list, or `None` for GitHub's 404.
     async fn fetch_releases(&self) -> Result<Option<Vec<GithubRelease>>, String> {
-        if let Some(file) = &self.test_releases {
-            let text = tokio::fs::read_to_string(file).await.map_err(|e| format!("Could not read {}: {e}", file.display()))?;
-            return serde_json::from_str(text.trim_start_matches('\u{feff}')).map(Some).map_err(|e| format!("{} is not a release list: {e}", file.display()));
-        }
-        let mut req = HttpRequest::get(&self.releases_url);
-        req.headers = vec![("Accept".into(), "application/vnd.github.v3+json".into()), ("User-Agent".into(), self.user_agent())];
-        req.timeout = Some(GITHUB_TIMEOUT);
-        let res = match tokio::time::timeout(GITHUB_TIMEOUT, self.http.send(req)).await {
-            Err(_) => return Err(GITHUB_SILENT.into()),
-            Ok(Err(e)) if e.kind == HttpErrorKind::Timeout => return Err(GITHUB_SILENT.into()),
-            Ok(Err(e)) => return Err(e.message),
-            Ok(Ok(res)) => res,
-        };
-        if res.status == 404 {
-            return Ok(None);
-        }
-        if !(200..300).contains(&res.status) {
-            let reason = reqwest::StatusCode::from_u16(res.status).ok().and_then(|s| s.canonical_reason()).unwrap_or("");
-            return Err(format!("GitHub API returned {}: {reason}", res.status));
-        }
-        serde_json::from_slice(&res.body).map(Some).map_err(|e| format!("GitHub sent a release list that could not be read: {e}"))
+        fetch_release_list(self.http.as_ref(), self.test_releases.as_deref(), &self.releases_url, &self.user_agent()).await
     }
 
     /// A GET for a small asset, with GitHub's timeout.
     async fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
-        let mut req = HttpRequest::get(url);
-        req.headers = vec![("User-Agent".into(), self.user_agent())];
-        req.timeout = Some(GITHUB_TIMEOUT);
-        req.max_body = Some(SMALL_ASSET_MAX);
-        let res = match tokio::time::timeout(GITHUB_TIMEOUT, self.http.send(req)).await {
-            Err(_) => return Err(format!("{url} did not answer within 10 seconds")),
-            Ok(Err(e)) => return Err(e.message),
-            Ok(Ok(res)) => res,
-        };
-        if !(200..300).contains(&res.status) {
-            return Err(format!("HTTP {}", res.status));
-        }
-        Ok(res.body)
+        fetch_small_asset(self.http.as_ref(), url, &self.user_agent()).await
     }
 
     async fn stage_holding(self: Arc<Self>, _guard: OwnedMutexGuard<()>) -> Result<(), String> {
@@ -849,6 +812,53 @@ impl Drop for CutOffStage<'_> {
     }
 }
 
+/// A URL the manifest or the release names: on an allowed host and with no `.` or `..` in its path.
+pub(crate) fn url_is_plain(url: &str, test_releases_set: bool) -> bool {
+    download_allowed(url, test_releases_set) && !has_dot_segment(url)
+}
+
+/// The release list from the test file when there is one, else from GitHub; `None` for GitHub's 404.
+pub(crate) async fn fetch_release_list(http: &dyn Http, test_releases: Option<&Path>, releases_url: &str, user_agent: &str) -> Result<Option<Vec<GithubRelease>>, String> {
+    if let Some(file) = test_releases {
+        let text = tokio::fs::read_to_string(file).await.map_err(|e| format!("Could not read {}: {e}", file.display()))?;
+        return serde_json::from_str(text.trim_start_matches('\u{feff}')).map(Some).map_err(|e| format!("{} is not a release list: {e}", file.display()));
+    }
+    let mut req = HttpRequest::get(releases_url);
+    req.headers = vec![("Accept".into(), "application/vnd.github.v3+json".into()), ("User-Agent".into(), user_agent.to_string())];
+    req.timeout = Some(GITHUB_TIMEOUT);
+    let res = match tokio::time::timeout(GITHUB_TIMEOUT, http.send(req)).await {
+        Err(_) => return Err(GITHUB_SILENT.into()),
+        Ok(Err(e)) if e.kind == HttpErrorKind::Timeout => return Err(GITHUB_SILENT.into()),
+        Ok(Err(e)) => return Err(e.message),
+        Ok(Ok(res)) => res,
+    };
+    if res.status == 404 {
+        return Ok(None);
+    }
+    if !(200..300).contains(&res.status) {
+        let reason = reqwest::StatusCode::from_u16(res.status).ok().and_then(|s| s.canonical_reason()).unwrap_or("");
+        return Err(format!("GitHub API returned {}: {reason}", res.status));
+    }
+    serde_json::from_slice(&res.body).map(Some).map_err(|e| format!("GitHub sent a release list that could not be read: {e}"))
+}
+
+/// A GET for a manifest or a signature, which are a few KB, with GitHub's timeout.
+pub(crate) async fn fetch_small_asset(http: &dyn Http, url: &str, user_agent: &str) -> Result<Vec<u8>, String> {
+    let mut req = HttpRequest::get(url);
+    req.headers = vec![("User-Agent".into(), user_agent.to_string())];
+    req.timeout = Some(GITHUB_TIMEOUT);
+    req.max_body = Some(SMALL_ASSET_MAX);
+    let res = match tokio::time::timeout(GITHUB_TIMEOUT, http.send(req)).await {
+        Err(_) => return Err(format!("{url} did not answer within 10 seconds")),
+        Ok(Err(e)) => return Err(e.message),
+        Ok(Ok(res)) => res,
+    };
+    if !(200..300).contains(&res.status) {
+        return Err(format!("HTTP {}", res.status));
+    }
+    Ok(res.body)
+}
+
 /// The updater's HTTP client: it follows redirects only to GitHub's hosts, or to 127.0.0.1 under
 /// the test hook (`STREAMLOOP_TEST_RELEASES`).
 pub fn updater_http(test_hook: bool) -> ReqwestHttp {
@@ -865,7 +875,7 @@ fn remove_file(path: &Path) {
 
 /// A downloaded file is what the manifest says: the size first, which tells a cut-off download from a wrong one,
 /// then the SHA-256.
-fn check_downloaded(got: &Downloaded, size: u64, sha256: &str) -> Result<(), String> {
+pub(crate) fn check_downloaded(got: &Downloaded, size: u64, sha256: &str) -> Result<(), String> {
     if got.len < size {
         return Err(STAGE_CUT_OFF.into());
     }
@@ -878,7 +888,7 @@ fn check_downloaded(got: &Downloaded, size: u64, sha256: &str) -> Result<(), Str
     Ok(())
 }
 
-fn is_sha256_hex(s: &str) -> bool {
+pub(crate) fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 

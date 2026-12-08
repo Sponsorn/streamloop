@@ -2,6 +2,17 @@
 
 use std::path::{Path, PathBuf};
 
+/// The manifest's six part paths, relative to the root with `/` separators: what an install holds besides the exe.
+/// `build/release-layout.js` lists the same paths, and `release_layout.rs` holds the two equal.
+pub const PART_PATHS: [&str; 6] = [
+    "ffmpeg/ffmpeg.exe",
+    "yt-dlp/deno.exe",
+    "yt-dlp/yt-dlp.exe",
+    "yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip",
+    "supervisor/streamloop-pot.exe",
+    "supervisor/slate.mp4",
+];
+
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub root: PathBuf,

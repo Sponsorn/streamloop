@@ -12,6 +12,7 @@ use streamloop_common::config::is_first_run;
 
 use super::{typed_reply, AppState};
 use crate::launcher::LauncherState;
+use crate::repair::RepairStatus;
 use crate::twitch::TwitchStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -101,6 +102,8 @@ struct StatusReply {
     first_run: bool,
     system_memory: Value,
     uptime_ms: u64,
+    /// A missing part file being downloaded, or why it could not be; null when none is missing.
+    repair: Option<RepairStatus>,
 }
 
 const GIB: f64 = 1_073_741_824.0;
@@ -134,6 +137,7 @@ pub(super) async fn status(State(state): State<Arc<AppState>>) -> Response {
         first_run: is_first_run(&state.config()),
         system_memory: system_memory(),
         uptime_ms: (state.uptime_ms)(),
+        repair: state.repair.lock().unwrap_or_else(|e| e.into_inner()).clone(),
     };
     typed_reply(StatusCode::OK, &reply)
 }

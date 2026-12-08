@@ -33,6 +33,7 @@ use crate::landing::remove_stale_update_files;
 use crate::launcher::{should_hold, Launcher, LauncherOptions, ProcessSpawner, Spawner, StartKind};
 use crate::logging;
 use crate::playlists::PlaylistCache;
+use crate::repair::{self, RepairDeps};
 use crate::runner::{ProcessRunner, Runner};
 use crate::setup_check::{self, LaunchGuard, LaunchGuardOptions};
 use crate::supervisor_client::{SupervisorApi, SupervisorClient};
@@ -674,6 +675,22 @@ impl App {
             hold_for_start: hold,
         });
 
+        let release_key = manifest::release_key(vars.test_releases.is_some(), vars.test_release_key.as_deref());
+        let repair_status = Arc::new(Mutex::new(None));
+        // A missing part holds the launcher from here, before it first polls.
+        let repair_task = repair::start(
+            Arc::new(RepairDeps {
+                layout: layout.clone(),
+                http: updater_http.clone(),
+                release_key,
+                test_releases: vars.test_releases.clone(),
+                version: VERSION.to_string(),
+                dev_mode: !root.from_exe,
+                status: repair_status.clone(),
+            }),
+            launcher.clone(),
+        );
+
         let updater = Updater::new(UpdaterOptions {
             current: VERSION.to_string(),
             dev_mode: !root.from_exe,
@@ -684,7 +701,7 @@ impl App {
             releases_url: GITHUB_RELEASES_URL.to_string(),
             test_releases: vars.test_releases.clone(),
             policy: vars.policy,
-            release_key: manifest::release_key(vars.test_releases.is_some(), vars.test_release_key.as_deref()),
+            release_key,
             under_start_bat: false,
         });
         let landing = Arc::new(LandingDeps {
@@ -789,6 +806,7 @@ impl App {
             },
             twitch_auth,
             uptime_ms,
+            repair: repair_status,
             autostart,
             test_hooks: vars.test_hooks,
             runner: runner.clone(),
@@ -818,6 +836,7 @@ impl App {
         let (close, closed) = oneshot::channel();
         let server = tokio::spawn(serve_api(listener, api::router(Arc::new(state), port), closed));
 
+        control.keep(repair_task);
         control.confirm_then_watch_updates(landed);
         control.start_services();
         if opens_window(vars.start.as_deref(), &kind, vars.from_app) {

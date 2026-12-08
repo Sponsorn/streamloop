@@ -160,6 +160,8 @@ struct State {
     /// Why the last supervisor refused config.json (exit 3), until one answers.
     refused: Option<String>,
     suspended: bool,
+    /// Repair is putting back a missing file: nothing launches, a Start included, until it has.
+    repairing: bool,
     /// A Start while suspended: one launch goes through, and the hold stays on.
     launch_once: bool,
     /// The app's Quit has begun: nothing launches for the rest of the process, Start included.
@@ -169,9 +171,9 @@ struct State {
 }
 
 impl State {
-    /// Quitting, or suspended for a landing with no Start waiting to go through.
+    /// Quitting, repairing, or suspended for a landing with no Start waiting to go through.
     fn held_back(&self) -> bool {
-        self.quitting || (self.suspended && !self.launch_once)
+        self.quitting || self.repairing || (self.suspended && !self.launch_once)
     }
 }
 
@@ -274,6 +276,7 @@ impl Launcher {
                 waiting_for_start: opts.hold_for_start,
                 refused: None,
                 suspended: false,
+                repairing: false,
                 launch_once: false,
                 quitting: false,
                 last_version_restart: None,
@@ -431,6 +434,18 @@ impl Launcher {
         let mut st = self.inner.state.lock().unwrap();
         st.suspended = false;
         st.misses = 0;
+    }
+
+    /// No launch, a Start included, until `end_repair_hold`: a file the supervisor needs is missing. It is
+    /// separate from `suspend`, so a landing's `resume` does not end it.
+    pub fn hold_for_repair(&self) {
+        self.inner.state.lock().unwrap().repairing = true;
+    }
+
+    /// Ends `hold_for_repair`. A Start that came meanwhile launches now; a landing's suspend stays as it is.
+    pub fn end_repair_hold(&self) {
+        self.inner.state.lock().unwrap().repairing = false;
+        self.poll_soon();
     }
 
     /// The app's Quit: no launch, no version replacement and no outage alert until the process exits. Unlike

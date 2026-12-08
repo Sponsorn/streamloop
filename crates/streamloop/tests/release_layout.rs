@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use streamloop_common::paths::Layout;
+use streamloop_common::paths::{Layout, PART_PATHS};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
@@ -149,4 +149,17 @@ fn the_token_server_has_its_own_version() {
         parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())),
         "the token server's version {version:?} is not a plain X.Y.Z"
     );
+}
+
+#[test]
+fn the_rust_part_paths_equal_the_build_scripts() {
+    // Arrange
+    let mut from_js = full_layout();
+    from_js.retain(|p| p != "streamloop.exe");
+
+    // Act
+    let from_rust: Vec<String> = PART_PATHS.iter().map(|p| p.to_string()).collect();
+
+    // Assert
+    assert_eq!(from_rust, from_js);
 }

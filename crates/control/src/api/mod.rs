@@ -38,6 +38,7 @@ use crate::autostart_store::AutostartStore;
 use crate::discord::Notifier;
 use crate::launcher::{Launcher, LauncherState};
 use crate::playlists::PlaylistCache;
+use crate::repair::SharedRepair;
 use crate::runner::Runner;
 use crate::setup_check::SetupReport;
 use crate::supervisor_client::SupervisorApi;
@@ -113,6 +114,8 @@ pub struct AppDeps {
     /// The Twitch sign-in, one for the life of the process: a config save keeps it.
     pub twitch_auth: Arc<TwitchAuth>,
     pub uptime_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// `/api/status`'s `repair`: `None` while no part file is missing.
+    pub repair: SharedRepair,
     /// The Run value that starts the app at logon.
     pub autostart: Arc<dyn AutostartStore>,
     /// `STREAMLOOP_TEST_HOOKS=1` only: adds `POST /test/exit-75`.
@@ -148,6 +151,7 @@ pub struct AppState {
     pub twitch: GetTwitchStatus,
     pub twitch_auth: Arc<TwitchAuth>,
     pub uptime_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+    pub repair: SharedRepair,
     pub autostart: Arc<dyn AutostartStore>,
     pub test_hooks: bool,
     pub runner: Arc<dyn Runner>,
@@ -176,6 +180,7 @@ impl AppState {
             twitch,
             twitch_auth,
             uptime_ms,
+            repair,
             autostart,
             test_hooks,
             runner,
@@ -200,6 +205,7 @@ impl AppState {
             twitch,
             twitch_auth,
             uptime_ms,
+            repair,
             autostart,
             test_hooks,
             runner,

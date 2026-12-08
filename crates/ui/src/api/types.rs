@@ -17,6 +17,16 @@ pub struct Status {
     /// Negative after the clock steps back, which reads as 0.
     #[serde(deserialize_with = "lenient")]
     pub uptime_ms: u64,
+    /// A missing part file being downloaded before the stream can launch, or why it could not be.
+    pub repair: Option<Repair>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Repair {
+    pub received_mb: u64,
+    pub total_mb: u64,
+    pub error: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]

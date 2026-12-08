@@ -1234,6 +1234,60 @@ async fn reports_no_outage_while_held() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_landings_resume_does_not_lift_the_repair_hold() {
+    // Arrange
+    let r = rig(Setup::default());
+    r.launcher.hold_for_repair();
+    r.launcher.start();
+    r.launcher.suspend();
+    // Act
+    r.launcher.resume();
+    r.advance(30_000).await;
+    // Assert
+    assert_eq!(r.spawner.count(), 0);
+    r.launcher.end_repair_hold();
+    r.advance(5_000).await;
+    r.launcher.stop();
+    assert_eq!(r.spawner.count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_of_repair_does_not_lift_a_landings_suspend() {
+    // Arrange
+    let r = rig(Setup::default());
+    r.launcher.hold_for_repair();
+    r.launcher.suspend();
+    r.launcher.start();
+    // Act
+    r.launcher.end_repair_hold();
+    r.advance(30_000).await;
+    // Assert
+    assert_eq!(r.spawner.count(), 0);
+    r.launcher.resume();
+    r.advance(8_000).await;
+    r.launcher.stop();
+    assert_eq!(r.spawner.count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_during_the_repair_hold_launches_once_the_hold_ends() {
+    // Arrange
+    let r = rig(Setup::default());
+    r.launcher.hold_for_repair();
+    r.launcher.start();
+    // Act
+    r.launcher.launch_now();
+    r.advance(30_000).await;
+    let during = r.spawner.count();
+    r.launcher.end_repair_hold();
+    r.advance(5_000).await;
+    r.launcher.stop();
+    // Assert
+    assert_eq!(during, 0);
+    assert_eq!(r.spawner.count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn does_not_spawn_when_a_landing_suspends_during_a_slow_guard() {
     // Arrange: the guard starts at 4 s and takes 3 s
     let r = guarded(GuardSetup { delay: Duration::from_secs(3), ..guard_setup() }, false);

@@ -237,6 +237,10 @@ impl Rig {
         self.updater_http.respond(&format!("{base}streamloop-v{NEW_VERSION}.json.sig"), 200, &support::release::sign(&manifest));
         self.vars.test_release_key = Some(support::release::public_key_b64());
         self.from_exe = true;
+        // An install holds its parts; with one missing, repair would hold the launcher.
+        for rel in streamloop_common::paths::PART_PATHS {
+            self.write(rel, b"part");
+        }
     }
 
     async fn get(&self, path: &str) -> Value {
@@ -670,6 +674,34 @@ async fn old_parts_stay_at_a_start_that_confirms_an_update() {
     // Assert
     assert!(rig.root.join("ffmpeg/ffmpeg.exe.old").exists(), "a rollback may still need it");
     assert!(rig.layout().landed.exists());
+    drop(app);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_install_missing_a_part_it_cannot_download_launches_nothing_and_says_so_in_the_status() {
+    // Arrange: an install whose token server, slate and tools are gone, and no network
+    let mut rig = Rig::new("PLrealplaylist001");
+    rig.launchable();
+    rig.sup.set_status(None);
+    rig.from_exe = true;
+    let app = rig.start().await;
+    let mut repair = Value::Null;
+    for _ in 0..60 {
+        repair = rig.get("/api/status").await["repair"].clone();
+        if repair["error"].is_string() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Act
+    let start = rig.post("/api/stream/start", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    // Assert
+    assert_eq!(start.status(), 200);
+    assert_eq!(repair["error"], "StreamLoop is missing a file it needs and could not download it. Check the internet connection.");
+    assert_eq!(rig.spawns(), 0);
     drop(app);
 }
 

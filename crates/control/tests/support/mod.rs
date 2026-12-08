@@ -296,6 +296,7 @@ impl Rig {
             }),
             twitch_auth,
             uptime_ms: Arc::new(|| 1234),
+            repair: Arc::new(Mutex::new(None)),
             autostart: self.autostart.clone(),
             test_hooks: false,
             runner: self.runner.clone(),

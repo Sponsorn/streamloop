@@ -71,8 +71,19 @@ pub fn stream_line(stream: Option<&Stream>, note: Option<&str>) -> StreamLine {
     }
 }
 
-/// The stream line of one `/api/status` answer, with YouTube's note.
+/// The stream line of one `/api/status` answer, with YouTube's note. A repair in progress, or the one that
+/// failed, is what the stream waits for, so it replaces the stream's own line.
 pub fn status_line(status: &Status) -> StreamLine {
+    if let Some(repair) = &status.repair {
+        return match repair.error.as_deref().filter(|e| !e.is_empty()) {
+            Some(error) => StreamLine { word: "Off air", level: Level::Err, reason: Some(error.to_string()) },
+            None => StreamLine {
+                word: "Starting",
+                level: Level::Warn,
+                reason: Some(format!("Downloading what StreamLoop needs... {} of {} MB.", repair.received_mb, repair.total_mb)),
+            },
+        };
+    }
     let youtube = status.supervisor.as_ref().and_then(|s| s.youtube.as_ref());
     stream_line(Some(&status.stream), youtube_note(youtube).as_deref())
 }
@@ -530,7 +541,7 @@ pub fn update_banner_view(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::types::{Dependency, Readback, SetupCache, SetupEncoder};
+    use crate::api::types::{Dependency, Readback, Repair, SetupCache, SetupEncoder};
     use chrono::TimeZone;
     use serde_json::json;
 
@@ -593,6 +604,34 @@ mod tests {
 
     mod stream_line_tests {
         use super::*;
+
+        #[test]
+        fn the_stream_line_shows_the_repair_progress_and_its_error() {
+            let mut status = Status {
+                stream: stream("stopped", Some("Ready to stream. Press Start.")),
+                repair: Some(Repair { received_mb: 12, total_mb: 70, error: None }),
+                ..Status::default()
+            };
+            let downloading = status_line(&status);
+            status.repair = Some(Repair {
+                received_mb: 12,
+                total_mb: 70,
+                error: Some("StreamLoop is missing a file it needs and could not download it. Check the internet connection.".into()),
+            });
+            let failed = status_line(&status);
+            status.repair = None;
+            let done = status_line(&status);
+
+            assert_eq!(
+                (downloading.word, downloading.level, downloading.reason.as_deref()),
+                ("Starting", Level::Warn, Some("Downloading what StreamLoop needs... 12 of 70 MB."))
+            );
+            assert_eq!(
+                (failed.word, failed.level, failed.reason.as_deref()),
+                ("Off air", Level::Err, Some("StreamLoop is missing a file it needs and could not download it. Check the internet connection."))
+            );
+            assert_eq!((done.word, done.level), ("Stopped", Level::Muted));
+        }
 
         #[test]
         fn shows_each_state_as_its_word_and_colour() {
