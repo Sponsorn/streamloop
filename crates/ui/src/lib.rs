@@ -102,7 +102,12 @@ impl Shell {
             .map(|root| Layout::new(root).app_dir.join(WINDOW_STATE));
         let tray = TrayFeed::default();
         if let Some(root) = opts.root.clone() {
-            tray.watch_keeper(move |silent_for| start::start_if_silent(&root, silent_for));
+            let for_port = root.clone();
+            tray.watch_keeper(
+                Some(root.clone()),
+                move |silent_for| start::start_if_silent(&root, silent_for),
+                move |since_ms| start::port_taken_since(&for_port, since_ms),
+            );
         }
         Shell {
             client,
@@ -1044,10 +1049,14 @@ On air for 1h 2m")
     fn count_keeper_starts(shell: &Shell) -> std::rc::Rc<std::cell::RefCell<Vec<Duration>>> {
         let starts = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let seen = starts.clone();
-        shell.tray.watch_keeper(move |silent_for| {
-            seen.borrow_mut().push(silent_for);
-            true
-        });
+        shell.tray.watch_keeper(
+            None,
+            move |silent_for| {
+                seen.borrow_mut().push(silent_for);
+                true
+            },
+            |_| false,
+        );
         starts
     }
 
@@ -1084,6 +1093,56 @@ On air for 1h 2m")
 
         // Assert
         assert_eq!(starts.borrow().len(), 2, "silence counts from the first poll that found nothing");
+    }
+
+    #[gpui::test]
+    fn the_rule_keeps_asking_while_a_keeper_runs_and_starts_one_when_it_is_gone(cx: &mut TestAppContext) {
+        // Arrange: the start says no (a keeper runs) for the first 40 s of polls, then yes
+        let fake = FakeApi::new();
+        fake.reply("GET", "/api/status", Err(ApiError::Unreachable));
+        let shell = test_support::shell(fake);
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Duration>::new()));
+        let log = asked.clone();
+        shell.tray.watch_keeper(
+            None,
+            move |silent_for| {
+                log.borrow_mut().push(silent_for);
+                silent_for >= Duration::from_secs(40)
+            },
+            |_| false,
+        );
+        cx.update(|cx| begin(cx, &shell, true));
+
+        // Act
+        cx.executor().advance_clock(Duration::from_secs(60));
+        let calls = asked.borrow().clone();
+
+        // Assert
+        let secs: Vec<u64> = calls.iter().map(Duration::as_secs).collect();
+        assert_eq!(secs, [30, 35, 40], "asked at every poll from 30 s on, then the 30 s count again from the start");
+    }
+
+    #[gpui::test]
+    fn the_tray_turns_red_with_the_port_taken_sentence_when_the_record_says_so(cx: &mut TestAppContext) {
+        // Arrange: nothing answers and the record names the taken port
+        let fake = FakeApi::new();
+        fake.reply("GET", "/api/status", Err(ApiError::Unreachable));
+        let shell = test_support::shell(fake);
+        let tray = record_tray(&shell);
+        shell.tray.watch_keeper(None, |_| false, |_| true);
+
+        // Act
+        cx.update(|cx| begin(cx, &shell, true));
+        cx.executor().advance_clock(Duration::from_secs(6));
+
+        // Assert
+        assert_eq!(
+            tray.borrow().now(),
+            (
+                TrayColour::Red,
+                "StreamLoop\nAnother StreamLoop is already running on this PC. Quit it, then start this one again."
+            )
+        );
     }
 
     #[gpui::test]

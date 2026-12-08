@@ -2,6 +2,7 @@
 
 use std::{
     cell::RefCell,
+    path::{Path, PathBuf},
     rc::{Rc, Weak},
     time::Duration,
 };
@@ -157,6 +158,14 @@ struct Feed {
     hint: Option<String>,
     hint_due: Option<Task<()>>,
     watch: Option<Watch>,
+    /// When this app last started a keeper, at its own start or by the 30 s rule.
+    last_start_ms: Option<i64>,
+    root: Option<PathBuf>,
+    /// The keeper's record says another StreamLoop holds the port, and nothing started since.
+    port_taken: bool,
+    /// A keeper of this app's has been waited on for 30 s with no answer; kept until the first answer, since a
+    /// keeper started again by the rule restarts that count.
+    did_not_start: bool,
 }
 
 /// Starts a keeper once nothing has answered for 30 s, from whichever poll learns it: the window's or the closed
@@ -165,19 +174,46 @@ struct Watch {
     silent_since_ms: Option<i64>,
     /// Gets how long nothing has answered and says whether it started a keeper.
     start: Box<dyn Fn(Duration) -> bool>,
+    /// Whether the record says the port is taken, given when this app last started a keeper.
+    port_taken: Box<dyn Fn(i64) -> bool>,
 }
 
 impl Watch {
-    fn silent(&mut self, now_ms: i64) {
+    /// True when it started a keeper.
+    fn silent(&mut self, now_ms: i64) -> bool {
         let since = *self.silent_since_ms.get_or_insert(now_ms);
         let silent_for = Duration::from_millis(now_ms.saturating_sub(since).max(0) as u64);
         if silent_for >= HINT_AFTER && (self.start)(silent_for) {
             self.silent_since_ms = Some(now_ms);
+            return true;
         }
+        false
     }
 }
 
 impl Feed {
+    /// Reads the keeper's record again; the hint for the tray follows it once the first answer is still to come.
+    fn refresh_hint(&mut self, now_ms: i64) {
+        let since = self.last_start_ms.unwrap_or(0);
+        if let Some(watch) = &self.watch {
+            self.port_taken = (watch.port_taken)(since);
+        }
+        self.did_not_start |= self.last_start_ms.is_some_and(|at| now_ms - at >= HINT_AFTER.as_millis() as i64);
+        if self.line.is_none() {
+            self.hint = self.shown_hint().map(|k| k.text().to_string());
+        }
+    }
+
+    fn shown_hint(&self) -> Option<start::Hint> {
+        if self.port_taken {
+            Some(start::Hint::PortTaken)
+        } else if self.did_not_start {
+            Some(start::Hint::DidNotStart)
+        } else {
+            None
+        }
+    }
+
     fn show(&mut self) {
         let reachable = !self.unreachable;
         let (line, hint) = (self.line.as_ref(), self.hint.as_deref());
@@ -212,26 +248,66 @@ impl TrayFeed {
 
     /// Calls `start` with how long nothing has answered, from 30 s on at every poll that finds nothing; it says
     /// whether it started a keeper, after which the 30 s count again.
-    pub fn watch_keeper(&self, start: impl Fn(Duration) -> bool + 'static) {
-        self.0.borrow_mut().watch = Some(Watch { silent_since_ms: None, start: Box::new(start) });
+    pub fn watch_keeper(
+        &self,
+        root: Option<PathBuf>,
+        start: impl Fn(Duration) -> bool + 'static,
+        port_taken: impl Fn(i64) -> bool + 'static,
+    ) {
+        let mut feed = self.0.borrow_mut();
+        feed.root = root;
+        feed.watch = Some(Watch { silent_since_ms: None, start: Box::new(start), port_taken: Box::new(port_taken) });
+    }
+
+    /// When this app last started a keeper, and the install it started it in.
+    pub fn last_keeper_start(&self) -> Option<(i64, Option<PathBuf>)> {
+        let feed = self.0.borrow();
+        feed.last_start_ms.map(|at| (at, feed.root.clone()))
+    }
+
+    /// The keeper's record says another StreamLoop holds the port, as of the last poll that found nothing.
+    pub fn port_taken(&self) -> bool {
+        self.0.borrow().port_taken
+    }
+
+    /// What Connecting adds under its title at `now_ms`. The "did not start" hint is due 30 s after the last
+    /// keeper start, whether or not a poll has noticed yet.
+    pub fn connecting_hint(&self, now_ms: i64) -> Option<start::Hint> {
+        let feed = self.0.borrow();
+        let due = feed.last_start_ms.is_some_and(|at| now_ms - at >= HINT_AFTER.as_millis() as i64);
+        if feed.port_taken {
+            Some(start::Hint::PortTaken)
+        } else if feed.did_not_start || due {
+            Some(start::Hint::DidNotStart)
+        } else {
+            None
+        }
+    }
+
+    /// This app started a keeper in `root` at `at_ms`; the 30 s count from then.
+    pub fn note_keeper_start(&self, root: &Path, at_ms: i64) {
+        let mut feed = self.0.borrow_mut();
+        feed.last_start_ms = Some(feed.last_start_ms.map_or(at_ms, |last| last.max(at_ms)));
+        feed.root.get_or_insert_with(|| root.to_path_buf());
+        if let Some(watch) = &mut feed.watch {
+            watch.silent_since_ms = Some(at_ms);
+        }
     }
 
     /// This app started the keeper as `started` says. Until StreamLoop first answers, the icon turns red when
     /// Connecting's hint is due, with the hint as its tooltip, whether a window is open or not.
     pub fn started_keeper(&self, started: &StartedKeeper, cx: &mut App) {
         let due_in = HINT_AFTER.saturating_sub(app::since(started, cx));
-        if let Some(watch) = &mut self.0.borrow_mut().watch {
-            watch.silent_since_ms = Some(started.at_ms);
-        }
-        let root = started.root.clone();
+        self.note_keeper_start(&started.root, started.at_ms);
         // Weak: the feed owns this task, which must not keep the feed alive.
         let feed: Weak<RefCell<Feed>> = Rc::downgrade(&self.0);
         let due = cx.spawn(async move |cx| {
             cx.background_executor().timer(due_in).await;
+            let now = cx.update(|cx| app::now_ms(cx));
             if let Some(feed) = feed.upgrade() {
                 let mut feed = feed.borrow_mut();
                 if feed.line.is_none() {
-                    feed.hint = Some(start::Hint::for_root(&root).text().to_string());
+                    feed.refresh_hint(now);
                     feed.show();
                 }
             }
@@ -248,6 +324,9 @@ impl TrayFeed {
             feed.on_air_ms = on_air_ms;
             feed.unreachable = false;
             feed.hint = None;
+            feed.port_taken = false;
+            feed.did_not_start = false;
+            feed.last_start_ms = None;
             if let Some(watch) = &mut feed.watch {
                 watch.silent_since_ms = None;
             }
@@ -262,8 +341,10 @@ impl TrayFeed {
     pub fn unreachable(&self, now_ms: i64) {
         let mut feed = self.0.borrow_mut();
         feed.unreachable = true;
-        if let Some(watch) = &mut feed.watch {
-            watch.silent(now_ms);
+        feed.refresh_hint(now_ms);
+        let started = feed.watch.as_mut().is_some_and(|watch| watch.silent(now_ms));
+        if started {
+            feed.last_start_ms = Some(now_ms);
         }
         feed.show();
     }

@@ -27,6 +27,17 @@ pub fn keeper_running(root: &Path) -> bool {
     NamedMutex::exists(&names(Some(root)).keeper)
 }
 
+/// Whether the keeper's record says it ended because another StreamLoop holds the port, with no keeper running and
+/// the record newer than `since_ms`, when this app last started a keeper.
+pub fn port_taken_since(root: &Path, since_ms: i64) -> bool {
+    let Some(exit) = read_record(root).and_then(|r| r.last_exit) else {
+        return false;
+    };
+    exit.action == KeeperAction::PortTaken
+        && chrono::DateTime::parse_from_rfc3339(&exit.at).is_ok_and(|at| at.timestamp_millis() > since_ms)
+        && !keeper_running(root)
+}
+
 /// `None` for a missing or unreadable record, which counts as no deliberate end.
 pub fn read_record(root: &Path) -> Option<KeeperRecord> {
     KeeperRecord::read(&Layout::new(root).keeper_record)
@@ -144,14 +155,6 @@ pub enum Hint {
 }
 
 impl Hint {
-    /// What the keeper's record says: another StreamLoop on the port, or nothing more than that it did not start.
-    pub fn for_root(root: &Path) -> Hint {
-        let port_taken = read_record(root)
-            .and_then(|r| r.last_exit)
-            .is_some_and(|e| e.action == KeeperAction::PortTaken);
-        if port_taken { Hint::PortTaken } else { Hint::DidNotStart }
-    }
-
     pub fn text(self) -> &'static str {
         match self {
             Hint::DidNotStart => DID_NOT_START,
@@ -167,33 +170,29 @@ impl Hint {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Connecting {
-    /// This app started the keeper and nothing has answered yet.
+    /// This app started the keeper at its start and nothing has answered yet.
     Starting { hint: Option<Hint> },
-    Retrying,
+    Retrying { hint: Option<Hint> },
 }
 
 impl Connecting {
     pub fn title(&self) -> &'static str {
         match self {
             Connecting::Starting { .. } => STARTING,
-            Connecting::Retrying => RETRYING,
+            Connecting::Retrying { .. } => RETRYING,
         }
     }
 
     pub fn hint(&self) -> Option<Hint> {
         match self {
-            Connecting::Starting { hint } => *hint,
-            Connecting::Retrying => None,
+            Connecting::Starting { hint } | Connecting::Retrying { hint } => *hint,
         }
     }
 }
 
-/// `since_start` counts from the app's start of the keeper; `hint` is read only once it is due.
-pub fn connecting(started_keeper: bool, since_start: Duration, hint: impl FnOnce() -> Hint) -> Connecting {
-    if !started_keeper {
-        return Connecting::Retrying;
-    }
-    Connecting::Starting { hint: (since_start >= HINT_AFTER).then(hint) }
+/// Starting while this app started the keeper at its own start; Retrying otherwise.
+pub fn connecting(started_at_start: bool, hint: Option<Hint>) -> Connecting {
+    if started_at_start { Connecting::Starting { hint } } else { Connecting::Retrying { hint } }
 }
 
 #[cfg(test)]
@@ -349,48 +348,84 @@ mod tests {
     }
 
     #[test]
-    fn connecting_adds_the_hint_after_30_s() {
+    fn connecting_carries_the_hint_under_either_title() {
         // Act
-        let at_29 = connecting(true, Duration::from_secs(29), || Hint::DidNotStart);
-        let at_30 = connecting(true, Duration::from_secs(30), || Hint::DidNotStart);
+        let none = connecting(true, None);
+        let starting = connecting(true, Some(Hint::DidNotStart));
+        let by_the_rule = connecting(false, Some(Hint::DidNotStart));
 
         // Assert
-        assert_eq!(at_29, Connecting::Starting { hint: None });
-        assert_eq!(at_30, Connecting::Starting { hint: Some(Hint::DidNotStart) });
+        assert_eq!(none, Connecting::Starting { hint: None });
+        assert_eq!(starting, Connecting::Starting { hint: Some(Hint::DidNotStart) });
+        assert_eq!(by_the_rule, Connecting::Retrying { hint: Some(Hint::DidNotStart) });
         assert_eq!(Hint::DidNotStart.text(), "StreamLoop did not start.");
         assert!(Hint::DidNotStart.has_link() && !Hint::PortTaken.has_link());
     }
 
     #[test]
-    fn connecting_retries_when_this_app_did_not_start_the_keeper() {
+    fn connecting_retries_with_no_hint_when_this_app_started_no_keeper() {
         // Act
-        let state = connecting(false, Duration::from_secs(60), || unreachable!("no hint to read"));
+        let state = connecting(false, None);
 
         // Assert
-        assert_eq!(state, Connecting::Retrying);
+        assert_eq!(state, Connecting::Retrying { hint: None });
     }
 
     #[test]
-    fn the_hint_is_port_taken_when_the_record_says_so() {
-        // Arrange
-        let root = temp_root("port");
-        record(Some(KeeperAction::PortTaken), false).write(&Layout::new(&root).keeper_record).unwrap();
-        let other = temp_root("port-other");
-        record(Some(KeeperAction::Restarted), false).write(&Layout::new(&other).keeper_record).unwrap();
-
+    fn connecting_says_port_taken_whatever_it_started() {
         // Act
-        let taken = Hint::for_root(&root);
-        let restarted = Hint::for_root(&other);
-        let none = Hint::for_root(&temp_root("port-none"));
+        let retrying = connecting(false, Some(Hint::PortTaken));
+        let starting = connecting(true, Some(Hint::PortTaken));
 
         // Assert
-        for r in [&root, &other] {
-            let _ = std::fs::remove_dir_all(r);
-        }
-        assert_eq!((taken, restarted, none), (Hint::PortTaken, Hint::DidNotStart, Hint::DidNotStart));
+        assert_eq!(retrying.hint(), Some(Hint::PortTaken));
+        assert_eq!(starting.hint(), Some(Hint::PortTaken));
         assert_eq!(
             Hint::PortTaken.text(),
             "Another StreamLoop is already running on this PC. Quit it, then start this one again."
         );
+    }
+
+    #[test]
+    fn a_port_taken_record_counts_only_when_newer_than_the_last_keeper_start() {
+        // Arrange: the record is stamped 2026-12-08T10:00:00Z
+        let root = temp_root("port");
+        record(Some(KeeperAction::PortTaken), false).write(&Layout::new(&root).keeper_record).unwrap();
+        let other = temp_root("port-other");
+        record(Some(KeeperAction::Restarted), false).write(&Layout::new(&other).keeper_record).unwrap();
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-08T10:00:00.000Z").unwrap().timestamp_millis();
+
+        // Act
+        let newer = port_taken_since(&root, at - 1);
+        let older = port_taken_since(&root, at + 1);
+        let never_started = port_taken_since(&root, 0);
+        let restarted = port_taken_since(&other, 0);
+        let none = port_taken_since(&temp_root("port-none"), 0);
+
+        // Assert
+        for r in [&root, &other, &temp_root("port-none")] {
+            let _ = std::fs::remove_dir_all(r);
+        }
+        assert_eq!((newer, older, never_started, restarted, none), (true, false, true, false, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keeper_running_follows_the_installs_keeper_mutex() {
+        // Arrange
+        let root = temp_root("running");
+        let before = keeper_running(&root);
+
+        // Act
+        let held = NamedMutex::take(&names(Some(&root)).keeper);
+        let while_held = keeper_running(&root);
+        let other_install = keeper_running(&temp_root("running-other"));
+        drop(held);
+        let after = keeper_running(&root);
+
+        // Assert
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(temp_root("running-other"));
+        assert_eq!((before, while_held, other_install, after), (false, true, false, false));
     }
 }

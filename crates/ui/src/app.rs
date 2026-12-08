@@ -23,7 +23,7 @@ use crate::{
     follow,
     logic::status_line,
     quit::{QUITTING_DETAIL, QUITTING_TITLE, quit_began_at, quitting_count},
-    start::{self, Connecting, HINT_AFTER, Hint, SHOW_WHAT_HAPPENED, StartedKeeper},
+    start::{self, Connecting, HINT_AFTER, SHOW_WHAT_HAPPENED, StartedKeeper},
     theme::{
         BG, ERROR_TEXT, FONT, GREEN, MUTED, TEXT, TOAST_ERROR_BG, TOAST_ERROR_BORDER,
         TOAST_SUCCESS_BG, TOAST_SUCCESS_BORDER,
@@ -195,6 +195,9 @@ impl AppView {
         focus.focus(window, cx);
         let focus_lost = cx.on_focus_lost(window, |app, window, cx| app.focus.focus(window, cx));
         // Connecting redraws when the hint is due, which can fall between two tries.
+        if let Some(s) = &started_keeper {
+            tray.note_keeper_start(&s.root, s.at_ms);
+        }
         let hint_due = started_keeper.as_ref().map(|s| {
             let due_in = HINT_AFTER.saturating_sub(since(s, cx));
             cx.spawn(async move |this, cx| {
@@ -396,11 +399,7 @@ impl AppView {
     }
 
     fn connecting_state(&self, cx: &App) -> Connecting {
-        let elapsed = self.starting.as_ref().map_or(Duration::ZERO, |s| since(s, cx));
-        let root = self.starting.as_ref().map(|s| s.root.clone());
-        start::connecting(self.starting.is_some(), elapsed, || {
-            root.as_deref().map_or(Hint::DidNotStart, Hint::for_root)
-        })
+        start::connecting(self.starting.is_some(), self.tray.connecting_hint(now_ms(cx)))
     }
 
     /// admin.js `init()`.
@@ -603,7 +602,7 @@ impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match &self.body {
             Body::Connecting => {
-                let root = self.starting.as_ref().map(|s| s.root.clone());
+                let root = self.tray.last_keeper_start().and_then(|(_, root)| root);
                 connecting(&self.connecting_state(cx), root).into_any_element()
             }
             Body::Wizard(view) => view.clone().into_any_element(),
@@ -747,28 +746,58 @@ mod tests {
         assert!(!shows(cx, window, "START.bat"));
     }
 
+    /// A shell whose 30 s rule counts its keeper starts and reads the record of `root`.
+    fn watching(root: &std::path::Path) -> (crate::Shell, FakeApi_, std::rc::Rc<std::cell::Cell<u32>>) {
+        let fake = FakeApi::new();
+        let shell = test_support::shell(fake.clone());
+        let starts = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (counted, root) = (starts.clone(), root.to_path_buf());
+        shell.tray.watch_keeper(
+            Some(root.clone()),
+            move |_| {
+                counted.set(counted.get() + 1);
+                true
+            },
+            move |since_ms| start::port_taken_since(&root, since_ms),
+        );
+        (shell, fake, starts)
+    }
+
+    type FakeApi_ = std::sync::Arc<FakeApi>;
+
     #[gpui::test]
     fn a_port_taken_record_shows_its_text(cx: &mut TestAppContext) {
-        // Arrange: the keeper ended because another StreamLoop holds the port
+        // Arrange: the app started no keeper and nothing answers, as when 2.x holds the port
         let root = std::env::temp_dir().join(format!("sl-ui-port-taken-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("data")).unwrap();
-        let record = streamloop_common::keeper_record::KeeperRecord {
+        let (shell, _fake, starts) = watching(&root);
+        let (_, window) = open_shell(cx, &shell, None);
+        cx.executor().advance_clock(Duration::from_secs(31));
+        let started = starts.get();
+        let retrying = shows(cx, window, "Can't reach StreamLoop. Retrying...");
+        let no_text = !shows(cx, window, "StreamLoop did not start.");
+
+        // Act: the keeper the rule started ends because the port is taken
+        let at = chrono::DateTime::from_timestamp_millis(cx.update(|cx| now_ms(cx)) + 1000)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        streamloop_common::keeper_record::KeeperRecord {
             keeper_pid: 4100,
             last_exit: Some(streamloop_common::keeper_record::LastExit {
                 code: Some(2),
-                at: "2026-12-08T10:00:00.000Z".into(),
+                at,
                 action: streamloop_common::keeper_record::KeeperAction::PortTaken,
             }),
             ..Default::default()
-        };
-        record.write(&streamloop_common::paths::Layout::new(&root).keeper_record).unwrap();
-        let (_, window) = open_app_started(cx, FakeApi::new(), root.clone(), Duration::ZERO);
-
-        // Act
-        cx.executor().advance_clock(Duration::from_secs(30));
+        }
+        .write(&streamloop_common::paths::Layout::new(&root).keeper_record)
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(2) + Duration::from_secs(1));
 
         // Assert
+        assert_eq!(started, 1);
+        assert!(retrying && no_text);
         assert!(shows(
             cx,
             window,
@@ -777,6 +806,31 @@ mod tests {
         assert!(!shows(cx, window, "StreamLoop did not start."));
         assert_eq!(link_label(cx, window), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn a_keeper_started_by_the_30_s_rule_gets_the_hint_30_s_later(cx: &mut TestAppContext) {
+        // Arrange
+        let root = std::env::temp_dir().join(format!("sl-ui-rule-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        let (shell, _fake, starts) = watching(&root);
+        let (_, window) = open_shell(cx, &shell, None);
+        cx.executor().advance_clock(Duration::from_secs(31));
+        let right_after = (shows(cx, window, "StreamLoop did not start."), link_label(cx, window));
+
+        // Act
+        cx.executor().advance_clock(Duration::from_secs(27));
+        let before_due = shows(cx, window, "StreamLoop did not start.");
+        cx.executor().advance_clock(Duration::from_secs(4));
+
+        // Assert
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(right_after, (false, None));
+        assert!(!before_due);
+        assert!(shows(cx, window, "StreamLoop did not start."));
+        assert_eq!(link_label(cx, window).as_deref(), Some("Show what happened"));
+        assert!(starts.get() >= 1);
     }
 
     #[gpui::test]
