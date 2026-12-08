@@ -200,30 +200,58 @@ fn detach_start_bat_without_a_batch_file_exits_1() {
     assert_eq!(out.status.code(), Some(1));
 }
 
+/// Ends every process whose image lies in a folder named `needle`.
+#[cfg(windows)]
+fn end_processes_in(needle: &str) {
+    let script = format!(
+        "Get-CimInstance Win32_Process -Filter \"Name='streamloop.exe'\" | Where-Object {{ $_.ExecutablePath -like '*{needle}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}"
+    );
+    let _ = Command::new("powershell").args(["-NoProfile", "-Command", &script]).output();
+}
+
 #[cfg(windows)]
 #[test]
-fn detach_returns_while_what_it_started_runs_on_when_its_output_is_read_to_the_end() {
-    use std::time::{Duration, Instant};
-    // Arrange: a START.bat that runs for 6 s; the control process reads `detach keeper`'s output this way
-    let root = std::env::temp_dir().join(format!("sl-cli-detach-pipes-{}", std::process::id()));
+fn detach_returns_while_the_keeper_it_started_runs_on_when_its_output_is_read_to_the_end() {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Duration;
+    // Arrange: this exe copied into an install whose config does not load, so no control process there binds a port,
+    // and a `protect` of that copy waiting on its stdin as the control process the keeper waits for
+    let root = std::env::temp_dir().join(format!("sl-cli-detach-keeper-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("START.bat"), "@ping -n 7 127.0.0.1 >nul\r\n").unwrap();
+    std::fs::create_dir_all(root.join("app")).unwrap();
+    std::fs::write(root.join("app").join("config.json"), "{").unwrap();
+    let installed = root.join("streamloop.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_streamloop"), &installed).unwrap();
+    let mut control = Command::new(&installed).arg("protect").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let needle = root.file_name().unwrap().to_string_lossy().into_owned();
 
-    // Act
-    let started = Instant::now();
-    let out = exe().args(["detach", "start-bat", "--root"]).arg(&root).output().unwrap();
-    let took = started.elapsed();
+    // Act: the control process's hand-over reads `detach keeper`'s output to the end this way
+    let mut detach = exe()
+        .args(["detach", "keeper", "--root"])
+        .arg(&root)
+        .args(["--after", &control.id().to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = detach.stdout.take().unwrap();
+    let (done, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let _ = stdout.read_to_end(&mut all);
+        let _ = done.send(());
+    });
+    let read_to_the_end = read.recv_timeout(Duration::from_secs(4)).is_ok();
+    let code = detach.wait().unwrap().code();
 
     // Assert
-    let until = Instant::now() + Duration::from_secs(15);
-    while cmds_naming(&needle) > 0 && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    end_processes_in(&needle);
+    let _ = control.kill();
+    let _ = control.wait();
     let _ = std::fs::remove_dir_all(&root);
-    assert_eq!(out.status.code(), Some(0));
-    assert!(took < Duration::from_secs(4), "took {took:?}: what detach started held its output open");
+    assert_eq!(code, Some(0));
+    assert!(read_to_the_end, "the keeper detach started held its output open");
 }
 
 #[test]
