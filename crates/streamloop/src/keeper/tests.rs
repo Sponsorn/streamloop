@@ -1264,7 +1264,6 @@ fn the_control_process_gets_its_word_the_keeper_flag_and_the_temp_folder() {
     assert_eq!(env(&install, "STREAMLOOP_START").as_deref(), Some("rollback"));
     assert_eq!(env(&dev, "STREAMLOOP_START").as_deref(), Some("first"));
     assert_eq!(env(&install, "STREAMLOOP_KEEPER").as_deref(), Some("1"));
-    assert_eq!(env(&install, "STREAMLOOP_FROM_APP"), None);
     assert_eq!(install.get_current_dir(), Some(std::env::temp_dir().as_path()));
 }
 

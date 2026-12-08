@@ -4,6 +4,7 @@ pub mod autostart_store;
 pub mod clock;
 pub mod discord;
 pub mod events;
+pub mod handover;
 pub mod http;
 pub mod landing;
 pub mod launcher;

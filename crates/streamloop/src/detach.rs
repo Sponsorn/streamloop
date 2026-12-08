@@ -64,14 +64,14 @@ pub fn detach_command(target: &DetachTarget, exe: &Path, root: &Path) -> Command
         DetachTarget::Ui(args) => {
             let mut c = procs::command(exe);
             c.args(std::iter::once("ui").chain(args.iter().map(String::as_str)));
-            c.env_remove("STREAMLOOP_START").env_remove("STREAMLOOP_FROM_APP");
+            c.env_remove("STREAMLOOP_START");
             c
         }
         DetachTarget::StartBat { .. } => {
             let mut c = procs::command(system32().join("cmd.exe"));
             // With /s cmd strips the outer quote pair, so a path with spaces or parentheses survives.
             raw_arg(&mut c, &format!("/d /s /c \"\"{}\"\"", root.join("START.bat").display()));
-            c.env_remove("STREAMLOOP_START").env("STREAMLOOP_FROM_APP", "1");
+            c.env_remove("STREAMLOOP_START");
             c
         }
         DetachTarget::Keeper { after, .. } => {
@@ -80,7 +80,7 @@ pub fn detach_command(target: &DetachTarget, exe: &Path, root: &Path) -> Command
             if let Some(pid) = after {
                 c.arg("--after").arg(pid.to_string());
             }
-            c.env_remove("STREAMLOOP_START").env_remove("STREAMLOOP_FROM_APP");
+            c.env_remove("STREAMLOOP_START");
             c
         }
     };
@@ -131,6 +131,9 @@ fn spawn(target: &DetachTarget, exe: &Path, root: &Path) -> std::io::Result<u32>
 /// 0 once it is started, 1 when the start failed or there is no root (or, for start-bat, no START.bat), 64 for bad
 /// arguments.
 pub fn detach_main(args: Vec<String>) -> i32 {
+    // What it starts outlives it, so it must not inherit this process's output pipes: a caller reading them to the end
+    // (the control process's hand-over) would wait for it.
+    procs::keep_std_handles_from_children();
     let target = match parse_detach(&args) {
         Ok(t) => t,
         Err(usage) => {
@@ -183,7 +186,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_target_drops_the_start_variables() {
+    fn ui_target_drops_the_start_word() {
         // Arrange
         let target = DetachTarget::Ui(args(&["--tray", "--port", "9"]));
 
@@ -194,11 +197,10 @@ mod tests {
         assert_eq!(c.get_program(), "C:\\x\\streamloop.exe");
         assert_eq!(c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(), ["ui", "--tray", "--port", "9"]);
         assert_eq!(env_of(&c, "STREAMLOOP_START"), Some(None));
-        assert_eq!(env_of(&c, "STREAMLOOP_FROM_APP"), Some(None));
     }
 
     #[test]
-    fn start_bat_target_sets_from_app_and_drops_start() {
+    fn start_bat_target_drops_the_start_word() {
         // Arrange
         let target = DetachTarget::StartBat { root: None };
 
@@ -206,7 +208,6 @@ mod tests {
         let c = detach_command(&target, Path::new("streamloop.exe"), Path::new("R"));
 
         // Assert
-        assert_eq!(env_of(&c, "STREAMLOOP_FROM_APP"), Some(Some("1".into())));
         assert_eq!(env_of(&c, "STREAMLOOP_START"), Some(None));
         assert!(c.get_program().to_string_lossy().to_lowercase().ends_with("system32\\cmd.exe"), "{:?}", c.get_program());
     }
@@ -278,7 +279,6 @@ mod tests {
         assert_eq!(argv(&with_after), ["keeper", "--root", "C:\\Temp\\sl4 Ö (x)", "--after", "4200"]);
         assert_eq!(argv(&without), ["keeper", "--root", "C:\\Temp\\sl4 Ö (x)"]);
         assert_eq!(env_of(&with_after, "STREAMLOOP_START"), Some(None));
-        assert_eq!(env_of(&with_after, "STREAMLOOP_FROM_APP"), Some(None));
         assert_eq!(with_after.get_current_dir(), Some(std::env::temp_dir().as_path()));
     }
 

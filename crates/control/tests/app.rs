@@ -4,7 +4,7 @@
 mod support;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -14,13 +14,13 @@ use streamloop_common::api::{ControlCmd, EncoderStatus, SupervisorStatus};
 use streamloop_common::paths::{Layout, Root};
 use streamloop_common::time::local_date;
 use streamloop_common::version::VERSION;
-use streamloop_control::app::{self, opens_window, App, EnvVars, ExitSwitch, Wiring, QUIT_LINE};
+use streamloop_control::app::{self, App, EnvVars, ExitSwitch, Wiring, QUIT_LINE};
 use streamloop_control::clock::SystemClock;
 use streamloop_control::http::{FakeHttp, HttpError};
-use streamloop_control::landing::LandedRecord;
-use streamloop_control::launcher::{SpawnHandle, Spawner, StartKind};
+use streamloop_control::landing::{LandedRecord, CONFIRM_WITHIN};
+use streamloop_control::launcher::{SpawnHandle, Spawner};
 use streamloop_control::autostart_store::AutostartStore;
-use streamloop_control::runner::{FakeRunner, RunOutput};
+use streamloop_control::runner::{FakeRunner, RunOutput, RunSpec};
 use streamloop_control::supervisor_client::fake::{Call, FakeSupervisor};
 use streamloop_control::supervisor_client::{ReloadResult, SupervisorApi};
 use streamloop_control::twitch_auth_store::{self as store, AuthFile, StoredSignIn};
@@ -91,9 +91,11 @@ struct Rig {
     /// never run, since neither is installed.
     runner: Arc<FakeRunner>,
     spawner: Arc<NoSpawner>,
-    /// How many times the control process asked for the app's window.
-    window_opens: Arc<AtomicUsize>,
     vars: EnvVars,
+    /// Whether a cmd runs this install's START.bat, as the process list would say.
+    start_bat_runs: Arc<AtomicBool>,
+    /// How long a landed update gets to come up before it is rolled back.
+    confirm_within: Duration,
     autostart: Arc<streamloop_control::autostart_store::FakeAutostart>,
     /// The root is the exe's own folder: the updater stages, as in an install.
     from_exe: bool,
@@ -125,8 +127,9 @@ impl Rig {
             updater_http: Arc::new(FakeHttp::new()),
             runner,
             spawner: Arc::new(NoSpawner::default()),
-            window_opens: Arc::new(AtomicUsize::new(0)),
             vars: EnvVars::default(),
+            start_bat_runs: Arc::new(AtomicBool::new(false)),
+            confirm_within: CONFIRM_WITHIN,
             autostart: Arc::new(streamloop_control::autostart_store::FakeAutostart::new()),
             from_exe: false,
             stop,
@@ -155,12 +158,11 @@ impl Rig {
             pid_on_port: Arc::new(|_| None),
             protect: Arc::new(|_| Ok("blob".to_string())),
             setup_check: streamloop_control::api::setup_check_with(runner),
-            open_window: {
-                let opens = self.window_opens.clone();
-                Arc::new(move || {
-                    opens.fetch_add(1, Ordering::SeqCst);
-                })
+            start_bat_running: {
+                let runs = self.start_bat_runs.clone();
+                Arc::new(move |_: &Path| runs.load(Ordering::SeqCst))
             },
+            confirm_within: self.confirm_within,
             stop_signal: self.stop_rx.lock().unwrap().take().expect("one wiring per rig"),
         }
     }
@@ -222,6 +224,11 @@ impl Rig {
 
     /// A local release list offering `NEW_VERSION`, its exe served from 127.0.0.1 through the updater's fake.
     fn offer_new_version(&mut self) {
+        self.offer_new_version_with(&[]);
+    }
+
+    /// `offer_new_version` with `parts` in the manifest, each served at its URL.
+    fn offer_new_version_with(&mut self, parts: &[PartSpec]) {
         let base = "http://127.0.0.1:9/";
         let assets: Vec<Value> = [format!("streamloop-v{NEW_VERSION}.exe"), format!("streamloop-v{NEW_VERSION}.json"), format!("streamloop-v{NEW_VERSION}.json.sig")]
             .into_iter()
@@ -232,7 +239,10 @@ impl Rig {
         std::fs::write(&file, list.to_string()).unwrap();
         self.vars.test_releases = Some(file);
         self.updater_http.respond(&format!("{base}streamloop-v{NEW_VERSION}.exe"), 200, NEW_EXE);
-        let manifest = support::release::manifest_bytes(NEW_VERSION, NEW_EXE.as_bytes(), base.trim_end_matches('/'), &[]);
+        let manifest = support::release::manifest_bytes(NEW_VERSION, NEW_EXE.as_bytes(), base.trim_end_matches('/'), parts);
+        for part in parts {
+            self.updater_http.respond(&part.url(base.trim_end_matches('/'), NEW_VERSION), 200, std::str::from_utf8(&part.bytes).unwrap());
+        }
         self.updater_http.respond(&format!("{base}streamloop-v{NEW_VERSION}.json"), 200, std::str::from_utf8(&manifest).unwrap());
         self.updater_http.respond(&format!("{base}streamloop-v{NEW_VERSION}.json.sig"), 200, &support::release::sign(&manifest));
         self.vars.test_release_key = Some(support::release::public_key_b64());
@@ -296,6 +306,11 @@ impl Rig {
         let file = self.layout().app_logs.join(format!("events-{}.jsonl", local_date(SystemTime::now())));
         let text = std::fs::read_to_string(file).unwrap_or_default();
         text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["message"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// The runs of `streamloop.exe detach`, the hand-over to the keeper.
+    fn detach_calls(&self) -> Vec<RunSpec> {
+        self.runner.calls().into_iter().filter(|c| c.args.first().is_some_and(|a| a == "detach")).collect()
     }
 
     fn restart_encoder_calls(&self) -> usize {
@@ -1357,11 +1372,12 @@ async fn a_landed_start_that_was_not_held_relaunches_a_supervisor_that_is_down()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rollback_by_start_bat_brings_an_on_air_stream_back_with_auto_start_stream_off() {
+async fn a_rollback_by_the_keeper_brings_an_on_air_stream_back_with_auto_start_stream_off() {
     // Arrange
     let mut rig = Rig::new("PLrealplaylist001");
     rig.patch_config(json!({ "autoStartStream": false }));
     rig.vars.start = Some("rollback".into());
+    rig.vars.keeper = true;
     rig.rolled_back(false);
     rig.sup.set_status(None);
     rig.launchable();
@@ -1377,10 +1393,11 @@ async fn a_rollback_by_start_bat_brings_an_on_air_stream_back_with_auto_start_st
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rollback_by_start_bat_keeps_a_held_stream_held_with_auto_start_stream_on() {
+async fn a_rollback_by_the_keeper_keeps_a_held_stream_held_with_auto_start_stream_on() {
     // Arrange
     let mut rig = Rig::new("PLrealplaylist001");
     rig.vars.start = Some("rollback".into());
+    rig.vars.keeper = true;
     rig.rolled_back(true);
     rig.sup.set_status(None);
     rig.launchable();
@@ -1458,134 +1475,6 @@ async fn a_ctrl_c_during_a_landing_exits_once_the_new_supervisor_is_launched() {
     assert!(rig.layout().landed.exists(), "the next start confirms the update");
 }
 
-fn kinds() -> [StartKind; 5] {
-    [StartKind::First, StartKind::Restart, StartKind::Update { held: false }, StartKind::Rollback { held: None }, StartKind::Rollback { held: Some(true) }]
-}
-
-#[test]
-fn a_first_start_by_hand_opens_the_window() {
-    // Arrange: START.bat's `first` word, no update landed, the app did not start it
-    let (word, kind, from_app) = (Some("first"), StartKind::First, false);
-
-    // Act
-    let opens = opens_window(word, &kind, from_app);
-
-    // Assert
-    assert!(opens);
-}
-
-#[test]
-fn a_first_start_from_the_app_does_not() {
-    // Arrange: the app started this START.bat, so it has its window already
-    let (word, kind, from_app) = (Some("first"), StartKind::First, true);
-
-    // Act
-    let opens = opens_window(word, &kind, from_app);
-
-    // Assert
-    assert!(!opens);
-}
-
-#[test]
-fn a_start_without_start_bats_word_opens_nothing() {
-    // Arrange: dev and the harness run `control --root` with no word, whatever kind the start is taken for
-    for kind in kinds() {
-        // Act
-        let opens = opens_window(None, &kind, false);
-
-        // Assert
-        assert!(!opens, "{kind:?}");
-    }
-}
-
-#[test]
-fn restart_update_and_rollback_starts_never_do() {
-    // Arrange: every kind but First, under each word START.bat sets
-    for kind in kinds().into_iter().filter(|k| *k != StartKind::First) {
-        for word in [Some("first"), Some("restart"), Some("rollback")] {
-            // Act
-            let opens = opens_window(word, &kind, false);
-
-            // Assert
-            assert!(!opens, "{word:?} {kind:?}");
-        }
-    }
-    assert!(!opens_window(Some("restart"), &StartKind::First, false), "an unknown pairing stays shut");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_first_start_by_hand_asks_for_the_window_once() {
-    // Arrange
-    let mut rig = Rig::new("PLrealplaylist001");
-    rig.vars.start = Some("first".into());
-
-    // Act
-    let app = rig.start().await;
-
-    // Assert
-    assert_eq!(rig.window_opens.load(Ordering::SeqCst), 1);
-    drop(app);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_first_run_with_no_playlist_still_asks_for_the_window() {
-    // Arrange: the shipped example's placeholder playlist, so the wizard is what the window shows
-    let mut rig = Rig::new("PLxxxxxxxxxxxxxxxx");
-    rig.vars.start = Some("first".into());
-
-    // Act
-    let app = rig.start().await;
-
-    // Assert
-    assert_eq!(rig.window_opens.load(Ordering::SeqCst), 1);
-    drop(app);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_first_start_from_the_app_asks_for_no_window() {
-    // Arrange
-    let mut rig = Rig::new("PLrealplaylist001");
-    rig.vars.start = Some("first".into());
-    rig.vars.from_app = true;
-
-    // Act
-    let app = rig.start().await;
-
-    // Assert
-    assert_eq!(rig.window_opens.load(Ordering::SeqCst), 0);
-    drop(app);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_landed_update_asks_for_no_window_on_a_first_word() {
-    // Arrange: START.bat's word says first, but an update landed
-    let mut rig = Rig::new("PLrealplaylist001");
-    rig.vars.start = Some("first".into());
-    rig.landed(VERSION, true, false);
-
-    // Act
-    let app = rig.start().await;
-
-    // Assert
-    assert_eq!(rig.window_opens.load(Ordering::SeqCst), 0);
-    drop(app);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn auto_open_admin_is_no_longer_read() {
-    // Arrange: the old setting on, and a restart start
-    let mut rig = Rig::new("PLrealplaylist001");
-    rig.patch_config(json!({ "autoOpenAdmin": true }));
-    rig.vars.start = Some("restart".into());
-
-    // Act
-    let app = rig.start().await;
-
-    // Assert
-    assert_eq!(rig.window_opens.load(Ordering::SeqCst), 0);
-    drop(app);
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_config_with_auto_open_admin_still_loads_and_a_save_drops_the_key() {
     // Arrange
@@ -1600,5 +1489,245 @@ async fn a_config_with_auto_open_admin_still_loads_and_a_save_drops_the_key() {
     assert_eq!(saved.status(), 200);
     let file: Value = serde_json::from_str(&std::fs::read_to_string(rig.layout().config).unwrap()).unwrap();
     assert!(file.get("autoOpenAdmin").is_none());
+    drop(app);
+}
+
+/// A `detach` that did not start the keeper, with what it said.
+fn detach_failed(said: &str) -> RunOutput {
+    RunOutput { code: Some(1), stdout: Vec::new(), stderr: said.as_bytes().to_vec() }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_control_process_under_start_bat_hands_over_at_once_when_not_confirming() {
+    // Arrange: a START.bat started by hand, and a detach that starts the keeper
+    let mut rig = Rig::new("PLrealplaylist001");
+    rig.vars.start = Some("first".into());
+    rig.runner.push(Ok(RunOutput::ok("")));
+
+    // Act
+    let app = rig.start().await;
+    let code = exit_code(app).await;
+
+    // Assert
+    assert_eq!(code, 0, "START.bat stays down on 0");
+    let calls = rig.detach_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].program, rig.layout().exe.to_string_lossy());
+    let (root, pid) = (rig.root.to_string_lossy().into_owned(), std::process::id().to_string());
+    assert_eq!(calls[0].args, ["detach", "keeper", "--root", root.as_str(), "--after", pid.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_hands_over_only_after_the_confirmation_succeeds() {
+    // Arrange: START.bat restarted the landed version, whose supervisor has not answered yet
+    let mut rig = Rig::new("PLrealplaylist001");
+    rig.vars.start = Some("restart".into());
+    rig.sup.set_status(None);
+    rig.landed(VERSION, false, false);
+    rig.runner.push(Ok(RunOutput::ok("")));
+    let app = rig.start().await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let tries_while_confirming = rig.detach_calls().len();
+
+    // Act: the new supervisor answers with this version
+    rig.sup.set_status(Some(playing()));
+    let code = exit_code(app).await;
+
+    // Assert
+    assert_eq!(tries_while_confirming, 0);
+    assert!(!rig.layout().landed.exists(), "the update was confirmed");
+    assert_eq!(rig.detach_calls().len(), 1);
+    assert_eq!(code, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_under_start_bat_does_not_hand_over() {
+    // Arrange: START.bat restarted an on-air landing whose supervisor never answers, with a short window
+    let mut rig = Rig::new("PLrealplaylist001");
+    rig.vars.start = Some("restart".into());
+    rig.confirm_within = Duration::from_millis(300);
+    rig.sup.set_status(None);
+    rig.landed(VERSION, true, false);
+    rig.launchable();
+    rig.write("streamloop.exe.old", b"older exe");
+
+    // Act
+    let app = rig.start().await;
+    let code = exit_code(app).await;
+
+    // Assert
+    assert_eq!(code, 75, "START.bat starts the old version again");
+    assert_eq!(std::fs::read(rig.layout().exe).unwrap(), b"older exe");
+    assert!(rig.detach_calls().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hand_over_leaves_the_supervisor_running() {
+    // Arrange
+    let mut rig = Rig::new("PLrealplaylist001");
+    rig.vars.start = Some("restart".into());
+    rig.runner.push(Ok(RunOutput::ok("")));
+
+    // Act
+    let app = rig.start().await;
+    let code = exit_code(app).await;
+
+    // Assert
+    assert_eq!(code, 0);
+    assert_eq!(rig.detach_calls().len(), 1);
+    assert_eq!(rig.supervisor_shutdowns(), 0, "no /shutdown reaches the supervisor");
+    assert_eq!(rig.spawns(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hand_over_that_fails_keeps_the_control_process_up_and_says_why() {
+    // Arrange: a detach that could not start the keeper
+    let mut rig = Rig::new("PLrealplaylist001");
+    rig.vars.start = Some("first".into());
+    rig.runner.push(Ok(detach_failed("streamloop detach: The system cannot find the path specified. (os error 3)\r\n")));
+    let app = rig.start().await;
+    rig.wait_until("the hand-over is tried", || !rig.detach_calls().is_empty()).await;
+
+    // Act
+    let status = reqwest::get(rig.url("/api/status")).await.unwrap().status();
+    let exited = tokio::time::timeout(Duration::from_secs(1), app.wait()).await;
+
+    // Assert
+    assert_eq!(status, 200);
+    assert!(exited.is_err(), "the control process stays up under START.bat");
+    let line = "Could not move off START.bat: The system cannot find the path specified. (os error 3). StreamLoop keeps running and tries again in 10 minutes.";
+    assert!(captured_logs().text().contains(line));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn under_start_bat_an_update_is_neither_staged_nor_landed() {
+    // Arrange: an install under START.bat whose hand-over failed, offered a release with a new ffmpeg
+    let mut rig = Rig::new("PLrealplaylist001");
+    rig.patch_config(json!({ "autoUpdateCheck": true }));
+    rig.vars.start = Some("restart".into());
+    rig.runner.push(Ok(detach_failed("")));
+    rig.offer_new_version_with(&[PartSpec::new("ffmpeg/ffmpeg.exe", b"new ffmpeg")]);
+    rig.write("streamloop.exe", b"old exe");
+    let app = rig.start().await;
+    rig.wait_until("the hand-over is tried", || !rig.detach_calls().is_empty()).await;
+
+    // Act: a check, then a Stop that would land a staged update within two polls, then Update Now
+    let checked = json_of(rig.post("/api/update/check", json!({})).await).await;
+    rig.post("/api/stream/stop", json!({})).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let applied = rig.post("/api/update/apply", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let update = rig.get("/api/update/status").await;
+
+    // Assert
+    assert_eq!(checked["updateAvailable"], true);
+    assert!(!rig.layout().staged_exe.exists() && !rig.layout().staged_part("ffmpeg/ffmpeg.exe").exists());
+    let downloads: Vec<String> = rig.updater_http.requests().into_iter().map(|r| r.url).filter(|u| u.contains("part-") || u.ends_with(".exe")).collect();
+    assert!(downloads.is_empty(), "{downloads:?}");
+    assert_eq!(applied.status(), 200);
+    assert_eq!(update["progress"]["reason"], "StreamLoop is finishing a move and installs updates in a moment.");
+    assert!(!rig.landed_anything());
+    drop(app);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn under_the_keeper_an_update_is_staged_with_its_parts_and_lands() {
+    // Arrange: the same install and release, run by the keeper
+    let mut rig = Rig::new("PLrealplaylist001");
+    rig.vars.start = Some("restart".into());
+    rig.vars.keeper = true;
+    rig.offer_new_version_with(&[PartSpec::new("ffmpeg/ffmpeg.exe", b"new ffmpeg")]);
+    rig.runner.push(Ok(RunOutput::ok(&format!("{NEW_VERSION}\r\n"))));
+    rig.launchable();
+    let app = rig.start().await;
+
+    // Act
+    rig.post("/api/update/check", json!({})).await;
+    rig.wait_until("the update is staged", || rig.layout().staged_record.exists()).await;
+    let part_staged = rig.layout().staged_part("ffmpeg/ffmpeg.exe").exists();
+    rig.sup.set_status(None);
+    let applied = rig.post("/api/update/apply", json!({})).await;
+    let code = exit_code(app).await;
+
+    // Assert
+    assert!(part_staged);
+    assert_eq!(applied.status(), 200);
+    assert_eq!(code, 75);
+    assert_eq!(std::fs::read(rig.layout().exe).unwrap(), NEW_EXE.as_bytes());
+    assert_eq!(std::fs::read(rig.layout().part("ffmpeg/ffmpeg.exe")).unwrap(), b"new ffmpeg");
+    assert!(rig.detach_calls().is_empty(), "a control process under the keeper hands over nothing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_bat_and_readme_are_removed_under_the_keeper_when_no_cmd_runs_them() {
+    // Arrange
+    let mut rig = Rig::new("PLrealplaylist001");
+    rig.vars.start = Some("first".into());
+    rig.vars.keeper = true;
+    rig.write("START.bat", b"@echo off\r\n");
+    rig.write("README.txt", b"read me");
+
+    // Act
+    let app = rig.start().await;
+
+    // Assert
+    assert!(!rig.layout().start_bat.exists());
+    assert!(!rig.layout().readme.exists());
+    drop(app);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn they_stay_while_a_cmd_runs_start_bat() {
+    // Arrange: a START.bat window started by hand and still open
+    let mut rig = Rig::new("PLrealplaylist001");
+    rig.vars.start = Some("first".into());
+    rig.vars.keeper = true;
+    rig.start_bat_runs.store(true, Ordering::SeqCst);
+    rig.write("START.bat", b"@echo off\r\n");
+    rig.write("README.txt", b"read me");
+
+    // Act
+    let app = rig.start().await;
+
+    // Assert
+    assert!(rig.layout().start_bat.exists());
+    assert!(rig.layout().readme.exists());
+    drop(app);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn they_stay_under_start_bat_itself() {
+    // Arrange: the START.bat that runs this control process, which hands over
+    let mut rig = Rig::new("PLrealplaylist001");
+    rig.vars.start = Some("first".into());
+    rig.runner.push(Ok(RunOutput::ok("")));
+    rig.write("START.bat", b"@echo off\r\n");
+    rig.write("README.txt", b"read me");
+
+    // Act
+    let app = rig.start().await;
+    let code = exit_code(app).await;
+
+    // Assert
+    assert_eq!(code, 0);
+    assert!(rig.layout().start_bat.exists());
+    assert!(rig.layout().readme.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_control_process_never_opens_the_window() {
+    // Arrange: the keeper's first start, the start that START.bat's `first` opened the window at
+    let mut rig = Rig::new("PLrealplaylist001");
+    rig.vars.start = Some("first".into());
+    rig.vars.keeper = true;
+
+    // Act
+    let app = rig.start().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Assert: nothing ran `detach ui` or the app
+    let ui = |args: &[String]| args.iter().any(|a| a == "ui");
+    assert!(!rig.runner.calls().iter().any(|c| ui(&c.args)));
+    assert!(!rig.spawner.0.lock().unwrap().iter().any(|args| ui(args)));
     drop(app);
 }

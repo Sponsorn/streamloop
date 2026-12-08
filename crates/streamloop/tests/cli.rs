@@ -126,14 +126,14 @@ fn cmds_naming(needle: &str) -> usize {
 
 #[cfg(windows)]
 #[test]
-fn detach_start_bat_runs_the_batch_with_from_app_set() {
+fn detach_start_bat_runs_the_batch_without_the_start_word() {
     use std::time::{Duration, Instant};
-    // Arrange: a root with a space, an umlaut and a parenthesis, whose START.bat reports its variables and pauses
+    // Arrange: a root with a space, an umlaut and a parenthesis, whose START.bat reports its start word and pauses
     let root = std::env::temp_dir().join(format!("sl4 Ö (x) {}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("app")).unwrap();
     let seen = root.join("seen.txt");
-    let bat = "@echo off\r\n(echo from-app=%STREAMLOOP_FROM_APP%& echo start=%STREAMLOOP_START%) > \"%~dp0seen.txt\"\r\npause\r\n";
+    let bat = "@echo off\r\n(echo start=%STREAMLOOP_START%) > \"%~dp0seen.txt\"\r\npause\r\n";
     std::fs::write(root.join("START.bat"), bat).unwrap();
     let needle = root.file_name().unwrap().to_string_lossy().into_owned();
 
@@ -154,7 +154,7 @@ fn detach_start_bat_runs_the_batch_with_from_app_set() {
     // Assert
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(status.code(), Some(0));
-    assert_eq!(text.lines().collect::<Vec<_>>(), ["from-app=1", "start="], "{text:?}");
+    assert_eq!(text.lines().collect::<Vec<_>>(), ["start="], "{text:?}");
     assert_eq!(left, 0, "a cmd for the batch is still running");
 }
 
@@ -198,6 +198,32 @@ fn detach_start_bat_without_a_batch_file_exits_1() {
     let _ = std::fs::remove_dir_all(&root);
     assert!(String::from_utf8_lossy(&out.stderr).contains("START.bat"));
     assert_eq!(out.status.code(), Some(1));
+}
+
+#[cfg(windows)]
+#[test]
+fn detach_returns_while_what_it_started_runs_on_when_its_output_is_read_to_the_end() {
+    use std::time::{Duration, Instant};
+    // Arrange: a START.bat that runs for 6 s; the control process reads `detach keeper`'s output this way
+    let root = std::env::temp_dir().join(format!("sl-cli-detach-pipes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("START.bat"), "@ping -n 7 127.0.0.1 >nul\r\n").unwrap();
+    let needle = root.file_name().unwrap().to_string_lossy().into_owned();
+
+    // Act
+    let started = Instant::now();
+    let out = exe().args(["detach", "start-bat", "--root"]).arg(&root).output().unwrap();
+    let took = started.elapsed();
+
+    // Assert
+    let until = Instant::now() + Duration::from_secs(15);
+    while cmds_naming(&needle) > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(took < Duration::from_secs(4), "took {took:?}: what detach started held its output open");
 }
 
 #[test]

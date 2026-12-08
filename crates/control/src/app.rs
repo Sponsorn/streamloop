@@ -27,6 +27,7 @@ use crate::api::{self, AppDeps, AppState, ExeUpdates, Protect, RunSetupCheck, Up
 use crate::clock::{Clock, SystemClock};
 use crate::discord::{CurrentNotifier, DiscordNotifier, HeldBack, Notifier};
 use crate::events::{launcher_event, with_playlist_names, Alert, AlertGate, SupervisorEvent, SupervisorEvents};
+use crate::handover::{self, HandOver};
 use crate::http::{Http, ReqwestHttp};
 use crate::landing::{self, Confirmation, KillTree, LandedRecord, LandingDeps, LandingGate, PidOnPort, CONFIRM_WITHIN, FINISH_BEFORE_EXIT};
 use crate::landing::remove_stale_update_files;
@@ -45,11 +46,11 @@ use crate::ytdlp_update::{update_ytdlp, PausedUpdates};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAILED: i32 = 1;
-/// Another StreamLoop holds the port. START.bat stays down on it instead of treating it as a crash,
+/// Another StreamLoop holds the port. The keeper stays down on it instead of treating it as a crash,
 /// whose branch could roll back an update that is still being confirmed.
 pub const EXIT_PORT_TAKEN: i32 = 2;
 pub const EXIT_USAGE: i32 = 64;
-/// START.bat starts the control process again: an update landed or rolled back, or the test hook asked.
+/// The keeper starts the control process again: an update landed or rolled back, or the test hook asked.
 pub const EXIT_RESTART: i32 = 75;
 
 const USAGE: &str = "Usage: streamloop.exe control [--root DIR]";
@@ -60,14 +61,15 @@ const OBSERVE_EVERY: Duration = Duration::from_secs(2);
 /// Node forced its exit this long after a shutdown that had not closed the server.
 const CLOSE_LIMIT: Duration = Duration::from_secs(5);
 
-/// What the environment says about this start. `STREAMLOOP_START` comes from START.bat; the rest are test
-/// switches for the dev machine, never set by `config.json` or a release.
+/// What the environment says about this start. `STREAMLOOP_START` and `STREAMLOOP_KEEPER` come from the keeper, or
+/// `STREAMLOOP_START` alone from a `START.bat`; the rest are test switches for the dev machine, never set by
+/// `config.json` or a release.
 #[derive(Clone, Default)]
 pub struct EnvVars {
     /// `STREAMLOOP_START`: `first`, `restart` or `rollback`.
     pub start: Option<String>,
-    /// `STREAMLOOP_FROM_APP=1`: the app started this START.bat, so it has its window already.
-    pub from_app: bool,
+    /// `STREAMLOOP_KEEPER=1`: the keeper started this process.
+    pub keeper: bool,
     /// `STREAMLOOP_DEBUG_FAULTS=1`: the supervisor starts with `--debug-faults`.
     pub debug_faults: bool,
     /// `STREAMLOOP_TEST_HOOKS=1`: opens `POST /api/test/exit-75`.
@@ -91,7 +93,7 @@ impl EnvVars {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         EnvVars {
             start: var("STREAMLOOP_START"),
-            from_app: var("STREAMLOOP_FROM_APP").as_deref() == Some("1"),
+            keeper: var("STREAMLOOP_KEEPER").as_deref() == Some("1"),
             debug_faults: var("STREAMLOOP_DEBUG_FAULTS").as_deref() == Some("1"),
             test_hooks: var("STREAMLOOP_TEST_HOOKS").as_deref() == Some("1"),
             test_hls_url: var("STREAMLOOP_TEST_HLS_URL"),
@@ -100,6 +102,12 @@ impl EnvVars {
             test_autostart_key: var("STREAMLOOP_TEST_AUTOSTART_KEY"),
             policy: BreakPolicy::from_env(),
         }
+    }
+
+    /// A `START.bat` runs this process: a start word with no `STREAMLOOP_KEEPER=1`. Its crash rollback puts back
+    /// only the exe, so nothing is staged or landed, and the process hands over to the keeper.
+    pub fn under_start_bat(&self) -> bool {
+        self.start.is_some() && !self.keeper
     }
 }
 
@@ -122,8 +130,10 @@ pub struct Wiring {
     pub pid_on_port: PidOnPort,
     pub protect: Protect,
     pub setup_check: RunSetupCheck,
-    /// Opens the app's window; called once per start that `opens_window` accepts, and only reaps what it starts.
-    pub open_window: Arc<dyn Fn() + Send + Sync>,
+    /// Whether a `cmd.exe` runs the `START.bat` of the install at this root (`start_bat::running`).
+    pub start_bat_running: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
+    /// How long a landed update has to come up before it is rolled back (`CONFIRM_WITHIN`).
+    pub confirm_within: Duration,
     /// One message per Ctrl+C or console close, whenever it came; the first one after the start ends the process.
     pub stop_signal: mpsc::UnboundedReceiver<()>,
 }
@@ -135,10 +145,8 @@ impl Wiring {
         let vars = EnvVars::from_env();
         let http: Arc<dyn Http> = Arc::new(ReqwestHttp::new());
         let runner: Arc<dyn Runner> = Arc::new(ProcessRunner);
-        let window_root = root.dir.clone();
         Wiring {
             root,
-            open_window: Arc::new(move || open_app_window(&window_root)),
             client: Arc::new(SupervisorClient::new(http.clone(), None, None)),
             updater_http: Arc::new(updater::updater_http(vars.test_releases.is_some())),
             http,
@@ -152,6 +160,8 @@ impl Wiring {
             pid_on_port: Arc::new(streamloop_common::procs::pid_on_port),
             protect: Arc::new(streamloop_common::secret::protect),
             stop_signal: console_stop(),
+            start_bat_running: Arc::new(streamloop_common::start_bat::running),
+            confirm_within: CONFIRM_WITHIN,
             vars,
         }
     }
@@ -382,6 +392,10 @@ struct Control {
     /// The launcher, the events tail and the Twitch checks run. A first run starts them on its first save.
     started: AtomicBool,
     confirming: Arc<AtomicBool>,
+    confirm_within: Duration,
+    /// A `START.bat` runs this process; it hands over to the keeper once no confirmation runs.
+    under_start_bat: bool,
+    hand_over: HandOver,
     landing_running: AtomicBool,
     quit_running: AtomicBool,
     /// The events tail, the update checks and the landing watch.
@@ -470,21 +484,42 @@ impl Control {
     }
 
     /// Confirms or rolls back a landed update, then starts the update checks and the landing watch. Neither
-    /// runs during the confirmation, which removes `_update\` when it confirms.
+    /// runs during the confirmation, which removes `_update\` when it confirms. Under `START.bat` the hand-over to
+    /// the keeper starts then too; a rollback exits 75 instead, so `START.bat` starts the old version again.
     fn confirm_then_watch_updates(self: &Arc<Self>, landed: Option<LandedRecord>) {
         let me = self.clone();
         tokio::spawn(async move {
             if let Some(record) = landed {
-                if landing::confirm_or_roll_back(&me.landing, record, CONFIRM_WITHIN).await == Confirmation::RolledBack {
+                if landing::confirm_or_roll_back(&me.landing, record, me.confirm_within).await == Confirmation::RolledBack {
                     me.request_exit(EXIT_RESTART);
                     return;
                 }
             }
             me.confirming.store(false, Ordering::SeqCst);
-            if !me.exit.is_requested() {
-                me.start_update_timers();
+            if me.exit.is_requested() {
+                return;
             }
+            if handover::should_hand_over(me.under_start_bat, me.confirming.load(Ordering::SeqCst)) {
+                me.hand_over_to_keeper();
+            }
+            me.start_update_timers();
         });
+    }
+
+    /// Exits 0 once `detach keeper` has started the keeper, so `START.bat` ends and the supervisor streams on. Until a
+    /// try works this process stays up under `START.bat`.
+    fn hand_over_to_keeper(self: &Arc<Self>) {
+        let me = self.clone();
+        self.keep(tokio::spawn(async move {
+            let go_on = {
+                let me = me.clone();
+                move || !me.exit.is_requested() && !me.landing.quitting()
+            };
+            if me.hand_over.run(&go_on).await {
+                tracing::info!("Moving off START.bat: StreamLoop closes and starts again in a moment. The stream stays on air.");
+                me.request_exit(EXIT_OK);
+            }
+        }));
     }
 
     fn start_update_timers(self: &Arc<Self>) {
@@ -585,7 +620,8 @@ impl App {
             pid_on_port,
             protect,
             setup_check,
-            open_window,
+            start_bat_running,
+            confirm_within,
             stop_signal,
         } = w;
         let layout = Layout::new(&root.dir);
@@ -604,6 +640,12 @@ impl App {
         let stale = layout.clone();
         if let Err(err) = tokio::task::spawn_blocking(move || remove_stale_update_files(&stale)).await {
             tracing::error!(%err, "Removing what earlier updates left stopped");
+        }
+        if vars.keeper {
+            let left = layout.clone();
+            if let Err(err) = tokio::task::spawn_blocking(move || handover::remove_start_bat(&left, start_bat_running.as_ref())).await {
+                tracing::error!(%err, "Removing START.bat stopped");
+            }
         }
         let landed = landed_record(&layout);
 
@@ -645,8 +687,8 @@ impl App {
                 Arc::new(move || update_ytdlp_in_background(runner.clone(), ytdlp.clone(), playlists.clone(), "YouTube lookups are paused"))
             },
         });
-        // Before the routes answer, so the 409 gate never waits on a progress that was cut off. A rollback by
-        // START.bat, or a landing cut off, is reported as this process reports its own rollback.
+        // Before the routes answer, so the 409 gate never waits on a progress that was cut off. A rollback by the
+        // keeper or by START.bat, or a landing cut off, is reported as this process reports its own rollback.
         if let Some(text) = landing::settle_unfinished_update(&layout, clock.as_ref(), VERSION) {
             timeline.add(&text);
             let notifier = forwarding.clone();
@@ -704,7 +746,7 @@ impl App {
             test_releases: vars.test_releases.clone(),
             policy: vars.policy,
             release_key,
-            under_start_bat: false,
+            under_start_bat: vars.under_start_bat(),
         });
         let landing = Arc::new(LandingDeps {
             layout: layout.clone(),
@@ -784,6 +826,9 @@ impl App {
             port,
             started: AtomicBool::new(false),
             confirming: confirming.clone(),
+            confirm_within,
+            under_start_bat: vars.under_start_bat(),
+            hand_over: HandOver { runner: runner.clone(), layout: layout.clone(), pid: std::process::id() },
             landing_running: AtomicBool::new(false),
             quit_running: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
@@ -841,9 +886,6 @@ impl App {
         control.keep(repair_task);
         control.confirm_then_watch_updates(landed);
         control.start_services();
-        if opens_window(vars.start.as_deref(), &kind, vars.from_app) {
-            open_window();
-        }
         // An outdated yt-dlp can stop after the first page of a playlist, so it updates itself at every start.
         if config.auto_update_ytdlp {
             update_ytdlp_in_background(runner, layout.ytdlp.clone(), playlists, "start");
@@ -960,7 +1002,8 @@ async fn serve_api(listener: TcpListener, router: axum::Router, closed: oneshot:
     }
 }
 
-/// START.bat's word for this start; a landed update makes it `update`. Anything else counts as a first start.
+/// The keeper's (or a `START.bat`'s) word for this start; a landed update makes it `update`. Anything else counts
+/// as a first start.
 fn start_kind(word: Option<&str>, landed: Option<&LandedRecord>, layout: &Layout) -> StartKind {
     if let Some(record) = landed {
         return StartKind::Update { held: record.held };
@@ -969,32 +1012,6 @@ fn start_kind(word: Option<&str>, landed: Option<&LandedRecord>, layout: &Layout
         Some("restart") => StartKind::Restart,
         Some("rollback") => StartKind::Rollback { held: LandedRecord::read(&layout.rolled_back).map(|r| r.held) },
         _ => StartKind::First,
-    }
-}
-
-/// True only when START.bat's word is `first`, the start kind is First (no update landed), and the app did
-/// not start this START.bat. No word (dev, the harness's `control --root`) opens nothing.
-pub fn opens_window(word: Option<&str>, kind: &StartKind, from_app: bool) -> bool {
-    word == Some("first") && *kind == StartKind::First && !from_app
-}
-
-/// `ROOT\streamloop.exe detach ui --root ROOT`: the intermediate starts the app with no living parent, or
-/// makes one that is already running show its window, and exits. Failing to start it costs only the window.
-fn open_app_window(root: &Path) {
-    let exe = root.join("streamloop.exe");
-    let mut command = streamloop_common::procs::command(&exe);
-    command
-        .args(["detach", "ui", "--root"])
-        .arg(std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf()))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    match command.spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        Err(err) => tracing::warn!(%err, "Could not open the app's window"),
     }
 }
 
@@ -1062,7 +1079,7 @@ fn update_ytdlp_in_background(runner: Arc<dyn Runner>, ytdlp: PathBuf, playlists
 }
 
 /// Ctrl+C and the console closing, from now until the runtime ends, so neither reaches Windows' default handler
-/// (an exit START.bat reads as a crash). After a close, tokio's handler holds the process until it exits 0.
+/// (an exit the keeper reads as a crash). After a close, tokio's handler holds the process until it exits 0.
 fn console_stop() -> mpsc::UnboundedReceiver<()> {
     let (tx, rx) = mpsc::unbounded_channel();
     #[cfg(windows)]
