@@ -57,7 +57,7 @@ const TWITCH_DESC: &str = "Restart the stream when the encoder runs but the chan
 const OWN_APP: &str = "Use your own Twitch app instead";
 /// The config fields a Twitch sign-in saves.
 const SIGN_IN_FIELDS: [&str; 2] = ["twitchLivenessEnabled", "twitchChannel"];
-const AUTOSTART_LABEL: &str = "Run on Windows startup";
+const AUTOSTART_LABEL: &str = "Start StreamLoop when I sign in to Windows";
 const AUTO_START_LABEL: &str = "Start the stream when StreamLoop starts";
 const AUTO_START_DESC: &str = "When off, StreamLoop comes up without streaming and waits for Start";
 const CHECK_LABEL: &str = "Check for Updates";
@@ -700,7 +700,7 @@ impl SettingsView {
             .mt(px(24.))
             .child(toggle_row(
                 AUTOSTART_LABEL,
-                &["Start StreamLoop when Windows starts".into(), target],
+                &[target],
                 autostart,
             ))
             .child(
@@ -1797,7 +1797,7 @@ mod tests {
         assert_eq!(checked(cx, window, "autostart-toggle"), Some(false));
         assert_eq!(
             named(cx, window, "autostart-toggle").0.as_deref(),
-            Some("Run on Windows startup")
+            Some("Start StreamLoop when I sign in to Windows")
         );
         let this_exe = r"C:\StreamLoop3\streamloop\streamloop.exe";
         fake.reply(
@@ -1885,6 +1885,20 @@ mod tests {
             r"Autostart: Another install: C:\StreamLoop3-old\streamloop\streamloop.exe"
         ));
         assert!(!shows(cx, window, "START.bat"));
+    }
+
+    #[gpui::test]
+    fn the_autostart_line_reads_start_streamloop_when_i_sign_in_to_windows(cx: &mut TestAppContext) {
+        // Arrange
+        let (_, window, _) = open_settings(cx, config_json());
+
+        // Act
+        reveal(cx, window, "autostart-toggle");
+
+        // Assert
+        assert!(shows(cx, window, "Start StreamLoop when I sign in to Windows"));
+        assert!(!shows(cx, window, "Run on Windows startup"));
+        assert!(!shows(cx, window, "Start StreamLoop when Windows starts"));
     }
 
     #[gpui::test]

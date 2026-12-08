@@ -31,11 +31,31 @@ pub fn names(root: Option<&Path>) -> InstanceNames {
 /// Windows session, gets `None`; the name is free again once it is dropped or the process ends.
 pub struct NamedMutex(sys::Handle);
 
+/// What `NamedMutex::create` found.
+pub enum Created {
+    Ours(NamedMutex),
+    AlreadyExists,
+    /// Windows refused the call, which happens when a mutex of that name exists that this process may not open.
+    Refused,
+}
+
 impl NamedMutex {
-    /// `None` when the mutex exists already, or when Windows refuses the call, which happens when one of that name
-    /// exists that this process may not open.
+    /// `None` when the mutex exists already, or when Windows refuses the call.
     pub fn take(name: &str) -> Option<NamedMutex> {
-        sys::new_mutex(name).map(NamedMutex)
+        match NamedMutex::create(name) {
+            Created::Ours(mutex) => Some(mutex),
+            Created::AlreadyExists | Created::Refused => None,
+        }
+    }
+
+    pub fn create(name: &str) -> Created {
+        sys::new_mutex(name)
+    }
+
+    /// Whether a process holds a mutex of that name now, found by opening it for a wait; the open handle is closed
+    /// at once. False for a name nobody holds, and where Windows refuses the open.
+    pub fn exists(name: &str) -> bool {
+        sys::exists(name)
     }
 }
 
@@ -48,24 +68,44 @@ impl Drop for NamedMutex {
 #[cfg(windows)]
 mod sys {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
-    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+    use windows_sys::Win32::System::Threading::{CreateMutexW, OpenMutexW};
+
+    use super::{Created, NamedMutex};
 
     /// A kernel handle as an address, so the mutex can be held on any thread.
     pub struct Handle(usize);
 
-    pub fn new_mutex(name: &str) -> Option<Handle> {
-        let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    fn wide(name: &str) -> Vec<u16> {
+        name.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn new_mutex(name: &str) -> Created {
+        let name = wide(name);
         // SAFETY: the name is NUL-terminated and outlives the call; the error is read right after it.
         unsafe {
             let mutex = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
             if mutex.is_null() {
-                return None;
+                return Created::Refused;
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(mutex);
-                return None;
+                return Created::AlreadyExists;
             }
-            Some(Handle(mutex as usize))
+            Created::Ours(NamedMutex(Handle(mutex as usize)))
+        }
+    }
+
+    pub fn exists(name: &str) -> bool {
+        let name = wide(name);
+        // SAFETY: the name is NUL-terminated and outlives the call; a handle that opened is closed here.
+        unsafe {
+            let mutex = OpenMutexW(SYNCHRONIZE, 0, name.as_ptr());
+            if mutex.is_null() {
+                return false;
+            }
+            CloseHandle(mutex);
+            true
         }
     }
 
@@ -77,10 +117,16 @@ mod sys {
 
 #[cfg(not(windows))]
 mod sys {
+    use super::{Created, NamedMutex};
+
     pub struct Handle;
 
-    pub fn new_mutex(_name: &str) -> Option<Handle> {
-        Some(Handle)
+    pub fn new_mutex(_name: &str) -> Created {
+        Created::Ours(NamedMutex(Handle))
+    }
+
+    pub fn exists(_name: &str) -> bool {
+        false
     }
 
     pub fn close(_handle: &Handle) {}
@@ -145,5 +191,26 @@ mod tests {
         assert!(first_held);
         assert!(second.is_none());
         assert!(after.is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_mutex_exists_for_a_look_while_its_holder_holds_it() {
+        // Arrange
+        let name = format!(r"Local\StreamLoop-test-exists-{}", std::process::id());
+        let before = NamedMutex::exists(&name);
+        let held = NamedMutex::take(&name);
+
+        // Act
+        let while_held = NamedMutex::exists(&name);
+        let taken_again = NamedMutex::take(&name);
+        drop(held);
+        let after = NamedMutex::exists(&name);
+
+        // Assert
+        assert!(!before);
+        assert!(while_held);
+        assert!(taken_again.is_none(), "the look must not have left a handle that keeps a second take out");
+        assert!(!after);
     }
 }

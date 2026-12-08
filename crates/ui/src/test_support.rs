@@ -19,7 +19,7 @@ use crate::{
     api::{client::Client, fake::FakeApi},
     app::AppView,
     follow::Spawn,
-    start::StartedBat,
+    start::StartedKeeper,
     tray::{TrayColour, TrayFeed, TrayOutput},
 };
 
@@ -133,7 +133,7 @@ pub fn open_app(cx: &mut TestAppContext, fake: Arc<FakeApi>) -> (Entity<AppView>
     open_shell(cx, &shell(fake), None)
 }
 
-/// `open_app` for an app that started `START.bat` in `root` `ago` before its window opened, as `run` opens it.
+/// `open_app` for an app that started the keeper in `root` `ago` before its window opened, as `run` opens it.
 pub fn open_app_started(
     cx: &mut TestAppContext,
     fake: Arc<FakeApi>,
@@ -147,17 +147,17 @@ pub fn open_app_started(
 pub fn open_shell(
     cx: &mut TestAppContext,
     shell: &Shell,
-    started_bat: Option<(PathBuf, Duration)>,
+    started_keeper: Option<(PathBuf, Duration)>,
 ) -> (Entity<AppView>, AnyWindowHandle) {
     // Init gets its own update: in the window's update, its effects draw the new window a second time.
     cx.update(gpui_kit::init);
     cx.update(crate::theme::init);
     let now = cx.update(|cx| crate::app::now_ms(cx));
-    let started_bat = started_bat.map(|(root, ago)| StartedBat {
+    let started_keeper = started_keeper.map(|(root, ago)| StartedKeeper {
         root,
         at_ms: now - ago.as_millis() as i64,
     });
-    cx.update(|cx| crate::set_started_bat(cx, started_bat));
+    cx.update(|cx| crate::set_started_keeper(cx, started_keeper));
     let window = cx.update(|cx| crate::open_main_window(cx, shell));
     cx.run_until_parked();
     (app_view(cx, window), window)

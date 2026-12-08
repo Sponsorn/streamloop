@@ -1,14 +1,17 @@
 //! The window's root view: the Connecting screen, the wizard or the dashboard, and what every view
 //! shares: the dashboard's poll, toasts and confirm dialogs.
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use gpui::{
     AnyWindowHandle, App, AppContext, AsyncApp, Context, Entity, FocusHandle, FontWeight,
     IntoElement, PromptButton, PromptLevel, Render, SharedString, Subscription, Task, WeakEntity,
     Window, div, prelude::*, px, relative, rgb,
 };
-use gpui_kit::{base::TestSupportExt, component::label::Label};
+use gpui_kit::{
+    base::TestSupportExt,
+    component::{button::Button, label::Label},
+};
 
 use crate::{
     api::{
@@ -20,13 +23,13 @@ use crate::{
     follow,
     logic::status_line,
     quit::{QUITTING_DETAIL, QUITTING_TITLE, quit_began_at, quitting_count},
-    start::{self, Connecting, HINT_AFTER, StartedBat},
+    start::{self, Connecting, HINT_AFTER, Hint, SHOW_WHAT_HAPPENED, StartedKeeper},
     theme::{
         BG, ERROR_TEXT, FONT, GREEN, MUTED, TEXT, TOAST_ERROR_BG, TOAST_ERROR_BORDER,
         TOAST_SUCCESS_BG, TOAST_SUCCESS_BORDER,
     },
     tray::{TrayFeed, on_air_ms},
-    widgets::{PAGE_LINE_HEIGHT, RestartNote},
+    widgets::{PAGE_LINE_HEIGHT, RestartNote, btn},
     wizard::WizardView,
 };
 
@@ -49,8 +52,8 @@ pub fn now_ms(cx: &App) -> i64 {
         .timestamp_millis()
 }
 
-/// How long ago this app started `START.bat`.
-pub(crate) fn since(started: &StartedBat, cx: &App) -> Duration {
+/// How long ago this app started the keeper.
+pub(crate) fn since(started: &StartedKeeper, cx: &App) -> Duration {
     Duration::from_millis(now_ms(cx).saturating_sub(started.at_ms).max(0) as u64)
 }
 
@@ -159,7 +162,7 @@ pub struct AppView {
     tray: TrayFeed,
     body: Body,
     /// Until the first answer.
-    starting: Option<StartedBat>,
+    starting: Option<StartedKeeper>,
     /// Holds the keyboard focus whenever no control does, so Tab always reaches the first control.
     focus: FocusHandle,
     failures: u32,
@@ -175,11 +178,11 @@ pub struct AppView {
 }
 
 impl AppView {
-    /// `started_bat` when this app started `START.bat` before opening the window.
+    /// `started_keeper` when this app started the keeper before opening the window.
     pub fn new(
         client: Client,
         tray: TrayFeed,
-        started_bat: Option<StartedBat>,
+        started_keeper: Option<StartedKeeper>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -192,7 +195,7 @@ impl AppView {
         focus.focus(window, cx);
         let focus_lost = cx.on_focus_lost(window, |app, window, cx| app.focus.focus(window, cx));
         // Connecting redraws when the hint is due, which can fall between two tries.
-        let hint_due = started_bat.as_ref().map(|s| {
+        let hint_due = started_keeper.as_ref().map(|s| {
             let due_in = HINT_AFTER.saturating_sub(since(s, cx));
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(due_in).await;
@@ -203,7 +206,7 @@ impl AppView {
             handle,
             tray,
             body: Body::Connecting,
-            starting: started_bat,
+            starting: started_keeper,
             focus,
             failures: 0,
             toasts: Vec::new(),
@@ -382,7 +385,10 @@ impl AppView {
                         }
                         return;
                     }
-                    Err(_) => tray.unreachable(),
+                    Err(_) => {
+                        let now = cx.update(|cx| now_ms(cx));
+                        tray.unreachable(now);
+                    }
                 }
                 cx.background_executor().timer(POLL_EVERY).await;
             }
@@ -391,8 +397,10 @@ impl AppView {
 
     fn connecting_state(&self, cx: &App) -> Connecting {
         let elapsed = self.starting.as_ref().map_or(Duration::ZERO, |s| since(s, cx));
-        let root = self.starting.as_ref().map(|s| s.root.as_path());
-        start::connecting(self.starting.is_some(), elapsed, root)
+        let root = self.starting.as_ref().map(|s| s.root.clone());
+        start::connecting(self.starting.is_some(), elapsed, || {
+            root.as_deref().map_or(Hint::DidNotStart, Hint::for_root)
+        })
     }
 
     /// admin.js `init()`.
@@ -434,7 +442,7 @@ impl AppView {
                     dashboard.on_server_lost(cx);
                 });
                 // The tray turns red with the banner, not on a single failed poll.
-                self.tray.unreachable();
+                self.tray.unreachable(now_ms(cx));
             }
             return;
         };
@@ -538,7 +546,15 @@ pub(crate) fn confirm(
     cx.background_spawn(async move { matches!(answer.await, Ok(0)) })
 }
 
-fn connecting(state: &Connecting) -> impl IntoElement {
+fn connecting(state: &Connecting, root: Option<PathBuf>) -> impl IntoElement {
+    let link = state
+        .hint()
+        .filter(|hint| hint.has_link())
+        .zip(root)
+        .map(|(_, root)| {
+            btn(Button::new("show-what-happened").label(SHOW_WHAT_HAPPENED))
+                .on_click(move |_, _, _| start::show_what_happened(&root))
+        });
     div()
         .size_full()
         .flex()
@@ -557,8 +573,9 @@ fn connecting(state: &Connecting) -> impl IntoElement {
         .children(
             state
                 .hint()
-                .map(|hint| Label::new(hint.to_string()).text_color(rgb(MUTED))),
+                .map(|hint| Label::new(hint.text()).text_color(rgb(MUTED))),
         )
+        .children(link)
 }
 
 fn quitting(since_ms: i64, now_ms: i64) -> impl IntoElement {
@@ -585,7 +602,10 @@ fn quitting(since_ms: i64, now_ms: i64) -> impl IntoElement {
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match &self.body {
-            Body::Connecting => connecting(&self.connecting_state(cx)).into_any_element(),
+            Body::Connecting => {
+                let root = self.starting.as_ref().map(|s| s.root.clone());
+                connecting(&self.connecting_state(cx), root).into_any_element()
+            }
             Body::Wizard(view) => view.clone().into_any_element(),
             Body::Dashboard(view) => view.clone().into_any_element(),
             Body::Quitting { since_ms } => quitting(*since_ms, now_ms(cx)).into_any_element(),
@@ -648,7 +668,7 @@ mod tests {
     fn a_start_with_nothing_answering_shows_starting_then_the_hint(cx: &mut TestAppContext) {
         // Arrange
         let root = std::path::PathBuf::from(r"C:\Temp\sl4 Ö (x)");
-        let hint = r"StreamLoop did not start. Double-click START.bat in C:\Temp\sl4 Ö (x) to see why.";
+        let hint = "StreamLoop did not start.";
         let fake = FakeApi::new();
 
         // Act
@@ -680,12 +700,12 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_hint_is_due_30_s_after_start_bat_started_not_after_the_window_opened(
+    fn the_hint_is_due_30_s_after_the_keeper_started_not_after_the_window_opened(
         cx: &mut TestAppContext,
     ) {
-        // Arrange: START.bat started 10 s before the window opened, as a slow GPUI start-up leaves it
+        // Arrange: the keeper started 10 s before the window opened, as a slow GPUI start-up leaves it
         let root = std::path::PathBuf::from(r"C:\Temp\sl4 Ö (x)");
-        let hint = r"StreamLoop did not start. Double-click START.bat in C:\Temp\sl4 Ö (x) to see why.";
+        let hint = "StreamLoop did not start.";
         let (_, window) =
             open_app_started(cx, FakeApi::new(), root, Duration::from_secs(10));
 
@@ -698,6 +718,65 @@ mod tests {
         // Assert
         assert!(!at_29_s);
         assert!(at_30_s);
+    }
+
+    /// The label of Connecting's "Show what happened" button, when it shows.
+    fn link_label(cx: &mut TestAppContext, window: gpui::AnyWindowHandle) -> Option<String> {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("show-what-happened").and_then(|e| e.label().map(str::to_string))
+        })
+        .unwrap()
+    }
+
+    #[gpui::test]
+    fn connecting_shows_did_not_start_with_show_what_happened_after_30_s(cx: &mut TestAppContext) {
+        // Arrange
+        let root = std::path::PathBuf::from(r"C:\Temp\sl4 Ö (x)");
+        let (_, window) = open_app_started(cx, FakeApi::new(), root, Duration::ZERO);
+
+        // Act
+        cx.executor().advance_clock(Duration::from_secs(29));
+        let at_29_s = (shows(cx, window, "StreamLoop did not start."), link_label(cx, window));
+        cx.executor().advance_clock(Duration::from_secs(1));
+
+        // Assert
+        assert_eq!(at_29_s, (false, None));
+        assert!(shows(cx, window, "StreamLoop did not start."));
+        assert_eq!(link_label(cx, window).as_deref(), Some("Show what happened"));
+        assert!(!shows(cx, window, "START.bat"));
+    }
+
+    #[gpui::test]
+    fn a_port_taken_record_shows_its_text(cx: &mut TestAppContext) {
+        // Arrange: the keeper ended because another StreamLoop holds the port
+        let root = std::env::temp_dir().join(format!("sl-ui-port-taken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        let record = streamloop_common::keeper_record::KeeperRecord {
+            keeper_pid: 4100,
+            last_exit: Some(streamloop_common::keeper_record::LastExit {
+                code: Some(2),
+                at: "2026-12-08T10:00:00.000Z".into(),
+                action: streamloop_common::keeper_record::KeeperAction::PortTaken,
+            }),
+            ..Default::default()
+        };
+        record.write(&streamloop_common::paths::Layout::new(&root).keeper_record).unwrap();
+        let (_, window) = open_app_started(cx, FakeApi::new(), root.clone(), Duration::ZERO);
+
+        // Act
+        cx.executor().advance_clock(Duration::from_secs(30));
+
+        // Assert
+        assert!(shows(
+            cx,
+            window,
+            "Another StreamLoop is already running on this PC. Quit it, then start this one again."
+        ));
+        assert!(!shows(cx, window, "StreamLoop did not start."));
+        assert_eq!(link_label(cx, window), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[gpui::test]

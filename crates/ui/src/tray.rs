@@ -12,7 +12,7 @@ use crate::{
     api::{ApiError, client::Client, types::Status},
     app,
     logic::{Level, StreamLine, admin::format_duration, status_line},
-    start::{self, HINT_AFTER, RETRYING, StartedBat},
+    start::{self, HINT_AFTER, RETRYING, StartedKeeper},
 };
 
 /// The app's name, first in every tooltip and the tray hint's title.
@@ -156,6 +156,25 @@ struct Feed {
     /// Connecting's hint, once it is due with no answer yet this run.
     hint: Option<String>,
     hint_due: Option<Task<()>>,
+    watch: Option<Watch>,
+}
+
+/// Starts a keeper once nothing has answered for 30 s, from whichever poll learns it: the window's or the closed
+/// window's.
+struct Watch {
+    silent_since_ms: Option<i64>,
+    /// Gets how long nothing has answered and says whether it started a keeper.
+    start: Box<dyn Fn(Duration) -> bool>,
+}
+
+impl Watch {
+    fn silent(&mut self, now_ms: i64) {
+        let since = *self.silent_since_ms.get_or_insert(now_ms);
+        let silent_for = Duration::from_millis(now_ms.saturating_sub(since).max(0) as u64);
+        if silent_for >= HINT_AFTER && (self.start)(silent_for) {
+            self.silent_since_ms = Some(now_ms);
+        }
+    }
 }
 
 impl Feed {
@@ -191,11 +210,20 @@ impl TrayFeed {
         self.0.borrow().output.is_some()
     }
 
-    /// This app started `START.bat` as `started` says. Until StreamLoop first answers, the icon turns red when
+    /// Calls `start` with how long nothing has answered, from 30 s on at every poll that finds nothing; it says
+    /// whether it started a keeper, after which the 30 s count again.
+    pub fn watch_keeper(&self, start: impl Fn(Duration) -> bool + 'static) {
+        self.0.borrow_mut().watch = Some(Watch { silent_since_ms: None, start: Box::new(start) });
+    }
+
+    /// This app started the keeper as `started` says. Until StreamLoop first answers, the icon turns red when
     /// Connecting's hint is due, with the hint as its tooltip, whether a window is open or not.
-    pub fn started_bat(&self, started: &StartedBat, cx: &mut App) {
+    pub fn started_keeper(&self, started: &StartedKeeper, cx: &mut App) {
         let due_in = HINT_AFTER.saturating_sub(app::since(started, cx));
-        let hint = start::did_not_start(&started.root);
+        if let Some(watch) = &mut self.0.borrow_mut().watch {
+            watch.silent_since_ms = Some(started.at_ms);
+        }
+        let root = started.root.clone();
         // Weak: the feed owns this task, which must not keep the feed alive.
         let feed: Weak<RefCell<Feed>> = Rc::downgrade(&self.0);
         let due = cx.spawn(async move |cx| {
@@ -203,7 +231,7 @@ impl TrayFeed {
             if let Some(feed) = feed.upgrade() {
                 let mut feed = feed.borrow_mut();
                 if feed.line.is_none() {
-                    feed.hint = Some(hint);
+                    feed.hint = Some(start::Hint::for_root(&root).text().to_string());
                     feed.show();
                 }
             }
@@ -220,6 +248,9 @@ impl TrayFeed {
             feed.on_air_ms = on_air_ms;
             feed.unreachable = false;
             feed.hint = None;
+            if let Some(watch) = &mut feed.watch {
+                watch.silent_since_ms = None;
+            }
             feed.show();
             feed.hint_due.take()
         };
@@ -228,9 +259,12 @@ impl TrayFeed {
 
     /// StreamLoop did not answer. Before the first answer of the run the icon stays grey, until Connecting's
     /// hint is due.
-    pub fn unreachable(&self) {
+    pub fn unreachable(&self, now_ms: i64) {
         let mut feed = self.0.borrow_mut();
         feed.unreachable = true;
+        if let Some(watch) = &mut feed.watch {
+            watch.silent(now_ms);
+        }
         feed.show();
     }
 
@@ -265,7 +299,8 @@ impl TrayFeed {
                 };
                 let fed = TrayFeed(fed);
                 let reconnected = status.is_ok() && !fed.reachable();
-                fed.take(status);
+                let now = cx.update(|cx| app::now_ms(cx));
+                fed.take(status, now);
                 drop(fed);
                 if reconnected {
                     let api = client.clone();
@@ -285,10 +320,10 @@ impl TrayFeed {
     }
 
     /// One closed-window poll: any failure counts as StreamLoop not answering.
-    fn take(&self, status: Result<Status, ApiError>) {
+    fn take(&self, status: Result<Status, ApiError>, now_ms: i64) {
         match status {
             Ok(status) => self.answered(status_line(&status), on_air_ms(&status)),
-            Err(_) => self.unreachable(),
+            Err(_) => self.unreachable(now_ms),
         }
     }
 }
@@ -582,7 +617,7 @@ mod tests {
     #[test]
     fn red_with_connecting_s_hint_before_the_first_answer() {
         // Arrange
-        let hint = r"StreamLoop did not start. Double-click START.bat in C:\SL to see why.";
+        let hint = "StreamLoop did not start.";
 
         // Act
         let shown = colour(None, false, Some(hint));
@@ -592,7 +627,7 @@ mod tests {
         assert_eq!(shown, TrayColour::Red);
         assert_eq!(
             tip,
-            "StreamLoop\nStreamLoop did not start. Double-click START.bat in C:\\SL to see why."
+            "StreamLoop\nStreamLoop did not start."
         );
     }
 
@@ -611,14 +646,12 @@ mod tests {
     }
 
     #[test]
-    fn a_hint_with_a_long_root_is_cut_at_a_word_within_127_characters() {
+    fn a_long_hint_is_cut_at_a_word_within_127_characters() {
         // Arrange
-        let hint = crate::start::did_not_start(std::path::Path::new(
-            r"C:\Users\Emma Ö\Documents\StreamLoop installs\the one on the second drive\streamloop",
-        ));
+        let hint = "StreamLoop did not start. This sentence is far longer than any the app shows, so the tooltip has to cut it at a word to stay inside what Windows allows.";
 
         // Act
-        let tip = tooltip(None, None, false, Some(&hint));
+        let tip = tooltip(None, None, false, Some(hint));
 
         // Assert
         assert_cut_at_a_word(&tip, &format!("StreamLoop\n{hint}"));

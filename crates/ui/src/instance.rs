@@ -6,6 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use streamloop_common::instance::{Created, NamedMutex};
+
 /// How often a claim that may wait tries the mutex again.
 const RETRY_EVERY: Duration = Duration::from_millis(100);
 
@@ -17,7 +19,8 @@ pub fn instance_names(root: Option<&Path>) -> (String, String) {
 
 /// This app's hold on its install. The lock goes when it is dropped or the process ends.
 pub struct Instance {
-    mutex: sys::Handle,
+    /// `None` when Windows refused to make the mutex, which counts as made so the app still opens its window.
+    _mutex: Option<NamedMutex>,
     /// Held from the claim on, so a show signal sent before `on_show` waits in the event.
     show: sys::Handle,
     show_name: String,
@@ -34,10 +37,15 @@ pub fn claim(root: Option<&Path>, wait: Duration) -> Claim {
     let (mutex_name, show_name) = instance_names(root);
     let until = Instant::now() + wait;
     loop {
-        if let Some(mutex) = sys::new_mutex(&mutex_name) {
+        let mutex = match NamedMutex::create(&mutex_name) {
+            Created::Ours(mutex) => Some(Some(mutex)),
+            Created::Refused => Some(None),
+            Created::AlreadyExists => None,
+        };
+        if let Some(mutex) = mutex {
             let show = sys::event(&show_name);
             return Claim::Ours(Instance {
-                mutex,
+                _mutex: mutex,
                 show,
                 show_name,
             });
@@ -75,15 +83,14 @@ impl Instance {
 impl Drop for Instance {
     fn drop(&mut self) {
         sys::close(&self.show);
-        sys::close(&self.mutex);
     }
 }
 
 #[cfg(windows)]
 mod sys {
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0},
-        System::Threading::{CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForSingleObject},
+        Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
+        System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject},
         UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow},
     };
 
@@ -98,21 +105,6 @@ mod sys {
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    /// A mutex of that name made by this call; None when one already exists. A failed call counts as
-    /// made, so the app still opens its window.
-    pub fn new_mutex(name: &str) -> Option<Handle> {
-        let name = wide(name);
-        // SAFETY: the name is NUL-terminated and outlives the call; the error is read right after it.
-        unsafe {
-            let mutex = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-            if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-                CloseHandle(mutex);
-                return None;
-            }
-            Some(Handle(mutex as usize))
-        }
     }
 
     /// The auto-reset event of that name, made unsignalled when it does not exist yet.
@@ -154,10 +146,6 @@ mod sys {
 #[cfg(not(windows))]
 mod sys {
     pub struct Handle;
-
-    pub fn new_mutex(_name: &str) -> Option<Handle> {
-        Some(Handle)
-    }
 
     pub fn event(_name: &str) -> Handle {
         Handle

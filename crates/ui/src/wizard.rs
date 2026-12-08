@@ -76,7 +76,7 @@ const CHECKLIST: [(&str, &str); 3] = [
 const NO_PLAYLIST: &str = "Add at least one playlist ID.";
 const NO_KEY: &str = "Enter your stream key. Twitch needs it to accept the stream.";
 const DISCORD_HOWTO: &str = "How do I create a Discord webhook?";
-const AUTOSTART_LABEL: &str = "Run on Windows startup";
+const AUTOSTART_LABEL: &str = "Start StreamLoop when I sign in to Windows";
 
 /// One Finish checklist icon, admin.js `setVerifyIcon`'s states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -907,7 +907,7 @@ impl WizardView {
                 // admin.css `.wiz-toggle-row`.
                 toggle_row(
                     AUTOSTART_LABEL,
-                    &["Start StreamLoop when Windows starts".into()],
+                    &[],
                     switch,
                 )
                 .mt(px(16.))
@@ -2383,8 +2383,8 @@ mod tests {
         walk_to_extras(cx, window, &view);
         let step = "Open the new webhook, choose the channel for notifications and give it a name";
         assert!(shows(cx, window, "How do I create a Discord webhook?"));
-        assert!(shows(cx, window, "Run on Windows startup"));
-        assert!(shows(cx, window, "Start StreamLoop when Windows starts"));
+        assert!(shows(cx, window, "Start StreamLoop when I sign in to Windows"));
+        assert!(!shows(cx, window, "Run on Windows startup"));
         assert!(!shows(cx, window, step));
 
         click(cx, window, "wiz-discord-howto");

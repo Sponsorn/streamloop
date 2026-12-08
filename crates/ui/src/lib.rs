@@ -51,7 +51,7 @@ use crate::{
     app::{AppView, now_ms},
     follow::{Detach, Spawn},
     instance::{Claim, Instance},
-    start::StartedBat,
+    start::StartedKeeper,
     tray::{Tray, TrayEvent, TrayFeed, TrayOutput},
     window_state::{DEFAULT_SIZE, MIN_SIZE, WindowState},
 };
@@ -100,11 +100,15 @@ impl Shell {
             .root
             .as_deref()
             .map(|root| Layout::new(root).app_dir.join(WINDOW_STATE));
+        let tray = TrayFeed::default();
+        if let Some(root) = opts.root.clone() {
+            tray.watch_keeper(move |silent_for| start::start_if_silent(&root, silent_for));
+        }
         Shell {
             client,
             root: opts.root.clone(),
             state_path,
-            tray: TrayFeed::default(),
+            tray,
             port: opts.port,
             followed: opts.follow.clone(),
             version: VERSION,
@@ -138,7 +142,7 @@ fn take_lock(opts: &UiOptions) -> Option<Instance> {
     }
 }
 
-/// Takes the install's lock, starts `START.bat` when nothing answers and opens the window unless `--tray`.
+/// Takes the install's lock, starts the keeper when nothing answers and opens the window unless `--tray`.
 /// Closing the window leaves the app running; a second app of the install asks the first to show its window
 /// and returns.
 pub fn run(opts: UiOptions) {
@@ -153,11 +157,11 @@ pub fn run(opts: UiOptions) {
     let api = Arc::new(HttpApi::new(port));
     let answered = api.get_json("/api/status").err() != Some(ApiError::Unreachable);
     // GPUI's production clock is `Utc::now`, the time base the view measures the hint against.
-    let started_bat = opts
+    let started_keeper = opts
         .root
         .clone()
         .filter(|_| start::start_if_needed(root, answered))
-        .map(|root| StartedBat {
+        .map(|root| StartedKeeper {
             root,
             at_ms: chrono::Utc::now().timestamp_millis(),
         });
@@ -175,7 +179,7 @@ pub fn run(opts: UiOptions) {
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             theme::init(cx);
-            set_started_bat(cx, started_bat);
+            set_started_keeper(cx, started_keeper);
             let events = shell.clone();
             let tray = Tray::new(cx, move |event, cx| on_tray_event(event, cx, &events));
             attach_tray(&shell, tray, log_dir.as_deref());
@@ -204,11 +208,11 @@ pub(crate) fn attach_tray(
     }
 }
 
-/// Opens the window, or with `--tray` only polls for the tray icon. When this app started `START.bat`, the
+/// Opens the window, or with `--tray` only polls for the tray icon. When this app started the keeper, the
 /// tray icon counts to Connecting's hint from here, with the window open or not.
 pub(crate) fn begin(cx: &mut App, shell: &Shell, tray_only: bool) {
     if let Some(started) = cx.try_global::<Starting>().and_then(|s| s.0.clone()) {
-        shell.tray.started_bat(&started, cx);
+        shell.tray.started_keeper(&started, cx);
     }
     if tray_only {
         poll_while_closed(shell, cx);
@@ -247,13 +251,13 @@ pub(crate) fn on_tray_event(event: TrayEvent, cx: &mut App, shell: &Shell) {
     }
 }
 
-/// The `START.bat` this app started, for the first window it opens.
+/// The keeper this app started, for the first window it opens.
 #[derive(Default)]
-struct Starting(Option<StartedBat>);
+struct Starting(Option<StartedKeeper>);
 
 impl Global for Starting {}
 
-pub(crate) fn set_started_bat(cx: &mut App, started: Option<StartedBat>) {
+pub(crate) fn set_started_keeper(cx: &mut App, started: Option<StartedKeeper>) {
     cx.set_global(Starting(started));
 }
 
@@ -280,9 +284,9 @@ struct OpenWindow {
 pub fn open_main_window(cx: &mut App, shell: &Shell) -> AnyWindowHandle {
     shell.tray.stop_polling();
     let (client, tray) = (shell.client.clone(), shell.tray.clone());
-    let started_bat = cx.default_global::<Starting>().0.take();
+    let started_keeper = cx.default_global::<Starting>().0.take();
     open_window_of(cx, shell, |window, cx| {
-        cx.new(|cx| AppView::new(client, tray, started_bat, window, cx))
+        cx.new(|cx| AppView::new(client, tray, started_keeper, window, cx))
     })
     .0
 }
@@ -952,16 +956,15 @@ On air for 1h 2m")
 
     const SL4: &str = r"C:\Temp\sl4 Ö (x)";
     const RETRY_TIP: &str = "StreamLoop\nCan't reach StreamLoop. Retrying...";
-    const HINT_TIP: &str =
-        "StreamLoop\nStreamLoop did not start. Double-click START.bat in C:\\Temp\\sl4 Ö (x) to see why.";
+    const HINT_TIP: &str = "StreamLoop\nStreamLoop did not start.";
 
-    /// The app started START.bat in SL4 just now, as `run` records it.
-    fn started_bat_now(cx: &mut TestAppContext) {
+    /// The app started the keeper in SL4 just now, as `run` records it.
+    fn started_keeper_now(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let at_ms = crate::app::now_ms(cx);
-            set_started_bat(
+            set_started_keeper(
                 cx,
-                Some(StartedBat {
+                Some(StartedKeeper {
                     root: PathBuf::from(SL4),
                     at_ms,
                 }),
@@ -970,7 +973,7 @@ On air for 1h 2m")
     }
 
     #[gpui::test]
-    fn a_tray_start_turns_red_with_the_hint_30_s_after_it_started_start_bat(
+    fn a_tray_start_turns_red_with_the_hint_30_s_after_it_started_the_keeper(
         cx: &mut TestAppContext,
     ) {
         // Arrange: nothing answers
@@ -978,7 +981,7 @@ On air for 1h 2m")
         fake.reply("GET", "/api/status", Err(ApiError::Unreachable));
         let shell = test_support::shell(fake);
         let tray = record_tray(&shell);
-        started_bat_now(cx);
+        started_keeper_now(cx);
 
         // Act
         cx.update(|cx| begin(cx, &shell, true));
@@ -1001,7 +1004,7 @@ On air for 1h 2m")
         let tray = record_tray(&shell);
         cx.update(gpui_kit::init);
         cx.update(crate::theme::init);
-        started_bat_now(cx);
+        started_keeper_now(cx);
         cx.update(|cx| begin(cx, &shell, false));
         cx.run_until_parked();
         let window = cx.windows()[0];
@@ -1021,7 +1024,7 @@ On air for 1h 2m")
         fake.reply("GET", "/api/status", Err(ApiError::Unreachable));
         let shell = test_support::shell(fake.clone());
         let tray = record_tray(&shell);
-        started_bat_now(cx);
+        started_keeper_now(cx);
         cx.update(|cx| begin(cx, &shell, true));
         cx.executor().advance_clock(Duration::from_secs(30));
 
@@ -1037,8 +1040,75 @@ On air for 1h 2m")
         assert_eq!(tray.borrow().now(), (TrayColour::Red, RETRY_TIP));
     }
 
+    /// Counts how often the 30 s rule wanted a keeper started, and starts none.
+    fn count_keeper_starts(shell: &Shell) -> std::rc::Rc<std::cell::RefCell<Vec<Duration>>> {
+        let starts = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = starts.clone();
+        shell.tray.watch_keeper(move |silent_for| {
+            seen.borrow_mut().push(silent_for);
+            true
+        });
+        starts
+    }
+
     #[gpui::test]
-    fn an_app_that_did_not_start_start_bat_stays_grey_until_the_first_answer(
+    fn the_closed_window_poll_starts_a_keeper_once_per_30_s_of_silence(cx: &mut TestAppContext) {
+        // Arrange: nothing answers, the app runs in the tray
+        let fake = FakeApi::new();
+        fake.reply("GET", "/api/status", Err(ApiError::Unreachable));
+        let shell = test_support::shell(fake.clone());
+        let starts = count_keeper_starts(&shell);
+        cx.update(|cx| begin(cx, &shell, true));
+
+        // Act
+        cx.executor().advance_clock(Duration::from_secs(29));
+        let at_29_s = starts.borrow().len();
+        cx.executor().advance_clock(Duration::from_secs(6));
+        let after_first = starts.borrow().len();
+        cx.executor().advance_clock(Duration::from_secs(20));
+        let during_second_count = starts.borrow().len();
+        cx.executor().advance_clock(Duration::from_secs(15));
+
+        // Assert
+        assert_eq!(at_29_s, 0);
+        assert_eq!(after_first, 1);
+        assert_eq!(during_second_count, 1, "the 30 s count again from a start");
+        assert_eq!(starts.borrow().len(), 2);
+        assert!(starts.borrow().iter().all(|d| *d >= Duration::from_secs(30)));
+
+        // Act: an answer ends the silence
+        fake.reply("GET", "/api/status", Ok(status_json("live", false)));
+        cx.executor().advance_clock(CLOSED_POLL_EVERY);
+        fake.reply("GET", "/api/status", Err(ApiError::Unreachable));
+        cx.executor().advance_clock(Duration::from_secs(25));
+
+        // Assert
+        assert_eq!(starts.borrow().len(), 2, "silence counts from the first poll that found nothing");
+    }
+
+    #[gpui::test]
+    fn an_open_window_that_loses_the_server_starts_a_keeper_after_30_s(cx: &mut TestAppContext) {
+        // Arrange: the dashboard shows, then nothing answers
+        let fake = FakeApi::new();
+        answer_polls(&fake);
+        let shell = test_support::shell(fake.clone());
+        let starts = count_keeper_starts(&shell);
+        let (_, _window) = open_shell(cx, &shell, None);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        fake.reply("GET", "/api/status", Err(ApiError::Unreachable));
+
+        // Act
+        cx.executor().advance_clock(Duration::from_secs(20));
+        let before = starts.borrow().len();
+        cx.executor().advance_clock(Duration::from_secs(20));
+
+        // Assert
+        assert_eq!(before, 0);
+        assert_eq!(starts.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    fn an_app_that_did_not_start_the_keeper_stays_grey_until_the_first_answer(
         cx: &mut TestAppContext,
     ) {
         // Arrange
