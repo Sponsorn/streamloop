@@ -164,26 +164,24 @@ fn paths(e: &ConfigError) -> Vec<String> {
 // loadConfig on a fresh install
 
 #[test]
-fn creates_config_json_from_the_example_next_to_it_when_it_is_missing() {
-    // Arrange
+fn creates_config_json_from_the_built_in_default_when_it_is_missing() {
+    // Arrange: no config.example.json beside it
     let d = dir("fresh-install");
-    std::fs::write(d.join("config.example.json"), r#"{"playlists":[{"id":"PLxxxxxxxxxxxxxxxx"}]}"#).unwrap();
     let path = d.join("config.json");
 
     // Act
     let cfg = config::load(&path).unwrap();
 
     // Assert
-    assert_eq!(cfg.playlists, [playlist("PLxxxxxxxxxxxxxxxx")]);
     assert!(config::is_first_run(&cfg));
-    assert_eq!(on_disk(&path)["playlists"], json!([{"id": "PLxxxxxxxxxxxxxxxx"}]));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), config::to_json(&cfg));
+    assert_eq!(config::DEFAULT_CONFIG, std::fs::read_to_string(repo_example()).unwrap());
 }
 
 #[test]
 fn never_replaces_an_existing_config_json_with_the_example() {
     // Arrange
     let d = dir("fresh-install-existing");
-    std::fs::write(d.join("config.example.json"), r#"{"playlists":[{"id":"PLxxxxxxxxxxxxxxxx"}]}"#).unwrap();
     let path = d.join("config.json");
     std::fs::write(&path, json!({"playlists": [{"id": "PLmine"}], "supervisor": {"streamKeyProtected": "BLOB"}}).to_string()).unwrap();
 
@@ -856,7 +854,7 @@ fn matches_every_config_fixture() {
         passed += 1;
     }
 
-    assert_eq!(passed, 64);
+    assert_eq!(passed, 63);
 }
 
 #[test]

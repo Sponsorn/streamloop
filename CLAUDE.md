@@ -21,7 +21,7 @@ cargo build --release   # at the repo root: target\release\streamloop.exe
 npm install             # vitest, for the harness's tests and the repo guards
 ```
 
-Rust stable with the MSVC toolchain. `config.json` is gitignored to prevent committing credentials. `config.example.json` is the tracked template, and the release ships it as `app\config.example.json`.
+Rust stable with the MSVC toolchain. `config.json` is gitignored to prevent committing credentials. `config.example.json` is the tracked template: it is built into the exe as `DEFAULT_CONFIG`, which the control process writes when `config.json` is missing, and the release still ships it as `app\config.example.json`.
 
 **Dev setup.**
 

@@ -70,12 +70,13 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// Creates `config.json` from the `config.example.json` beside it when missing (releases ship only
-/// the example), and writes it back in schema order when filling defaults or dropping keys changed it.
+/// The first-run config: the repo's `config.example.json`.
+pub const DEFAULT_CONFIG: &str = include_str!("../../../../config.example.json");
+
+/// Creates `config.json` from `DEFAULT_CONFIG` when missing, and writes it back in schema order when filling defaults or dropping keys changed it.
 pub fn load(path: &Path) -> Result<Config, ConfigError> {
-    let example = path.with_file_name("config.example.json");
-    if !path.exists() && example.exists() {
-        std::fs::copy(&example, path).map_err(|e| file_error(path, e))?;
+    if !path.exists() {
+        std::fs::write(path, DEFAULT_CONFIG).map_err(|e| file_error(path, e))?;
     }
     let (json, config) = read_migrated(path)?;
     let text = to_json(&config);

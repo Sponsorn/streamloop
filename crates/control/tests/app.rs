@@ -377,6 +377,25 @@ async fn a_first_run_starts_nothing_until_a_playlist_is_saved() {
     drop(app);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_config_is_written_from_the_built_in_default() {
+    // Arrange: a root with no config.json and no config.example.json
+    let rig = Rig::new("PLxxxxxxxxxxxxxxxx");
+    let config_json = rig.root.join("app").join("config.json");
+    std::fs::remove_file(&config_json).unwrap();
+    assert!(!rig.root.join("app").join("config.example.json").exists());
+
+    // Act
+    let app = rig.start().await;
+
+    // Assert
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(&config_json).unwrap()).unwrap();
+    let default: Value = serde_json::from_str(streamloop_common::config::DEFAULT_CONFIG).unwrap();
+    assert_eq!(written["playlists"], default["playlists"]);
+    assert_eq!(written["supervisor"]["encoder"], default["supervisor"]["encoder"]);
+    drop(app);
+}
+
 /// A reload that got no answer within the client's 1 s, as on Windows when nothing listens on 4417.
 fn unanswered_reload() -> ReloadResult {
     ReloadResult { ok: false, restart_required: false, error: Some("The operation was aborted due to timeout".into()), code: None, unanswered: true }
