@@ -45,8 +45,6 @@ use crate::timeline::EventLog;
 use crate::twitch::TwitchStatus;
 use crate::twitch_auth::TwitchAuth;
 
-pub use autostart::startup_folder;
-pub(crate) use autostart::{decode_vbs, vbs_target};
 pub use setup::{free_mb, setup_check_with};
 pub use status::{stream_state, StreamState};
 pub use update::{ExeUpdates, Updates};
@@ -115,8 +113,6 @@ pub struct AppDeps {
     /// The Twitch sign-in, one for the life of the process: a config save keeps it.
     pub twitch_auth: Arc<TwitchAuth>,
     pub uptime_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
-    /// The Windows Startup folder that may hold the `StreamLoop.vbs` 3.1 wrote; tests point it at a temp folder.
-    pub startup_dir: PathBuf,
     /// The Run value that starts the app at logon.
     pub autostart: Arc<dyn AutostartStore>,
     /// `STREAMLOOP_TEST_HOOKS=1` only: adds `POST /test/exit-75`.
@@ -152,7 +148,6 @@ pub struct AppState {
     pub twitch: GetTwitchStatus,
     pub twitch_auth: Arc<TwitchAuth>,
     pub uptime_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
-    pub startup_dir: PathBuf,
     pub autostart: Arc<dyn AutostartStore>,
     pub test_hooks: bool,
     pub runner: Arc<dyn Runner>,
@@ -181,7 +176,6 @@ impl AppState {
             twitch,
             twitch_auth,
             uptime_ms,
-            startup_dir,
             autostart,
             test_hooks,
             runner,
@@ -206,7 +200,6 @@ impl AppState {
             twitch,
             twitch_auth,
             uptime_ms,
-            startup_dir,
             autostart,
             test_hooks,
             runner,

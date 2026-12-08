@@ -1,26 +1,19 @@
 //! Autostart as a per-user Run value: `StreamLoop` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,
 //! holding `"ROOT\streamloop.exe" ui --tray`. Task Manager's Startup tab records a disable under
-//! `...\Explorer\StartupApproved\Run`, which `GET /api/autostart` honours and a write clears. It records one of
-//! 3.1's `StreamLoop.vbs` under `...\Explorer\StartupApproved\StartupFolder`, which the migration carries over.
+//! `...\Explorer\StartupApproved\Run`, which `GET /api/autostart` honours and a write clears.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use streamloop_common::paths::Layout;
 
-use crate::api::{decode_vbs, vbs_target};
-
 /// The value's name under Run and StartupApproved\Run.
 const VALUE: &str = "StreamLoop";
-/// The value's name under StartupApproved\StartupFolder: the file's name.
-const VBS_VALUE: &str = "StreamLoop.vbs";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-const STARTUP_FOLDER_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder";
 
-/// Where the Run value and its Task Manager flags live. Errors are the OS's, as `io::Error`.
+/// Where the Run value and its Task Manager flag live. Errors are the OS's, as `io::Error`.
 pub trait AutostartStore: Send + Sync {
     /// StreamLoop under the Run key; `None` when it is not there.
     fn run_value(&self) -> io::Result<Option<String>>;
@@ -29,13 +22,8 @@ pub trait AutostartStore: Send + Sync {
     fn delete_run_value(&self) -> io::Result<()>;
     /// StreamLoop under StartupApproved\Run; `None` when it is not there.
     fn approved(&self) -> io::Result<Option<Vec<u8>>>;
-    /// Writes StreamLoop under StartupApproved\Run, as Task Manager does when it toggles the entry.
-    fn write_approved(&self, bytes: &[u8]) -> io::Result<()>;
     /// A value that is not there counts as deleted.
     fn clear_approved(&self) -> io::Result<()>;
-    /// StreamLoop.vbs under StartupApproved\StartupFolder, Task Manager's flag for 3.1's Startup folder entry;
-    /// `None` when it is not there.
-    fn vbs_approved(&self) -> io::Result<Option<Vec<u8>>>;
 }
 
 /// `"ROOT\streamloop.exe" ui --tray`.
@@ -58,22 +46,6 @@ pub fn disabled(approved: Option<&[u8]>) -> bool {
     approved.and_then(|bytes| bytes.first()).is_some_and(|b| b & 1 == 1)
 }
 
-/// Seconds from 1601-01-01, where a FILETIME starts, to 1970-01-01.
-const FILETIME_TO_UNIX_S: u64 = 11_644_473_600;
-
-/// The disable Task Manager writes: 12 bytes, 3 in the first, then from the fifth on the FILETIME of the disable.
-/// A disable of 3.1's VBS in that shape is copied, so the entry keeps the time it was turned off.
-fn carried_disable(vbs: &[u8], now: SystemTime) -> Vec<u8> {
-    if vbs.len() == 12 && disabled(Some(vbs)) {
-        return vbs.to_vec();
-    }
-    let since_1970 = now.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let filetime = (FILETIME_TO_UNIX_S * 10_000_000).saturating_add((since_1970.as_nanos() / 100) as u64);
-    let mut bytes = vec![0x03, 0, 0, 0];
-    bytes.extend(filetime.to_le_bytes());
-    bytes
-}
-
 /// Whether two paths name one file: canonical forms when both exist, else the absolute paths, either way
 /// case-insensitively.
 pub fn same_path(a: &Path, b: &Path) -> bool {
@@ -85,51 +57,22 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// At start: a `StreamLoop.vbs` that StreamLoop wrote and that points at this install's `START.bat` becomes the
-/// Run value. When Task Manager disabled the VBS, the Run value is written disabled too. The registry goes first,
-/// the disable before the value, so a failed write leaves the VBS in place and never an enabled value beside a
-/// disabled VBS. Returns whether it migrated; a VBS of another install and one StreamLoop did not write stay.
-pub fn migrate_vbs(store: &dyn AutostartStore, startup_dir: &Path, layout: &Layout) -> io::Result<bool> {
-    let path = startup_dir.join("StreamLoop.vbs");
-    if !path.exists() {
-        return Ok(false);
-    }
-    let Some(target) = vbs_target(&decode_vbs(&std::fs::read(&path)?)) else {
-        return Ok(false);
-    };
-    if !same_path(Path::new(&target), &layout.root.join("START.bat")) {
-        return Ok(false);
-    }
-    if let Some(vbs) = store.vbs_approved()?.filter(|bytes| disabled(Some(bytes))) {
-        store.write_approved(&carried_disable(&vbs, SystemTime::now()))?;
-    }
-    store.set_run_value(&run_command(layout))?;
-    std::fs::remove_file(&path)?;
-    Ok(true)
-}
-
 /// The registry. `real(None)` is the user's own Run key; a test key keeps a run off it.
 pub struct Registry {
     run: String,
     approved: String,
-    startup_folder: String,
 }
 
 impl Registry {
     /// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, or `HKCU\<test_key>\Run` with
-    /// `HKCU\<test_key>\StartupApproved\Run` and `HKCU\<test_key>\StartupApproved\StartupFolder` beside it when a
-    /// test key is given.
+    /// `HKCU\<test_key>\StartupApproved\Run` beside it when a test key is given.
     pub fn real(test_key: Option<&str>) -> Registry {
         match test_key {
             Some(key) => {
                 let key = key.trim_matches('\\');
-                Registry {
-                    run: format!(r"{key}\Run"),
-                    approved: format!(r"{key}\StartupApproved\Run"),
-                    startup_folder: format!(r"{key}\StartupApproved\StartupFolder"),
-                }
+                Registry { run: format!(r"{key}\Run"), approved: format!(r"{key}\StartupApproved\Run") }
             }
-            None => Registry { run: RUN_KEY.to_string(), approved: APPROVED_KEY.to_string(), startup_folder: STARTUP_FOLDER_KEY.to_string() },
+            None => Registry { run: RUN_KEY.to_string(), approved: APPROVED_KEY.to_string() },
         }
     }
 }
@@ -155,16 +98,8 @@ impl AutostartStore for Registry {
         win::get(&self.approved, VALUE, win::BINARY)
     }
 
-    fn write_approved(&self, bytes: &[u8]) -> io::Result<()> {
-        win::set(&self.approved, VALUE, win::BINARY, bytes)
-    }
-
     fn clear_approved(&self) -> io::Result<()> {
         win::delete(&self.approved, VALUE)
-    }
-
-    fn vbs_approved(&self) -> io::Result<Option<Vec<u8>>> {
-        win::get(&self.startup_folder, VBS_VALUE, win::BINARY)
     }
 }
 
@@ -246,7 +181,6 @@ pub struct FakeAutostart {
 struct FakeState {
     run: Option<String>,
     approved: Option<Vec<u8>>,
-    vbs_approved: Option<Vec<u8>>,
     fail_set: bool,
 }
 
@@ -264,11 +198,6 @@ impl FakeAutostart {
     /// Task Manager's flag for the entry.
     pub fn set_approved(&self, bytes: &[u8]) {
         self.state().approved = Some(bytes.to_vec());
-    }
-
-    /// Task Manager's flag for 3.1's `StreamLoop.vbs` in the Startup folder.
-    pub fn set_vbs_approved(&self, bytes: &[u8]) {
-        self.state().vbs_approved = Some(bytes.to_vec());
     }
 
     /// Makes every `set_run_value` fail, as a locked-down registry would.
@@ -304,17 +233,8 @@ impl AutostartStore for FakeAutostart {
         Ok(self.state().approved.clone())
     }
 
-    fn write_approved(&self, bytes: &[u8]) -> io::Result<()> {
-        self.state().approved = Some(bytes.to_vec());
-        Ok(())
-    }
-
     fn clear_approved(&self) -> io::Result<()> {
         self.state().approved = None;
         Ok(())
-    }
-
-    fn vbs_approved(&self) -> io::Result<Option<Vec<u8>>> {
-        Ok(self.state().vbs_approved.clone())
     }
 }

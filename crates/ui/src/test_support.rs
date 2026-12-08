@@ -346,7 +346,6 @@ pub fn config_json() -> Value {
         "autoUpdateCheck": true,
         "updateCheckIntervalMs": 21_600_000,
         "autoUpdateYtdlp": true,
-        "autoOpenAdmin": true,
         "autoStartStream": true,
         "twitchClientId": "",
         "twitchClientSecret": "",

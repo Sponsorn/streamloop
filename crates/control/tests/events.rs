@@ -78,15 +78,15 @@ fn kinds(events: Vec<SupervisorEvent>) -> Vec<String> {
     events.into_iter().map(|e| e.kind).collect()
 }
 
-fn legacy(dir: &Path, date: &str) -> PathBuf {
-    dir.join(format!("events-{date}.jsonl"))
+fn supervisor_events(dir: &Path, date: &str) -> PathBuf {
+    dir.join(format!("supervisor-events-{date}.jsonl"))
 }
 
 #[test]
 fn reads_appended_lines_once_and_skips_history_on_first_start() {
     // Arrange
     let d = dir();
-    let f = legacy(d.path(), "2026-10-25");
+    let f = supervisor_events(d.path(), "2026-10-25");
     fs::write(&f, line("old")).unwrap();
     let (mut t, _) = tail(d.path());
     t.start();
@@ -100,27 +100,10 @@ fn reads_appended_lines_once_and_skips_history_on_first_start() {
 }
 
 #[test]
-fn follows_a_supervisor_that_switches_to_supervisor_events_mid_day_and_reads_the_new_file_from_its_start() {
-    // Arrange
-    let d = dir();
-    let old = legacy(d.path(), "2026-10-25");
-    fs::write(&old, line("old-history") + &line("old-history")).unwrap();
-    let (mut t, _) = tail(d.path());
-    t.start();
-    append(&old, &line("old-last"));
-    let mut seen = kinds(t.poll());
-    // Act
-    fs::write(d.path().join("supervisor-events-2026-10-25.jsonl"), line("new-first")).unwrap();
-    seen.extend(kinds(t.poll()));
-    // Assert
-    assert_eq!(seen, ["old-last", "new-first"]);
-}
-
-#[test]
 fn holds_a_half_written_line_until_it_is_finished() {
     // Arrange
     let d = dir();
-    let f = legacy(d.path(), "2026-10-25");
+    let f = supervisor_events(d.path(), "2026-10-25");
     fs::write(&f, "").unwrap();
     let (mut t, _) = tail(d.path());
     t.start();
@@ -139,12 +122,12 @@ fn holds_a_half_written_line_until_it_is_finished() {
 fn finishes_yesterday_then_reads_today_from_the_start_at_midnight() {
     // Arrange
     let d = dir();
-    let y = legacy(d.path(), "2026-10-25");
+    let y = supervisor_events(d.path(), "2026-10-25");
     fs::write(&y, "").unwrap();
     let (mut t, clock) = tail(d.path());
     t.start();
     append(&y, &line("last-of-day"));
-    fs::write(legacy(d.path(), "2026-10-26"), line("first-of-day")).unwrap();
+    fs::write(supervisor_events(d.path(), "2026-10-26"), line("first-of-day")).unwrap();
     clock.advance(DAY);
     // Act
     let seen = kinds(t.poll());
@@ -160,7 +143,7 @@ fn reads_a_file_that_does_not_exist_yet_from_its_start_once_it_appears() {
     t.start();
     let before = t.poll();
     // Act
-    fs::write(legacy(d.path(), "2026-10-25"), line("born")).unwrap();
+    fs::write(supervisor_events(d.path(), "2026-10-25"), line("born")).unwrap();
     let after = kinds(t.poll());
     // Assert
     assert!(before.is_empty());
@@ -171,7 +154,7 @@ fn reads_a_file_that_does_not_exist_yet_from_its_start_once_it_appears() {
 fn skips_an_unparseable_line_in_the_middle_of_a_batch() {
     // Arrange
     let d = dir();
-    let f = legacy(d.path(), "2026-10-25");
+    let f = supervisor_events(d.path(), "2026-10-25");
     fs::write(&f, "").unwrap();
     let (mut t, _) = tail(d.path());
     t.start();
@@ -185,7 +168,7 @@ fn skips_an_unparseable_line_in_the_middle_of_a_batch() {
 fn skips_lines_that_are_not_objects_with_a_string_kind() {
     // Arrange
     let d = dir();
-    let f = legacy(d.path(), "2026-10-25");
+    let f = supervisor_events(d.path(), "2026-10-25");
     fs::write(&f, "").unwrap();
     let (mut t, _) = tail(d.path());
     t.start();
@@ -199,8 +182,8 @@ fn skips_lines_that_are_not_objects_with_a_string_kind() {
 fn does_not_replay_yesterday_or_today_when_started_just_after_midnight() {
     // Arrange
     let d = dir();
-    fs::write(legacy(d.path(), "2026-10-25"), line("yesterday")).unwrap();
-    let today = legacy(d.path(), "2026-10-26");
+    fs::write(supervisor_events(d.path(), "2026-10-25"), line("yesterday")).unwrap();
+    let today = supervisor_events(d.path(), "2026-10-26");
     fs::write(&today, line("earlier-today")).unwrap();
     let (mut t, clock) = tail(d.path());
     clock.advance(DAY);
@@ -218,7 +201,7 @@ fn does_not_replay_yesterday_or_today_when_started_just_after_midnight() {
 fn rereads_from_the_start_when_the_file_shrank() {
     // Arrange
     let d = dir();
-    let f = legacy(d.path(), "2026-10-25");
+    let f = supervisor_events(d.path(), "2026-10-25");
     fs::write(&f, line("before") + &line("before2")).unwrap();
     let (mut t, _) = tail(d.path());
     t.start();
@@ -232,7 +215,7 @@ fn rereads_from_the_start_when_the_file_shrank() {
 fn rereads_a_recreated_file_that_is_shorter_than_the_old_offset() {
     // Arrange
     let d = dir();
-    let f = legacy(d.path(), "2026-10-25");
+    let f = supervisor_events(d.path(), "2026-10-25");
     fs::write(&f, line("old") + &line("old")).unwrap();
     let (mut t, _) = tail(d.path());
     t.start();
@@ -263,26 +246,10 @@ fn polls_quietly_when_the_logs_folder_does_not_exist() {
 }
 
 #[test]
-fn prefers_the_supervisor_events_name_when_both_exist_after_the_day_rolls_over() {
-    // Arrange
-    let d = dir();
-    fs::write(legacy(d.path(), "2026-10-25"), "").unwrap();
-    let (mut t, clock) = tail(d.path());
-    t.start();
-    fs::write(legacy(d.path(), "2026-10-26"), line("legacy")).unwrap();
-    fs::write(d.path().join("supervisor-events-2026-10-26.jsonl"), line("current")).unwrap();
-    clock.advance(DAY);
-    // Act
-    let seen = kinds(t.poll());
-    // Assert
-    assert_eq!(seen, ["current"]);
-}
-
-#[test]
 fn start_twice_keeps_the_first_offset() {
     // Arrange
     let d = dir();
-    let f = legacy(d.path(), "2026-10-25");
+    let f = supervisor_events(d.path(), "2026-10-25");
     fs::write(&f, "").unwrap();
     let (mut t, _) = tail(d.path());
     t.start();

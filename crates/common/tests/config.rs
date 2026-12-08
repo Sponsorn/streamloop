@@ -65,7 +65,6 @@ const WRITTEN_BY_3_0: &str = r#"{
   "autoUpdateCheck": false,
   "updateCheckIntervalMs": 3600000,
   "autoUpdateYtdlp": false,
-  "autoOpenAdmin": false,
   "autoStartStream": true,
   "twitchClientId": "client-id",
   "twitchClientSecret": "client-secret",
@@ -291,18 +290,20 @@ fn errors_on_an_empty_playlists_array() {
 }
 
 #[test]
-fn opens_the_admin_panel_on_boot_unless_auto_open_admin_is_false() {
-    // Arrange
-    let by_default = config_file("admin-default", &base());
-    let disabled = config_file("admin-disabled", &with(json!({"autoOpenAdmin": false})));
+fn a_config_holding_auto_open_admin_loads_and_drops_it_at_the_next_save() {
+    // Arrange: a file from before the setting was removed
+    let path = config_file("admin-setting", &with(json!({"autoOpenAdmin": false})));
 
     // Act
-    let by_default = config::load(&by_default).unwrap();
-    let disabled = config::load(&disabled).unwrap();
+    config::load(&path).unwrap();
+    let after_load = on_disk(&path);
+    config::save(&json!({"port": 7000}), &path).unwrap();
+    let after_save = on_disk(&path);
 
     // Assert
-    assert!(by_default.auto_open_admin);
-    assert!(!disabled.auto_open_admin);
+    assert!(after_load.get("autoOpenAdmin").is_none());
+    assert!(after_save.get("autoOpenAdmin").is_none());
+    assert_eq!(after_save["port"], 7000);
 }
 
 #[test]
@@ -723,7 +724,6 @@ fn a_3_0_x_config_loads_with_every_value_as_written_and_leaves_the_file_untouche
         auto_update_check: false,
         update_check_interval_ms: 3_600_000,
         auto_update_ytdlp: false,
-        auto_open_admin: false,
         auto_start_stream: true,
         twitch_client_id: "client-id".into(),
         twitch_client_secret: "client-secret".into(),
@@ -856,7 +856,7 @@ fn matches_every_config_fixture() {
         passed += 1;
     }
 
-    assert_eq!(passed, 66);
+    assert_eq!(passed, 64);
 }
 
 #[test]
@@ -916,7 +916,7 @@ fn a_3_0_5_config_gains_auto_start_stream_in_one_write() {
     // Assert
     assert!(first.auto_start_stream);
     assert_eq!(after_first, written);
-    assert!(after_first.contains("\"autoOpenAdmin\": true,
+    assert!(after_first.contains("\"autoUpdateYtdlp\": true,
   \"autoStartStream\": true,
   \"twitchClientId\""));
     assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), stamp);

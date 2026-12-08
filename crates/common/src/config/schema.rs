@@ -48,7 +48,6 @@ pub struct Config {
     pub auto_update_check: bool,
     pub update_check_interval_ms: u64,
     pub auto_update_ytdlp: bool,
-    pub auto_open_admin: bool,
     pub auto_start_stream: bool,
     pub twitch_client_id: String,
     pub twitch_client_secret: String,
@@ -376,7 +375,6 @@ pub(crate) fn validate(root: &Object) -> Result<Config, Vec<Issue>> {
         auto_update_check: c.flag(root, "", "autoUpdateCheck", true),
         update_check_interval_ms: c.whole(root, "", "updateCheckIntervalMs", 21_600_000, Bound::AboveZero),
         auto_update_ytdlp: c.flag(root, "", "autoUpdateYtdlp", true),
-        auto_open_admin: c.flag(root, "", "autoOpenAdmin", true),
         auto_start_stream: c.flag(root, "", "autoStartStream", true),
         twitch_client_id: c.text(root, "", "twitchClientId", ""),
         twitch_client_secret: c.text(root, "", "twitchClientSecret", ""),
@@ -449,7 +447,6 @@ pub(crate) fn to_value(c: &Config) -> Value {
         ("autoUpdateCheck", Value::Bool(c.auto_update_check)),
         ("updateCheckIntervalMs", num(c.update_check_interval_ms)),
         ("autoUpdateYtdlp", Value::Bool(c.auto_update_ytdlp)),
-        ("autoOpenAdmin", Value::Bool(c.auto_open_admin)),
         ("autoStartStream", Value::Bool(c.auto_start_stream)),
         ("twitchClientId", text(&c.twitch_client_id)),
         ("twitchClientSecret", text(&c.twitch_client_secret)),
@@ -479,7 +476,6 @@ impl fmt::Debug for Config {
             .field("auto_update_check", &self.auto_update_check)
             .field("update_check_interval_ms", &self.update_check_interval_ms)
             .field("auto_update_ytdlp", &self.auto_update_ytdlp)
-            .field("auto_open_admin", &self.auto_open_admin)
             .field("auto_start_stream", &self.auto_start_stream)
             .field("twitch_client_id", &self.twitch_client_id)
             .field("twitch_client_secret", &masked(&self.twitch_client_secret))

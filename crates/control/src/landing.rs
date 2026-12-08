@@ -832,6 +832,18 @@ pub(crate) fn remove_old_exe(layout: &Layout) {
     });
 }
 
+/// Removes streamloop.exe.old when streamloop.exe exists and _update\landed does not. With `landed` the update may
+/// still roll back to it, and without `streamloop.exe` START.bat renames it back. Blocking file work.
+pub(crate) fn remove_stale_old_exe(layout: &Layout) {
+    if !layout.exe.is_file() || layout.landed.exists() || !layout.exe_old.exists() {
+        return;
+    }
+    match remove_if_there(&layout.exe_old) {
+        Ok(()) => tracing::info!(path = %layout.exe_old.display(), "Removed the streamloop.exe.old of an earlier update"),
+        Err(err) => tracing::warn!(path = %layout.exe_old.display(), %err, "Could not remove the streamloop.exe.old of an earlier update"),
+    }
+}
+
 /// A file that is not there counts as removed.
 fn remove_if_there(path: &Path) -> io::Result<()> {
     match std::fs::remove_file(path) {
@@ -910,4 +922,59 @@ async fn keep_rolled_back(layout: &Layout, record: &LandedRecord) {
     }
     // Empty once the staged exe and the record are gone.
     let _ = std::fs::remove_dir(&layout.update_dir);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An install in a temp folder holding `files`, each a path below the root with `/` between its parts.
+    fn install_with(files: &[&str]) -> (tempfile::TempDir, Layout) {
+        let dir = tempfile::Builder::new().prefix("sl3 Ö landing").tempdir().unwrap();
+        let layout = Layout::new(&dir.path().join("root"));
+        for rel in files {
+            let path = rel.split('/').fold(layout.root.clone(), |p, part| p.join(part));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "x").unwrap();
+        }
+        (dir, layout)
+    }
+
+    #[test]
+    fn a_stale_old_exe_is_removed_at_start() {
+        // Arrange: a confirmed update whose old exe outlived the confirmation's tries
+        let (_dir, layout) = install_with(&["streamloop.exe", "streamloop.exe.old"]);
+
+        // Act
+        remove_stale_old_exe(&layout);
+
+        // Assert
+        assert!(!layout.exe_old.exists());
+        assert!(layout.exe.exists());
+    }
+
+    #[test]
+    fn old_stays_while_an_update_is_landed() {
+        // Arrange: the update still waits for its confirmation, or for START.bat's rollback
+        let (_dir, layout) = install_with(&["streamloop.exe", "streamloop.exe.old", "_update/landed"]);
+
+        // Act
+        remove_stale_old_exe(&layout);
+
+        // Assert
+        assert!(layout.exe_old.exists());
+        assert!(layout.landed.exists());
+    }
+
+    #[test]
+    fn old_stays_when_streamloop_exe_is_missing() {
+        // Arrange: an update cut off between its two renames, which START.bat puts back
+        let (_dir, layout) = install_with(&["streamloop.exe.old"]);
+
+        // Act
+        remove_stale_old_exe(&layout);
+
+        // Assert
+        assert!(layout.exe_old.exists());
+    }
 }

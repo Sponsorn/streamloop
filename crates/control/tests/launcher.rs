@@ -254,7 +254,8 @@ fn guarded(g: GuardSetup, answering: bool) -> Rig {
 
 // ---------------------------------------------------------------- SupervisorLauncher
 
-async fn shows_the_refusal(log_base: &str) {
+#[tokio::test(start_paused = true)]
+async fn shows_why_the_supervisor_refused_config_json_when_it_exits_3() {
     // Arrange
     let r = rig(Setup::default());
     let date = streamloop_common::time::local_date(r.clock.now());
@@ -264,7 +265,7 @@ async fn shows_the_refusal(log_base: &str) {
         json!({"ts": "t", "level": "critical", "kind": "config-refused", "reason": "config.json: ytdlCookiesFromBrowser is longer than 200 characters"}),
     ];
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
-    std::fs::write(r.data_logs().join(format!("{log_base}-{date}.jsonl")), text).unwrap();
+    std::fs::write(r.data_logs().join(format!("supervisor-events-{date}.jsonl")), text).unwrap();
     r.launcher.start();
     r.advance(4_000).await;
     // Act
@@ -277,16 +278,6 @@ async fn shows_the_refusal(log_base: &str) {
         r.launcher.block_reason().as_deref(),
         Some("The supervisor refused config.json: config.json: ytdlCookiesFromBrowser is longer than 200 characters")
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn shows_why_the_supervisor_refused_config_json_when_it_exits_3_supervisor_events_log() {
-    shows_the_refusal("supervisor-events").await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn shows_why_the_supervisor_refused_config_json_when_it_exits_3_events_log() {
-    shows_the_refusal("events").await;
 }
 
 #[tokio::test(start_paused = true)]

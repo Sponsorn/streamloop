@@ -34,7 +34,7 @@ const START_APP = !process.argv.includes('--no-app');
 
 const REPO = fileURLToPath(new URL('../../..', import.meta.url));
 // Autostart goes to a test key and a temp Startup folder, never the user's own entries.
-const sandbox = autostartSandbox('ui');
+const sandbox = autostartSandbox();
 // A worktree has no spikes\tools: those are ignored files of the main checkout.
 const common = await run('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: REPO, encoding: 'utf8' });
 const MAIN = common.status === 0 ? dirname(common.stdout.trim()) : REPO;

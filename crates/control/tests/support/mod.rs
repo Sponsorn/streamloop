@@ -48,7 +48,7 @@ pub fn config_json() -> Value {
             "ingestUrl": "rtmp://live.twitch.tv/app", "streamKeyProtected": BLOB, "encoder": "h264_nvenc", "cacheBudgetMb": 300,
             "readAheadSeconds": 20, "playerClient": "mweb,web_embedded", "overlay": true, "freezeSeconds": 20, "silenceSeconds": 30
         },
-        "autoUpdateCheck": true, "updateCheckIntervalMs": 21600000, "autoUpdateYtdlp": true, "autoOpenAdmin": true, "autoStartStream": true,
+        "autoUpdateCheck": true, "updateCheckIntervalMs": 21600000, "autoUpdateYtdlp": true, "autoStartStream": true,
         "twitchClientId": "id", "twitchClientSecret": "secret", "twitchChannel": "chan", "twitchLivenessEnabled": false,
         "twitchPollIntervalMs": 60000, "ytdlCookiesFromBrowser": ""
     })
@@ -247,10 +247,6 @@ impl Rig {
         }
     }
 
-    pub fn startup_dir(&self) -> PathBuf {
-        self.dir.path().join("startup")
-    }
-
     /// Sealing is a visible prefix, and config saves are taken and dropped.
     fn twitch_auth(&self, clock: Arc<dyn Clock>, notifier: Arc<dyn Notifier>) -> Arc<TwitchAuth> {
         let (config, timeline) = (self.config.clone(), self.timeline.clone());
@@ -298,7 +294,6 @@ impl Rig {
             }),
             twitch_auth,
             uptime_ms: Arc::new(|| 1234),
-            startup_dir: self.startup_dir(),
             autostart: self.autostart.clone(),
             test_hooks: false,
             runner: self.runner.clone(),

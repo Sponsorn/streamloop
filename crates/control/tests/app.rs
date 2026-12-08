@@ -1,5 +1,5 @@
 //! The control process as `streamloop.exe control [--root DIR]` wires it: start order, a config save,
-//! the busy port, the 3.0 leftovers and the exit codes, on a real socket with fakes behind it.
+//! the busy port and the exit codes, on a real socket with fakes behind it.
 
 mod support;
 
@@ -21,7 +21,6 @@ use streamloop_control::http::{FakeHttp, HttpError};
 use streamloop_control::landing::LandedRecord;
 use streamloop_control::launcher::{SpawnHandle, Spawner, StartKind};
 use streamloop_control::autostart_store::AutostartStore;
-use streamloop_control::leftovers::remove_3_0_leftovers;
 use streamloop_control::runner::{FakeRunner, RunOutput};
 use streamloop_control::supervisor_client::fake::{Call, FakeSupervisor};
 use streamloop_control::supervisor_client::{ReloadResult, SupervisorApi};
@@ -80,7 +79,6 @@ fn config(port: u16, playlist: &str) -> Value {
         "discord": { "webhookUrl": OLD_HOOK },
         "autoUpdateCheck": false,
         "autoUpdateYtdlp": false,
-        "autoOpenAdmin": false,
         "twitchLivenessEnabled": false
     })
 }
@@ -155,7 +153,6 @@ impl Rig {
             runner: runner.clone(),
             spawner: self.spawner.clone(),
             clock: Arc::new(SystemClock),
-            startup_dir: self.root.join("startup"),
             autostart: self.autostart.clone(),
             obs_running: Arc::new(|| false),
             kill_tree: Arc::new(|_| {}),
@@ -562,132 +559,36 @@ async fn a_busy_port_returns_2_with_the_message() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn removes_the_3_0_leftovers_and_nothing_else() {
-    // Arrange
-    let rig = Rig::new("PLrealplaylist001");
-    let root = rig.root.clone();
-    let file = |rel: &str| {
-        let p = rel.split('/').fold(root.clone(), |p, part| p.join(part));
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, "x").unwrap();
-    };
-    let leftovers = [
-        "app/src/server/index.ts",
-        "app/node_modules/tsx/package.json",
-        "app/package.json",
-        "app/package-lock.json",
-        "app/tsconfig.json",
-        "app/node-version.txt",
-        "supervisor/streamloop-supervisor.exe",
-        "_update_tmp/app/package.json",
-        "_update_old/src/server/index.ts",
-        "START.bat.new",
-        "_apply_launcher.bat",
-        "_update_old_node/node.exe",
-        "_update_bad_supervisor/streamloop-supervisor.exe",
-        "_update_bad_app/package.json",
-        "data/update-swapping",
-        "data/update-checking",
-        "data/update-swap.log",
-    ];
-    let keepers = [
-        "app/logs/streamloop-2026-01-01.log",
-        "app/config.example.json",
-        "data/state.json",
-        "data/update-state.json",
-        "supervisor/slate.mp4",
-        "_update/streamloop.exe",
-        "streamloop.exe",
-        "START.bat",
-    ];
-    for rel in leftovers.iter().chain(keepers.iter()) {
-        file(rel);
-    }
-    std::fs::write(rig.layout().update_state, r#"{"result":"ok"}"#).unwrap();
-
-    // Act
-    let app = rig.start().await;
-
-    // Assert
-    let at = |rel: &str| rel.split('/').fold(root.clone(), |p, part| p.join(part));
-    for gone in ["app/src", "app/node_modules", "app/package.json", "app/package-lock.json", "app/tsconfig.json", "app/node-version.txt"] {
-        assert!(!at(gone).exists(), "{gone} is a 3.0 leftover");
-    }
-    for gone in ["supervisor/streamloop-supervisor.exe", "_update_tmp", "_update_old", "START.bat.new", "_apply_launcher.bat"] {
-        assert!(!at(gone).exists(), "{gone} is a 3.0 leftover");
-    }
-    for gone in ["_update_old_node", "_update_bad_supervisor", "_update_bad_app", "data/update-swapping", "data/update-checking", "data/update-swap.log"] {
-        assert!(!at(gone).exists(), "{gone} is a leftover of a 3.0 full update");
-    }
-    for kept in keepers.iter().chain(["app/config.json", "app/logs", "data"].iter()) {
-        assert!(at(kept).exists(), "{kept} must stay");
-    }
-    drop(app);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn start_replaces_this_installs_vbs_with_the_run_value() {
-    // Arrange
+async fn a_start_does_not_touch_a_streamloop_vbs() {
+    // Arrange: a StreamLoop.vbs that points at this install's START.bat, as 3.1 wrote it
     let rig = Rig::new("PLrealplaylist001");
     let bat = rig.root.join("START.bat");
     let text = format!("Set WshShell = CreateObject(\"WScript.Shell\")\r\nWshShell.Run \"\"\"{}\"\"\", 1, False", bat.display());
     let vbs = rig.root.join("startup").join("StreamLoop.vbs");
     std::fs::create_dir_all(vbs.parent().unwrap()).unwrap();
-    std::fs::write(&vbs, text).unwrap();
+    std::fs::write(&vbs, &text).unwrap();
     // Act
     let app = rig.start().await;
     // Assert
-    let value = rig.autostart.run_value().unwrap().expect("the Run value is written");
-    assert!(value.ends_with("streamloop.exe\" ui --tray"), "{value}");
-    assert!(!vbs.exists());
-    assert!(captured_logs().text().contains("Autostart moved from StreamLoop.vbs to the Run entry"));
+    assert_eq!(std::fs::read_to_string(&vbs).unwrap(), text);
+    assert_eq!(rig.autostart.run_value().unwrap(), None);
     drop(app);
 }
 
-fn install_with(files: &[&str]) -> (tempfile::TempDir, Layout) {
-    let dir = tempfile::tempdir().unwrap();
-    let layout = Layout::new(&dir.path().join("root"));
-    for rel in files {
-        let p = rel.split('/').fold(layout.root.clone(), |p, part| p.join(part));
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, "x").unwrap();
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_and_pot_are_left_alone_at_start() {
+    // Arrange: what a 3.0 install and the old fallback token server left behind
+    let rig = Rig::new("PLrealplaylist001");
+    for rel in ["app/src/server/index.ts", "app/package.json", "supervisor/streamloop-supervisor.exe", "_update_tmp/app/package.json", "START.bat.new", "pot/build/main.js", "node/node.exe"] {
+        rig.write(rel, b"x");
     }
-    (dir, layout)
-}
-
-#[test]
-fn node_and_pot_are_left_alone_at_start() {
-    // Arrange
-    let (_dir, layout) = install_with(&["supervisor/streamloop-pot.exe", "pot/build/main.js", "pot/node_modules/canvas/package.json", "node/node.exe", "node/node_modules/npm/package.json"]);
-
     // Act
-    remove_3_0_leftovers(&layout);
-
+    let app = rig.start().await;
     // Assert
-    assert!(layout.root.join("pot").join("build").join("main.js").exists(), "pot\\ stays");
-    assert!(layout.root.join("node").join("node.exe").exists(), "node\\ stays");
-}
-
-#[cfg(windows)]
-#[test]
-fn a_node_modules_junction_goes_and_its_target_stays() {
-    // Arrange: app\node_modules as a junction to a folder outside the install, as a dev root has it
-    let dir = tempfile::tempdir().unwrap();
-    let layout = Layout::new(&dir.path().join("root"));
-    let target = dir.path().join("repo-node_modules");
-    std::fs::create_dir_all(target.join("tsx")).unwrap();
-    std::fs::write(target.join("tsx").join("package.json"), "{}").unwrap();
-    std::fs::create_dir_all(&layout.app_dir).unwrap();
-    let link = layout.app_dir.join("node_modules");
-    let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&target).output().unwrap();
-    assert!(made.status.success(), "mklink /J failed");
-
-    // Act
-    remove_3_0_leftovers(&layout);
-
-    // Assert
-    assert!(std::fs::symlink_metadata(&link).is_err(), "the junction is gone");
-    assert!(target.join("tsx").join("package.json").exists(), "what it pointed at stays");
+    for rel in ["app/src/server/index.ts", "app/package.json", "supervisor/streamloop-supervisor.exe", "_update_tmp/app/package.json", "START.bat.new", "pot/build/main.js", "node/node.exe"] {
+        assert!(rig.root.join(rel).exists(), "{rel} stays");
+    }
+    drop(app);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1514,7 +1415,7 @@ async fn auto_open_admin_is_no_longer_read() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_config_with_auto_open_admin_still_loads_and_keeps_the_key() {
+async fn a_config_with_auto_open_admin_still_loads_and_a_save_drops_the_key() {
     // Arrange
     let rig = Rig::new("PLrealplaylist001");
     rig.patch_config(json!({ "autoOpenAdmin": true }));
@@ -1526,6 +1427,6 @@ async fn a_config_with_auto_open_admin_still_loads_and_keeps_the_key() {
     // Assert
     assert_eq!(saved.status(), 200);
     let file: Value = serde_json::from_str(&std::fs::read_to_string(rig.layout().config).unwrap()).unwrap();
-    assert_eq!(file["autoOpenAdmin"], json!(true));
+    assert!(file.get("autoOpenAdmin").is_none());
     drop(app);
 }

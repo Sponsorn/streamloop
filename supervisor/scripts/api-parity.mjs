@@ -18,7 +18,7 @@ import { autostartSandbox } from './lib.mjs';
 
 const REPO = fileURLToPath(new URL('../..', import.meta.url));
 // Autostart goes to a test key and a temp Startup folder, never the user's own entries.
-autostartSandbox('parity');
+autostartSandbox();
 const API_PORT = 7654;
 const SUPERVISOR_PORT = 4417;
 const CATCHER_PORT = 8791;
@@ -32,7 +32,6 @@ const CONFIG = {
   supervisor: { ingestUrl: 'rtmp://127.0.0.1:1935/live', streamKeyProtected: '', encoder: 'libx264', cacheBudgetMb: 300, readAheadSeconds: 20, playerClient: 'mweb,web_embedded', overlay: true, freezeSeconds: 20, silenceSeconds: 30 },
   autoUpdateCheck: false,
   autoUpdateYtdlp: false,
-  autoOpenAdmin: false,
   twitchLivenessEnabled: false,
   ytdlCookiesFromBrowser: '',
 };
@@ -217,6 +216,13 @@ const withoutSignIn = (response) => {
   return { ...response, twitch };
 };
 
+/** The value with every `autoOpenAdmin` key removed, however deep. */
+const withoutAutoOpenAdmin = (value) => {
+  if (Array.isArray(value)) return value.map(withoutAutoOpenAdmin);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).filter(([k]) => k !== 'autoOpenAdmin').map(([k, v]) => [k, withoutAutoOpenAdmin(v)]));
+};
+
 /** The differences the port is meant to have, each with the ruling behind it. `request` skips a request and
  *  the supervisor calls it made; `response` maps both responses before they are compared. */
 export const EXPECTED = [
@@ -234,6 +240,11 @@ export const EXPECTED = [
     name: 'twitch-sign-in-status',
     why: 'The Twitch sign-in adds twitch.signIn to /api/status; Node had none',
     response: (x, y) => (isStatus(x) && isStatus(y) ? [withoutSignIn(x.response), withoutSignIn(y.response)] : null),
+  },
+  {
+    name: 'auto-open-admin-removed',
+    why: 'R5 removed the autoOpenAdmin setting, which nothing read since 3.1; Node\'s recording still lists it in the config replies',
+    response: (x, y) => [withoutAutoOpenAdmin(x.response), withoutAutoOpenAdmin(y.response)],
   },
 ];
 

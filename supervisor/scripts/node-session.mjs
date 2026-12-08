@@ -42,7 +42,7 @@ if (!['A', 'B', 'C', 'freeze', 'treekill', 'smoke'].includes(RUN) || !Number.isI
 }
 const REPO = fileURLToPath(new URL('../..', import.meta.url));
 // Autostart goes to a test key and a temp Startup folder, never the user's own entries.
-autostartSandbox('node');
+autostartSandbox();
 const TOOLS = join(REPO, 'spikes', 'tools');
 const KEY = 'live_DUMMYKEY_stage3';
 const API = `http://127.0.0.1:${PORT}/api`;
@@ -150,7 +150,6 @@ const controlEnv = [
   'set "STREAMLOOP_DEBUG_FAULTS=1"',
   'set "STREAMLOOP_TEST_HOOKS=1"',
   `set "STREAMLOOP_TEST_AUTOSTART_KEY=${process.env.STREAMLOOP_TEST_AUTOSTART_KEY}"`,
-  `set "STREAMLOOP_TEST_STARTUP_DIR=${process.env.STREAMLOOP_TEST_STARTUP_DIR}"`,
   RUN === 'C' ? `set "STREAMLOOP_TEST_HLS_URL=http://127.0.0.1:${PROXY_PORT}/index.m3u8"` : 'set "STREAMLOOP_TEST_HLS_URL="',
   `set "PATH=${PATH_NO_FFMPEG}"`,
 ];

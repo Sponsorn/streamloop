@@ -1315,7 +1315,7 @@ fn changing_routes() -> Vec<(&'static str, Value)> {
         ("/player/restart", json!({})),
         ("/player/jump", json!({ "index": 1 })),
         ("/playlist/switch", json!({ "playlistIndex": 1 })),
-        ("/config", json!({ "autoOpenAdmin": false })),
+        ("/config", json!({ "autoUpdateCheck": false })),
         ("/stream-key", json!({ "key": KEY })),
         ("/update/apply", json!({})),
         ("/yt-dlp/update", json!({})),
