@@ -1,7 +1,7 @@
 //! The exe updater: picks a release, stages its exe in `_update\` once the SHA-256 and `--version`
 //! match, and decides when it lands: at Twitch's 48 h break or off air.
 //!
-//! `status()` keeps the 11 fields of master's Node updater; `nodeNotice` says when the update installs.
+//! `status()` carries the version info; `notice` says when the update installs.
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -134,7 +134,7 @@ pub struct UpdateInfo {
     pub status: UpdateStatus,
     pub error: Option<String>,
     pub is_dev_mode: bool,
-    pub node_notice: Option<String>,
+    pub notice: Option<String>,
     pub kind: Option<String>,
     pub parts: Vec<String>,
     pub same_version: bool,
@@ -470,7 +470,7 @@ impl Inner {
             status: st.status,
             error: st.error.clone(),
             is_dev_mode: self.dev_mode,
-            node_notice: notice_text(state, hours),
+            notice: notice_text(state, hours),
             kind: st.update_available.then(|| "app".to_string()),
             parts: Vec::new(),
             same_version: false,

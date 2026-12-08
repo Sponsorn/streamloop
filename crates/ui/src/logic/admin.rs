@@ -314,7 +314,7 @@ pub fn check_update_result(status: &UpdateStatus) -> String {
             "v{} is available.",
             status.latest_version.as_deref().unwrap_or("")
         );
-        if let Some(n) = status.node_notice.as_deref().filter(|n| !n.is_empty()) {
+        if let Some(n) = status.notice.as_deref().filter(|n| !n.is_empty()) {
             text.push(' ');
             text.push_str(n);
         }
@@ -898,7 +898,7 @@ mod tests {
             "v3.0.6 is available."
         );
         let noted = UpdateStatus {
-            node_notice: Some("Install the full ZIP.".into()),
+            notice: Some("Install the full ZIP.".into()),
             ..status(true, "idle")
         };
         assert_eq!(

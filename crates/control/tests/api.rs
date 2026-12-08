@@ -1506,7 +1506,7 @@ async fn a_landing_that_fails_restarts_nothing() {
 }
 
 #[tokio::test]
-async fn update_status_adds_the_progress_and_an_empty_swap_log() {
+async fn update_status_names_the_notice_line_notice_and_has_no_swap_log() {
     // Arrange
     let rig = Rig::new();
     let mut running = running_state();
@@ -1518,8 +1518,9 @@ async fn update_status_adds_the_progress_and_an_empty_swap_log() {
     // Assert
     let mut want = serde_json::to_value(idle_update()).unwrap();
     want["progress"] = running;
-    want["swapLog"] = json!([]);
     assert_eq!(r.json(), want);
+    assert!(r.json().get("nodeNotice").is_none() && r.json().get("swapLog").is_none());
+    assert!(r.json().get("notice").is_some());
     assert!(r.body.starts_with("{\"currentVersion\":"), "{}", r.body);
 }
 
@@ -1531,7 +1532,6 @@ async fn update_status_has_no_progress_before_any_update() {
     let body = get(&rig.app(), "/update/status").await.json();
     // Assert
     assert!(body["progress"].is_null());
-    assert_eq!(body["swapLog"], json!([]));
     assert_eq!(body["kind"], "app");
 }
 

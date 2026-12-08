@@ -297,7 +297,7 @@ function shutdown() {
 // /api/update/check` answers it alone). Without STUB_UPDATE the stub is Node in dev mode: up to
 // date, check only.
 const upToDate = (version, isDevMode) => ({
-  currentVersion: version, latestVersion: version, updateAvailable: false, status: 'idle', error: null, isDevMode, nodeNotice: null,
+  currentVersion: version, latestVersion: version, updateAvailable: false, status: 'idle', error: null, isDevMode, notice: null,
   kind: null, parts: [], sameVersion: false, downloadPercent: null,
 });
 const FULL_OFFER = {
@@ -306,7 +306,7 @@ const FULL_OFFER = {
 let update = UPDATE_MODE
   ? {
     ...upToDate('3.0.5', false), latestVersion: '3.0.6', updateAvailable: true, kind: 'app',
-    nodeNotice: 'This release bundles Node 22.24.0. Install the full ZIP to get it.',
+    notice: 'This release bundles Node 22.24.0. Install the full ZIP to get it.',
   }
   : FULL_MODE ? FULL_OFFER : upToDate('3.0.5', true);
 // data\update-state.json and data\update-swap.log, as Node reads them.

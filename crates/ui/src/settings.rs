@@ -2162,7 +2162,7 @@ mod tests {
 
             // A new version, with the Node notice: Update Now, and the banner shows it too.
             let mut noted = offered_json("idle");
-            noted["nodeNotice"] = json!(NOTICE);
+            noted["notice"] = json!(NOTICE);
             answer_check(&fake, Ok(noted));
             click(cx, window, "check-update-btn");
             assert!(!shows(cx, window, "Up to date (v3.0.5)"));

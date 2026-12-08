@@ -56,7 +56,7 @@ pub struct UpdateFlow {
     button: Option<(SharedString, bool)>,
     /// The version an offer names, while the banner offers one waiting to install; Later puts it off.
     offer: Option<String>,
-    node_notice: Option<SharedString>,
+    notice: Option<SharedString>,
     /// From Update Now until the apply is refused or the update stops on `error`.
     running: bool,
     /// From the last update status that answered a poll or a progress read; a failed read keeps them.
@@ -81,7 +81,7 @@ impl UpdateFlow {
             text: "A new version is available.".into(),
             button: Some(("Update Now".into(), true)),
             offer: None,
-            node_notice: None,
+            notice: None,
             running: false,
             progress: None,
             swap_log: Vec::new(),
@@ -130,8 +130,8 @@ impl UpdateFlow {
     }
 
     fn render_banner(&mut self, status: &UpdateStatus, now_ms: i64, cx: &mut Context<Self>) {
-        self.node_notice = status
-            .node_notice
+        self.notice = status
+            .notice
             .clone()
             .filter(|notice| !notice.is_empty())
             .map(Into::into);
@@ -391,7 +391,7 @@ impl Render for UpdateFlow {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(WHITE)),
                                 )
-                                .children(self.node_notice.clone().map(|notice| {
+                                .children(self.notice.clone().map(|notice| {
                                     Label::new(notice).text_size(px(13.)).text_color(rgb(WHITE))
                                 })),
                         )
@@ -712,7 +712,7 @@ mod tests {
 
         // The Node notice sits under the text, and the banner above the header.
         let mut noted = offered_json("idle");
-        noted["nodeNotice"] = json!(NOTICE);
+        noted["notice"] = json!(NOTICE);
         fake.reply("GET", "/api/update/status", Ok(noted));
         cx.executor().advance_clock(POLL_EVERY);
         let offer = "Version 3.0.6 is available (current: 3.0.5)";

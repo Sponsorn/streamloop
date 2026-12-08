@@ -404,44 +404,6 @@ async fn cache_is_none_when_the_body_is_not_a_report() {
     assert!(report.is_none());
 }
 
-// wire parity with the Node backend
-
-#[tokio::test]
-async fn bodies_equal_the_ones_node_sent_the_fake_supervisor() {
-    // Arrange
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../supervisor/scripts/api-parity/node.json");
-    let recording: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let expected: Vec<(String, serde_json::Value)> = recording["supervisorRequests"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| (r["path"].as_str().unwrap().to_string(), r["body"].clone()))
-        .collect();
-    let (http, client) = answering(200, "{}");
-    let reload = |playlist: Option<&str>, index, id: Option<&str>| ReloadRequest { playlist: playlist.map(String::from), index, id: id.map(String::from) };
-    // Act
-    for _ in 0..4 {
-        client.reload(ReloadRequest::default()).await;
-    }
-    for cmd in [ControlCmd::Next, ControlCmd::Prev, ControlCmd::Restart] {
-        client.control(cmd, None, None, None).await;
-    }
-    client.control(ControlCmd::Jump, Some(3), None, None).await;
-    client.control(ControlCmd::Jump, Some(3), None, Some("abc123XYZ_-".into())).await;
-    client.control(ControlCmd::Jump, Some(777), None, None).await;
-    client.reload(reload(Some("PLparity000000002"), None, None)).await;
-    client.reload(reload(Some("PLparity000000001"), Some(4), Some("abc123XYZ_-"))).await;
-    client.reload(reload(Some("PLparity000000001"), Some(777), None)).await;
-    client.shutdown().await;
-    // Assert
-    let sent: Vec<(String, serde_json::Value)> = http
-        .requests()
-        .iter()
-        .map(|r| (r.url.strip_prefix(BASE).unwrap().to_string(), serde_json::from_slice(r.body.as_ref().unwrap()).unwrap()))
-        .collect();
-    assert_eq!(sent, expected);
-}
-
 // the fake
 
 #[tokio::test(start_paused = true)]

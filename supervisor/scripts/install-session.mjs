@@ -249,7 +249,7 @@ async function snapshot() {
   const u = await updStatus();
   return {
     exeVersion: await exeVersion(), supervisorVersion: s?.version ?? null, encoderAlive: s?.encoder?.alive ?? null, uptimeS: s?.encoder?.uptimeS ?? null,
-    currentVersion: u?.currentVersion ?? null, updateStatus: u?.status ?? null, notice: u?.nodeNotice ?? null,
+    currentVersion: u?.currentVersion ?? null, updateStatus: u?.status ?? null, notice: u?.notice ?? null,
     cores: procs.filter(isCore).map(brief), controls: procs.filter(isControl).map(brief),
     files: fileFlags(), config: configFacts(), stream: (await nodeStatus())?.stream?.state ?? null,
   };
@@ -389,7 +389,7 @@ async function waitStaged(id, timeoutMs = 240_000) {
   }, timeoutMs, 1000);
   const s = await supStatus();
   return {
-    ms: got.ms, status: got.value?.status ?? null, latestVersion: got.value?.latestVersion ?? null, notice: got.value?.nodeNotice ?? null,
+    ms: got.ms, status: got.value?.status ?? null, latestVersion: got.value?.latestVersion ?? null, notice: got.value?.notice ?? null,
     stagedSha256Matches: existsSync(STAGED) && sha256File(STAGED) === BUILT[id].sha256, uptimeS: s?.encoder?.uptimeS ?? null,
     fetched: fetchedSince(runStartMs),
   };

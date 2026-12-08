@@ -584,7 +584,7 @@ async fn status_keeps_masters_eleven_fields_in_order() {
     // Assert
     assert_eq!(
         text,
-        r#"{"currentVersion":"3.1.0","latestVersion":null,"updateAvailable":false,"status":"idle","error":null,"isDevMode":false,"nodeNotice":null,"kind":null,"parts":[],"sameVersion":false,"downloadPercent":null}"#
+        r#"{"currentVersion":"3.1.0","latestVersion":null,"updateAvailable":false,"status":"idle","error":null,"isDevMode":false,"notice":null,"kind":null,"parts":[],"sameVersion":false,"downloadPercent":null}"#
     );
 }
 
@@ -628,7 +628,7 @@ async fn refuses_a_checksum_mismatch_and_deletes_the_file() {
     assert!(h.runner.calls().is_empty(), "a file that failed its checksum never runs");
     let info = updater.status();
     assert_eq!(info.status, UpdateStatus::Idle);
-    assert_eq!(info.node_notice.as_deref(), Some("The download failed: the checksum does not match. It is tried again at the next check."));
+    assert_eq!(info.notice.as_deref(), Some("The download failed: the checksum does not match. It is tried again at the next check."));
     assert_eq!(updater.staged_version(), None);
 }
 
@@ -646,7 +646,7 @@ async fn refuses_an_exe_that_prints_another_version() {
     assert!(!h.layout.staged_exe.exists());
     assert_eq!(updater.status().status, UpdateStatus::Idle);
     assert_eq!(
-        updater.status().node_notice.as_deref(),
+        updater.status().notice.as_deref(),
         Some("The download failed: the downloaded exe reports version 3.1.0, not 3.1.1. It is tried again at the next check.")
     );
     assert_eq!(updater.staged_version(), None);
@@ -665,7 +665,7 @@ async fn refuses_an_exe_that_does_not_answer_its_version_check() {
     // Assert
     assert!(!h.layout.staged_exe.exists());
     assert_eq!(
-        updater.status().node_notice.as_deref(),
+        updater.status().notice.as_deref(),
         Some("The download failed: the downloaded exe did not answer --version within 10 seconds. It is tried again at the next check.")
     );
 }
@@ -683,7 +683,7 @@ async fn a_failed_download_keeps_idle_with_the_notice() {
     // Assert
     let info = updater.status();
     assert_eq!((info.status, info.update_available, info.error.as_deref()), (UpdateStatus::Idle, true, None));
-    assert_eq!(info.node_notice.as_deref(), Some("The download failed: HTTP 404. It is tried again at the next check."));
+    assert_eq!(info.notice.as_deref(), Some("The download failed: HTTP 404. It is tried again at the next check."));
     assert!(!h.layout.staged_exe.exists());
 }
 
@@ -705,7 +705,7 @@ async fn the_next_check_tries_a_failed_download_again() {
     // Assert
     assert_eq!(h.downloads(), 2);
     assert_eq!(updater.staged_version().as_deref(), Some(NEXT));
-    assert_eq!(updater.status().node_notice, None);
+    assert_eq!(updater.status().notice, None);
 }
 
 #[tokio::test]
@@ -736,7 +736,7 @@ async fn dev_mode_checks_but_never_stages() {
     updater.wait_for_stage().await;
     let stage = updater.stage().await;
     // Assert
-    assert_eq!((info.update_available, info.is_dev_mode, info.node_notice), (true, true, None));
+    assert_eq!((info.update_available, info.is_dev_mode, info.notice), (true, true, None));
     assert_eq!(stage, Err("Cannot apply updates in dev mode".to_string()));
     assert_eq!(h.downloads(), 0);
     assert!(!h.layout.staged_exe.exists());
@@ -770,7 +770,7 @@ async fn status_names_the_hours_before_twitchs_cut_for_a_staged_exe_on_air() {
     let due = updater.observe(Some(&live(0)), false, true);
     // Assert
     assert!(!due);
-    assert_eq!(updater.status().node_notice.as_deref(), Some(ON_AIR_48));
+    assert_eq!(updater.status().notice.as_deref(), Some(ON_AIR_48));
 }
 
 #[tokio::test]
@@ -782,7 +782,7 @@ async fn status_counts_down_the_hours_with_the_encoder_uptime() {
     updater.observe(Some(&live(171_900 - 5 * 3600)), false, true);
     // Assert
     assert_eq!(
-        updater.status().node_notice.as_deref(),
+        updater.status().notice.as_deref(),
         Some("It installs by itself in about 5 hours, just before Twitch's 48-hour cut. Update Now installs it at once and restarts the stream.")
     );
 }
@@ -796,7 +796,7 @@ async fn status_says_within_a_minute_when_stopped() {
     let due = updater.observe(None, true, true);
     // Assert
     assert!(due);
-    assert_eq!(updater.status().node_notice.as_deref(), Some(OFF_AIR));
+    assert_eq!(updater.status().notice.as_deref(), Some(OFF_AIR));
 }
 
 #[tokio::test]
@@ -844,7 +844,7 @@ async fn status_says_only_update_now_installs_it_with_auto_check_off() {
     let due = updater.observe(Some(&live(171_900)), false, false);
     // Assert
     assert!(!due);
-    assert_eq!(updater.status().node_notice.as_deref(), Some(UPDATE_NOW));
+    assert_eq!(updater.status().notice.as_deref(), Some(UPDATE_NOW));
 }
 
 #[tokio::test]
@@ -858,7 +858,7 @@ async fn status_says_only_update_now_installs_a_version_that_rolled_back() {
     let due = updater.observe(None, true, true);
     // Assert
     assert!(!due);
-    assert_eq!(updater.status().node_notice.as_deref(), Some(UPDATE_NOW));
+    assert_eq!(updater.status().notice.as_deref(), Some(UPDATE_NOW));
 }
 
 #[tokio::test]
@@ -952,7 +952,7 @@ async fn gives_up_on_a_stalled_checksum_and_says_why() {
     let info = updater.status();
     assert_eq!(info.status, UpdateStatus::Idle);
     assert_eq!(
-        info.node_notice.as_deref(),
+        info.notice.as_deref(),
         Some(&format!("The download failed: the checksum file could not be read ({checksum_url} did not answer within 10 seconds). It is tried again at the next check.")[..])
     );
     assert_eq!(updater.staged_version(), None);
@@ -1189,7 +1189,7 @@ async fn a_stalled_download_fails_after_60_s_and_the_next_check_tries_again() {
     // Assert
     assert!(waited >= Duration::from_secs(60));
     assert_eq!((stalled.status, stalled.download_percent), (UpdateStatus::Idle, None));
-    assert_eq!(stalled.node_notice.as_deref(), Some("The download failed: no data arrived for 60 seconds. It is tried again at the next check."));
+    assert_eq!(stalled.notice.as_deref(), Some("The download failed: no data arrived for 60 seconds. It is tried again at the next check."));
     assert!(!part_left);
     assert_eq!(h.downloads(), 2);
     assert_eq!(updater.staged_version().as_deref(), Some(NEXT));
@@ -1226,7 +1226,7 @@ async fn a_stage_that_panics_does_not_leave_the_status_downloading() {
     // Assert
     let info = updater.status();
     assert_eq!((info.status, info.download_percent), (UpdateStatus::Idle, None));
-    assert_eq!(info.node_notice.as_deref(), Some("The download failed: it stopped before it finished. It is tried again at the next check."));
+    assert_eq!(info.notice.as_deref(), Some("The download failed: it stopped before it finished. It is tried again at the next check."));
 }
 
 // The part file
@@ -1365,7 +1365,7 @@ async fn status_says_about_1_hour_when_the_break_is_an_hour_away() {
     updater.observe(Some(&live(171_900 - 3600)), false, true);
     // Assert
     assert_eq!(
-        updater.status().node_notice.as_deref(),
+        updater.status().notice.as_deref(),
         Some("It installs by itself in about 1 hour, just before Twitch's 48-hour cut. Update Now installs it at once and restarts the stream.")
     );
 }
@@ -1380,7 +1380,7 @@ async fn a_few_seconds_without_an_encoder_keep_the_on_air_text() {
     // Act
     updater.observe(Some(&no_encoder()), false, true);
     // Assert
-    assert_eq!(updater.status().node_notice.as_deref(), Some(ON_AIR_48));
+    assert_eq!(updater.status().notice.as_deref(), Some(ON_AIR_48));
 }
 
 #[tokio::test]
@@ -1393,10 +1393,10 @@ async fn the_off_air_text_shows_from_240_s_without_an_encoder() {
     // Act
     h.clock.advance(Duration::from_secs(239));
     updater.observe(None, false, true);
-    let at_239 = updater.status().node_notice;
+    let at_239 = updater.status().notice;
     h.clock.advance(Duration::from_secs(1));
     updater.observe(None, false, true);
-    let at_240 = updater.status().node_notice;
+    let at_240 = updater.status().notice;
     // Assert
     assert_eq!(at_239.as_deref(), Some(ON_AIR_48));
     assert_eq!(at_240.as_deref(), Some(OFF_AIR));
@@ -1409,10 +1409,10 @@ async fn with_no_encoder_seen_yet_the_notice_waits_until_off_air_is_true() {
     let updater = h.staged(NEXT).await;
     // Act
     updater.observe(None, false, true);
-    let at_start = updater.status().node_notice;
+    let at_start = updater.status().notice;
     h.clock.advance(Duration::from_secs(240));
     updater.observe(None, false, true);
-    let at_240 = updater.status().node_notice;
+    let at_240 = updater.status().notice;
     // Assert
     assert_eq!(at_start, None);
     assert_eq!(at_240.as_deref(), Some(OFF_AIR));

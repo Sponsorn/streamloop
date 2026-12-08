@@ -79,12 +79,10 @@ struct StatusReply {
     #[serde(flatten)]
     info: UpdateInfo,
     progress: Option<UpdateState>,
-    /// Master's part swaps; an exe update swaps none.
-    swap_log: [(); 0],
 }
 
 pub(super) async fn status(State(state): State<Arc<AppState>>) -> Response {
-    let reply = StatusReply { info: state.updates.status(), progress: read_update_state(&state.layout.update_state), swap_log: [] };
+    let reply = StatusReply { info: state.updates.status(), progress: read_update_state(&state.layout.update_state) };
     typed_reply(StatusCode::OK, &reply)
 }
 

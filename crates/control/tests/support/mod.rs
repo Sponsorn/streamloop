@@ -63,7 +63,7 @@ pub fn idle_update() -> UpdateInfo {
         status: UpdateStatus::Idle,
         error: None,
         is_dev_mode: false,
-        node_notice: None,
+        notice: None,
         kind: Some("app".into()),
         parts: vec![],
         same_version: false,

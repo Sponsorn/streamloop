@@ -31,7 +31,7 @@ Rust stable with the MSVC toolchain. `config.json` is gitignored to prevent comm
 
 `supervisor/scripts/node-session.mjs` runs the end-to-end sessions against `ROOT\streamloop.exe control`, started from a hidden launcher console that hands it NUL handles, as a hidden `START.bat` does.
 
-The control process opens the app window (`ROOT\streamloop.exe detach ui --root ROOT`) at the first start of a `START.bat` started by hand: `STREAMLOOP_START=first`, no update landed, and `STREAMLOOP_FROM_APP` not `1` (`detach start-bat` sets it, and `install-kit.mjs`'s `startBat` and `ui-session.mjs` do, unless a run passes `{ fromApp: false }`). A restart, an update, a rollback and a start with no `START.bat` word (`control --root`, as `node-session.mjs` and `api-parity.mjs` run it) open nothing. A `config.json` that still holds `autoOpenAdmin` loads, and the next write leaves the key out.
+The control process opens the app window (`ROOT\streamloop.exe detach ui --root ROOT`) at the first start of a `START.bat` started by hand: `STREAMLOOP_START=first`, no update landed, and `STREAMLOOP_FROM_APP` not `1` (`detach start-bat` sets it, and `install-kit.mjs`'s `startBat` and `ui-session.mjs` do, unless a run passes `{ fromApp: false }`). A restart, an update, a rollback and a start with no `START.bat` word (`control --root`, as `node-session.mjs` runs it) open nothing. A `config.json` that still holds `autoOpenAdmin` loads, and the next write leaves the key out.
 
 Test-only environment variables, never set by `config.json` or a release:
 - `STREAMLOOP_DEBUG_FAULTS=1`: the launcher starts the supervisor with `--debug-faults` (opens `POST /debug/fault`). The flag belongs to the supervisor process, not to the control process: a control process restarted without the variable attaches to the running supervisor, and `/debug/fault` stays open until that supervisor is restarted.
@@ -53,14 +53,11 @@ npm test                    # vitest once: the Notion-link and leak guards (scri
 npm run test:watch          # vitest in watch mode
 npm run build:release       # dist/: streamloop-vX.Y.Z.exe, .json (the manifest), .json.sig, parts\ and upload.txt; 3.3.0 alone also the ZIP, its .sha256 and the exe's .sha256
 node build/verify-release.mjs dist [--release]   # check dist/: the manifest's signature, every checksum, the part paths against build/release-layout.js, the exe's --version and the token server's /ping naming its manifest version (the build runs it without --release); --release checks the signature against the key built into the exe (`streamloop.exe --release-key`) and fails on a test-signed build
-node supervisor/scripts/api-parity.mjs record --server rust --out FILE   # the app's requests against target\release\streamloop.exe and a fake supervisor (ports 4417, 7654, 8791 free)
-node supervisor/scripts/api-parity.mjs compare supervisor/scripts/api-parity/node.json FILE   # exit 0 when the answers match Node's, apart from the differences it names
 node supervisor/scripts/node-session.mjs A|B|C|treekill [--port N]   # end-to-end runs of streamloop.exe (control process and supervisor) against local MediaMTX; each ends with its verdict; --port when 7654 is taken
 node supervisor/scripts/install-session.mjs all|<run>[,<run>...]|build   # dist/'s full ZIP in a temp folder against local MediaMTX and a local release list; runs: install, app (the app as a user starts it: the spec's A1, A2, A11, A9 and A10, A18, A15 and A16, A7 and A8), update (planned break, Update Now, landings while stopped and while waiting for Start), rollback (by the control process), rollback-bat (by START.bat), move (from v3.0.5), from312 (v3.1.2's own updater lands this exe, built as 3.2.0 and 3.2.1, with 2.x's stream guard read against it), faults (the gate's fault checks); the update and rollback runs start the app before the landing and check that it follows the exe; build only makes the test exes
 node crates/ui/scripts/ui-session.mjs dev|update|update-fail [--no-app]   # dist/'s full ZIP, local MediaMTX and a Discord catcher, for driving the app (`ROOT\streamloop.exe ui`) through every action; update lists N+1, update-fail the N+1 whose supervisor fails (install-session.mjs's test builds); from PowerShell
 ```
 
-`api-parity/node.json` is the Node backend's recording, made before 3.1 removed `src/server/`; it is fixed history, and `record --server node` only says so.
 
 No linter is configured.
 
@@ -145,7 +142,7 @@ The harness scripts are ES modules (`"type": "module"` in package.json).
 The control process checks GitHub Releases for `Sponsorn/streamloop` and replaces `streamloop.exe`. `ARCHITECTURE.md` (Control process, Updates) has the whole flow.
 
 **API endpoints:**
-- `GET /api/update/status`: the updater's status (version info, availability, the notice line in `nodeNotice`), plus `progress` (`data\update-state.json`, or null) and `swapLog` (always empty; kept for the app)
+- `GET /api/update/status`: the updater's status (version info, availability, the notice line in `notice`), plus `progress` (`data\update-state.json`, or null)
 - `POST /api/update/check`: a check now (60 s cooldown)
 - `POST /api/update/apply`: Update Now; stages first if needed, then lands at once
 

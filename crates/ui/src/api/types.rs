@@ -131,7 +131,8 @@ pub struct UpdateStatus {
     pub status: String,
     pub error: Option<String>,
     pub is_dev_mode: bool,
-    pub node_notice: Option<String>,
+    #[serde(alias = "nodeNotice")]
+    pub notice: Option<String>,
     #[serde(deserialize_with = "lenient")]
     pub kind: Option<String>,
     #[serde(deserialize_with = "lenient")]
@@ -626,6 +627,15 @@ mod tests {
     }
 
     #[test]
+    fn the_app_reads_the_notice_under_either_name() {
+        let new: UpdateStatus = serde_json::from_value(json!({"notice": "Update Now installs it."})).unwrap();
+        let old: UpdateStatus = serde_json::from_value(json!({"nodeNotice": "Update Now installs it."})).unwrap();
+
+        assert_eq!(new.notice.as_deref(), Some("Update Now installs it."));
+        assert_eq!(old.notice.as_deref(), Some("Update Now installs it."));
+    }
+
+    #[test]
     fn update_status_reads_every_banner_state() {
         for state in [
             "idle",
@@ -641,7 +651,7 @@ mod tests {
 
             assert_eq!(update.status, state);
             assert!(update.is_dev_mode && update.update_available);
-            assert_eq!(update.node_notice.as_deref(), Some("Install the full ZIP"));
+            assert_eq!(update.notice.as_deref(), Some("Install the full ZIP"));
         }
     }
 

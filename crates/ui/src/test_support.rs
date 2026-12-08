@@ -395,7 +395,7 @@ pub fn update_json(status: &str) -> Value {
         "status": status,
         "error": if status == "error" { Some("Checksum mismatch") } else { None },
         "isDevMode": false,
-        "nodeNotice": null
+        "notice": null
     })
 }
 
