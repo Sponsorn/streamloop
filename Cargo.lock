@@ -7125,6 +7125,8 @@ version = "3.2.2"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.22.1",
+ "ed25519-dalek",
  "getrandom 0.4.3",
  "http-body-util",
  "reqwest",

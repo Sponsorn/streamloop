@@ -1,6 +1,6 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 /// The public half of StreamLoop's release signing key. The private half lives outside the repo.
@@ -83,7 +83,7 @@ pub fn verify(
         .and_then(|bytes| Signature::from_slice(&bytes).ok())
         .ok_or(ManifestError::BadSignature)?;
     let key = VerifyingKey::from_bytes(key).map_err(|_| ManifestError::BadSignature)?;
-    key.verify(manifest, &signature)
+    key.verify_strict(manifest, &signature)
         .map_err(|_| ManifestError::BadSignature)?;
 
     let parsed: Manifest = serde_json::from_slice(manifest)

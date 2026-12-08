@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 use streamloop_common::config::{is_first_run, Config};
 use streamloop_common::encoder::Encoder;
+use streamloop_common::manifest;
 use streamloop_common::paths::{install_root, Layout, Root};
 use streamloop_common::version::VERSION;
 use tokio::net::TcpListener;
@@ -73,6 +74,9 @@ pub struct EnvVars {
     pub test_hls_url: Option<String>,
     /// `STREAMLOOP_TEST_RELEASES`: the release list file that replaces GitHub.
     pub test_releases: Option<PathBuf>,
+    /// `STREAMLOOP_TEST_RELEASE_KEY`: the public key (base64) that test releases are signed with; read only
+    /// while `test_releases` is set.
+    pub test_release_key: Option<String>,
     /// `STREAMLOOP_TEST_AUTOSTART_KEY`: a subkey of HKCU used in place of the Run key, so a run never touches
     /// the user's own entry.
     pub test_autostart_key: Option<String>,
@@ -90,6 +94,7 @@ impl EnvVars {
             test_hooks: var("STREAMLOOP_TEST_HOOKS").as_deref() == Some("1"),
             test_hls_url: var("STREAMLOOP_TEST_HLS_URL"),
             test_releases: updater::test_releases_from_env(),
+            test_release_key: var("STREAMLOOP_TEST_RELEASE_KEY"),
             test_autostart_key: var("STREAMLOOP_TEST_AUTOSTART_KEY"),
             policy: BreakPolicy::from_env(),
         }
@@ -674,6 +679,8 @@ impl App {
             releases_url: GITHUB_RELEASES_URL.to_string(),
             test_releases: vars.test_releases.clone(),
             policy: vars.policy,
+            release_key: manifest::release_key(vars.test_releases.is_some(), vars.test_release_key.as_deref()),
+            under_start_bat: false,
         });
         let landing = Arc::new(LandingDeps {
             layout: layout.clone(),

@@ -7,7 +7,6 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use streamloop_common::api::{ControlCmd, EncoderStatus, ReloadRequest, SupervisorStatus};
 use streamloop_common::paths::Layout;
 use streamloop_control::clock::TestClock;
@@ -288,6 +287,8 @@ fn rig(version: &str, exe_bytes: &[u8], runner: Arc<FakeRunner>, hold_for_start:
         releases_url: GITHUB_RELEASES_URL.into(),
         test_releases: None,
         policy: BreakPolicy::default(),
+        release_key: support::release::public_key(),
+        under_start_bat: false,
     });
     let launcher = Launcher::new(LauncherOptions {
         layout: layout.clone(),
@@ -321,20 +322,18 @@ fn rig(version: &str, exe_bytes: &[u8], runner: Arc<FakeRunner>, hold_for_start:
     Rig { deps, sup, spawns, kills, posts, http, runner, clock, layout, _dir: dir }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
-}
-
 const GH: &str = "https://github.com/Sponsorn/streamloop/releases/download";
 
 /// GitHub offers `version`, whose exe is `bytes`. A later offer replaces an earlier one.
 fn offer(http: &SlowHttp, version: &str, bytes: &[u8]) {
-    let names = [format!("streamloop-v{version}.zip"), format!("streamloop-v{version}.exe"), format!("streamloop-v{version}.exe.sha256")];
+    let names = [format!("streamloop-v{version}.exe"), format!("streamloop-v{version}.json"), format!("streamloop-v{version}.json.sig")];
     let assets: Vec<Value> = names.iter().map(|n| json!({ "name": n, "browser_download_url": format!("{GH}/v{version}/{n}") })).collect();
     let list = json!([{ "tag_name": format!("v{version}"), "draft": false, "prerelease": true, "assets": assets }]).to_string();
     http.inner.respond(GITHUB_RELEASES_URL, 200, &list);
     http.inner.respond(&format!("{GH}/v{version}/streamloop-v{version}.exe"), 200, std::str::from_utf8(bytes).unwrap());
-    http.inner.respond(&format!("{GH}/v{version}/streamloop-v{version}.exe.sha256"), 200, &format!("{}  streamloop-v{version}.exe\n", sha256_hex(bytes)));
+    let manifest = support::release::manifest_bytes(version, bytes, GH, &[]);
+    http.inner.respond(&format!("{GH}/v{version}/streamloop-v{version}.json"), 200, std::str::from_utf8(&manifest).unwrap());
+    http.inner.respond(&format!("{GH}/v{version}/streamloop-v{version}.json.sig"), 200, &support::release::sign(&manifest));
 }
 
 /// The old control process: OLD on air, the launcher watching, and NEW staged in `_update\`.

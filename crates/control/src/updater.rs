@@ -1,5 +1,6 @@
-//! The exe updater: picks a release, stages its exe in `_update\` once the SHA-256 and `--version`
-//! match, and decides when it lands: at Twitch's 48 h break or off air.
+//! The updater: picks a release by its signed manifest, stages the exe and every part whose file differs in
+//! `_update\` once each file's size and SHA-256 match (and the exe's `--version`), and decides when it lands: at
+//! Twitch's 48 h break or off air.
 //!
 //! `status()` carries the version info; `notice` says when the update installs.
 
@@ -9,9 +10,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use streamloop_common::api::SupervisorStatus;
+use streamloop_common::github::{self, download_allowed, has_dot_segment};
+use streamloop_common::manifest::{self, Manifest, ManifestError, Part};
+use streamloop_common::parts::{parts_to_stage, Hashing, PartCache};
 use streamloop_common::paths::Layout;
+use streamloop_common::update_files::StagedRecord;
 use tokio::sync::OwnedMutexGuard;
 
 use crate::clock::Clock;
@@ -31,14 +35,18 @@ const GITHUB_TIMEOUT: Duration = Duration::from_secs(10);
 const CHECK_COOLDOWN: Duration = Duration::from_secs(60);
 const VERSION_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const PERCENT_EVERY: Duration = Duration::from_secs(1);
-const ALLOWED_DOWNLOAD_HOSTS: [&str; 2] = ["github.com", "objects.githubusercontent.com"];
-/// GitHub sends release downloads on to release-assets.githubusercontent.com, and API answers may move within the API.
-const REDIRECT_HOSTS: [&str; 4] = ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "api.github.com"];
+const MB: u64 = 1024 * 1024;
 /// The off-air text promises a landing within a minute, so it shows from this long before `off_air_after`.
 const OFF_AIR_NOTICE_LEAD: Duration = Duration::from_secs(60);
 const STAGE_CUT_OFF: &str = "it stopped before it finished";
 const GITHUB_SILENT: &str = "GitHub did not answer within 10 seconds.";
 const UPDATE_NOW: &str = "Update Now installs it and restarts the stream.";
+const NOT_SIGNED: &str = "it was not signed by StreamLoop";
+const WRONG_SIZE: &str = "a downloaded file is not the size it should be";
+const WRONG_CHECKSUM: &str = "the checksum does not match";
+/// Said by `stage` while a control process under `START.bat` runs: it hands over to the keeper soon, and a part
+/// landed under `START.bat` could not be rolled back by it.
+pub const UNDER_START_BAT: &str = "StreamLoop is finishing a move and installs updates in a moment.";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -57,10 +65,12 @@ pub struct GithubRelease {
     pub assets: Vec<GithubAsset>,
 }
 
+/// The three assets a release must carry before it is offered.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExeAssets {
+pub struct ReleaseAssets {
     pub exe_url: String,
-    pub checksum_url: String,
+    pub manifest_url: String,
+    pub signature_url: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,8 +133,8 @@ pub enum UpdateStatus {
     Error,
 }
 
-/// Master's `/update/status` fields in master's key order. R1 never offers parts: `kind` is `"app"`
-/// whenever an update is offered, since that is the dashboard's "Version X is available" banner.
+/// The `/update/status` fields in the order the app has always read them. `kind` is `"app"` whenever an update
+/// is offered, since that is the dashboard's "Version X is available" banner; `parts` stays empty.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateInfo {
@@ -139,6 +149,8 @@ pub struct UpdateInfo {
     pub parts: Vec<String>,
     pub same_version: bool,
     pub download_percent: Option<u8>,
+    /// The exe plus the parts to stage, in MB rounded up, once the manifest is known.
+    pub download_mb: Option<u64>,
 }
 
 /// The download percentage to show, at most once per second and once more at the end.
@@ -200,13 +212,18 @@ pub struct UpdaterOptions {
     /// `STREAMLOOP_TEST_RELEASES`: the release list comes from this file, and assets only from 127.0.0.1.
     pub test_releases: Option<PathBuf>,
     pub policy: BreakPolicy,
+    /// The public key a manifest must be signed by (`manifest::release_key`).
+    pub release_key: [u8; 32],
+    /// This control process runs under `START.bat`: it checks, and stages nothing.
+    pub under_start_bat: bool,
 }
 
 #[derive(Debug, Clone)]
 struct Offer {
     version: String,
     exe_url: String,
-    checksum_url: String,
+    manifest_url: String,
+    signature_url: String,
 }
 
 /// The stream as the last `observe` saw it.
@@ -228,6 +245,7 @@ struct State {
     status: UpdateStatus,
     error: Option<String>,
     download_percent: Option<u8>,
+    download_mb: Option<u64>,
     offer: Option<Offer>,
     /// The version whose exe passed both checks; it counts only while the offer names it.
     staged: Option<String>,
@@ -249,6 +267,8 @@ struct Inner {
     releases_url: String,
     test_releases: Option<PathBuf>,
     policy: BreakPolicy,
+    release_key: [u8; 32],
+    under_start_bat: bool,
     state: Mutex<State>,
     /// Held for the whole of a stage, so two never run at once.
     stage_lock: Arc<tokio::sync::Mutex<()>>,
@@ -278,6 +298,7 @@ impl Updater {
             status: UpdateStatus::Idle,
             error: None,
             download_percent: None,
+            download_mb: None,
             offer: None,
             staged: None,
             stage_failure: None,
@@ -297,6 +318,8 @@ impl Updater {
                 releases_url: opts.releases_url,
                 test_releases: opts.test_releases,
                 policy: opts.policy,
+                release_key: opts.release_key,
+                under_start_bat: opts.under_start_bat,
                 state: Mutex::new(state),
                 stage_lock: Arc::new(tokio::sync::Mutex::new(())),
                 check_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -330,6 +353,7 @@ impl Updater {
             if self.inner.staged_locked(&st).is_none() {
                 st.update_available = false;
                 st.offer = None;
+                st.download_mb = None;
             }
             // Taken while `Checking` is set, so no `wait_for_check` slips in before it; only one check runs.
             self.inner.check_lock.clone().try_lock_owned().ok()
@@ -360,7 +384,7 @@ impl Updater {
                     }
                 }
             }
-            checking && !self.inner.dev_mode && st.offer.is_some() && self.inner.staged_locked(&st).is_none()
+            checking && !self.inner.dev_mode && !self.inner.under_start_bat && st.offer.is_some() && self.inner.staged_locked(&st).is_none()
         };
         if to_stage {
             self.stage_in_background();
@@ -368,11 +392,14 @@ impl Updater {
         self.status()
     }
 
-    /// Downloads and checks the offered exe, unless it is staged already. Beside a running stage it
-    /// waits for that one first.
+    /// Downloads and checks the offered exe and the parts that differ, unless they are staged already. Beside a
+    /// running stage it waits for that one first.
     pub async fn stage(&self) -> Result<(), String> {
         if self.inner.dev_mode {
             return Err("Cannot apply updates in dev mode".into());
+        }
+        if self.inner.under_start_bat {
+            return Err(UNDER_START_BAT.into());
         }
         if self.inner.lock().status == UpdateStatus::Checking {
             return Err("Update already in progress".into());
@@ -475,6 +502,7 @@ impl Inner {
             parts: Vec::new(),
             same_version: false,
             download_percent: st.download_percent,
+            download_mb: st.download_mb.filter(|_| st.update_available),
         }
     }
 
@@ -506,11 +534,16 @@ impl Inner {
     fn staged_locked(&self, st: &State) -> Option<String> {
         let staged = st.staged.as_ref()?;
         let offered = st.offer.as_ref()?;
-        (*staged == offered.version && self.layout.staged_exe.is_file()).then(|| staged.clone())
+        (*staged == offered.version && self.layout.staged_exe.is_file() && self.layout.staged_record.is_file()).then(|| staged.clone())
     }
 
     fn allowed(&self, url: &str) -> bool {
-        reqwest::Url::parse(url).is_ok_and(|u| url_allowed(&u, &ALLOWED_DOWNLOAD_HOSTS, self.test_releases.is_some()))
+        download_allowed(url, self.test_releases.is_some())
+    }
+
+    /// A URL the manifest or the release names: on an allowed host and with no `.` or `..` in its path.
+    fn url_is_plain(&self, url: &str) -> bool {
+        self.allowed(url) && !has_dot_segment(url)
     }
 
     fn part_path(&self) -> PathBuf {
@@ -532,13 +565,13 @@ impl Inner {
             Some(r) if compare_versions(&latest, &self.current) == Ordering::Greater => r,
             _ => return Ok(Found { latest, offer: None }),
         };
-        let assets = select_exe_assets(release).expect("pick_release takes only releases with an exe and its checksum");
-        for url in [&assets.exe_url, &assets.checksum_url] {
+        let assets = select_release_assets(release).expect("pick_release takes only releases with an exe, a manifest and its signature");
+        for url in [&assets.exe_url, &assets.manifest_url, &assets.signature_url] {
             if !self.allowed(url) {
                 return Err(format!("Untrusted download URL domain: {url}"));
             }
         }
-        let offer = Offer { version: latest.clone(), exe_url: assets.exe_url, checksum_url: assets.checksum_url };
+        let offer = Offer { version: latest.clone(), exe_url: assets.exe_url, manifest_url: assets.manifest_url, signature_url: assets.signature_url };
         Ok(Found { latest, offer: Some(offer) })
     }
 
@@ -568,7 +601,7 @@ impl Inner {
     }
 
     /// A GET for a small asset, with GitHub's timeout.
-    async fn fetch_text(&self, url: &str) -> Result<String, String> {
+    async fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
         let mut req = HttpRequest::get(url);
         req.headers = vec![("User-Agent".into(), self.user_agent())];
         req.timeout = Some(GITHUB_TIMEOUT);
@@ -580,7 +613,7 @@ impl Inner {
         if !(200..300).contains(&res.status) {
             return Err(format!("HTTP {}", res.status));
         }
-        Ok(res.text())
+        Ok(res.body)
     }
 
     async fn stage_holding(self: Arc<Self>, _guard: OwnedMutexGuard<()>) -> Result<(), String> {
@@ -588,6 +621,9 @@ impl Inner {
             let mut st = self.lock();
             if st.status == UpdateStatus::Ready {
                 return Err("Update already in progress".into());
+            }
+            if self.under_start_bat {
+                return Err(UNDER_START_BAT.into());
             }
             let Some(offer) = st.offer.clone() else {
                 return Err("No update available to apply".into());
@@ -606,8 +642,7 @@ impl Inner {
         let result = self.download_and_verify(&offer).await;
         cut_off.armed = false;
         if result.is_err() {
-            remove_file(&self.part_path());
-            remove_file(&self.layout.staged_exe);
+            self.clear_staging_quietly();
         }
         let mut st = self.lock();
         st.download_percent = None;
@@ -627,38 +662,115 @@ impl Inner {
         result
     }
 
-    /// Downloads to `streamloop.exe.part` and renames it only once both checks pass, so a crash
-    /// mid-download never leaves a partial exe where a landing would take it.
+    /// Each file goes to `<target>.part` and is renamed only once its size and SHA-256 match; `staged.json` is
+    /// written last. An earlier staging is cleared first, not reused.
     async fn download_and_verify(&self, offer: &Offer) -> Result<(), String> {
-        let part = self.part_path();
         std::fs::create_dir_all(&self.layout.update_dir).map_err(|e| format!("{} could not be created ({e})", self.layout.update_dir.display()))?;
-        for earlier in [&part, &self.layout.staged_exe] {
-            if earlier.exists() {
-                std::fs::remove_file(earlier).map_err(|e| format!("an earlier {} could not be removed ({e})", earlier.display()))?;
-            }
-        }
-        let dest = &part;
+        self.clear_staging()?;
+
+        let signature = self.fetch_bytes(&offer.signature_url).await.map_err(|e| format!("the signature file could not be read ({e})"))?;
+        let manifest_bytes = self.fetch_bytes(&offer.manifest_url).await.map_err(|e| format!("the manifest file could not be read ({e})"))?;
+        let manifest = manifest::verify(&manifest_bytes, &String::from_utf8_lossy(&signature), &self.release_key).map_err(|e| match e {
+            ManifestError::BadSignature => NOT_SIGNED.to_string(),
+            ManifestError::Unreadable(why) => format!("the manifest could not be read ({why})"),
+        })?;
+        self.check_manifest(&manifest, offer)?;
+        let parts = self.parts_to_download(&manifest).await?;
+
+        let total: u64 = manifest.exe.size + parts.iter().map(|p| p.size).sum::<u64>();
+        self.lock().download_mb = Some(total.div_ceil(MB));
 
         let counter = Mutex::new(DownloadCounter::new());
-        let report = |received: u64, total: Option<u64>| {
-            let percent = counter.lock().unwrap_or_else(|e| e.into_inner()).on_progress(received, total, self.clock.now());
-            if let Some(p) = percent {
-                self.lock().download_percent = Some(p);
-            }
-        };
-        self.http.download_with_progress(&offer.exe_url, dest, &report).await.map_err(|e| e.message)?;
+        let exe_part = self.part_path();
+        self.fetch_checked(&offer.exe_url, &exe_part, manifest.exe.size, &manifest.exe.sha256, 0, total, &counter).await?;
+        self.check_exe_version(&exe_part, &offer.version).await?;
+        std::fs::rename(&exe_part, &self.layout.staged_exe).map_err(|e| format!("{} could not be renamed ({e})", exe_part.display()))?;
+
+        let mut done = manifest.exe.size;
+        for part in &parts {
+            let target = self.layout.staged_part(&part.path);
+            let dir = target.parent().expect("a part path has a folder");
+            std::fs::create_dir_all(dir).map_err(|e| format!("{} could not be created ({e})", dir.display()))?;
+            let mut staging = target.clone().into_os_string();
+            staging.push(".part");
+            let staging = PathBuf::from(staging);
+            self.fetch_checked(&part.url, &staging, part.size, &part.sha256, done, total, &counter).await?;
+            std::fs::rename(&staging, &target).map_err(|e| format!("{} could not be renamed ({e})", staging.display()))?;
+            done += part.size;
+        }
         if let Some(p) = counter.lock().unwrap_or_else(|e| e.into_inner()).finish() {
             self.lock().download_percent = Some(p);
         }
 
-        let checksum = self.fetch_text(&offer.checksum_url).await.map_err(|e| format!("the checksum file could not be read ({e})"))?;
-        let expected = checksum.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-        let actual = sha256_file(dest).await.map_err(|e| format!("the downloaded exe could not be read ({e})"))?;
-        if actual != expected {
-            return Err("the checksum does not match".into());
-        }
+        std::fs::write(&self.layout.staged_manifest, &manifest_bytes).map_err(|e| format!("{} could not be written ({e})", self.layout.staged_manifest.display()))?;
+        let record = StagedRecord { version: offer.version.clone(), parts: parts.iter().map(|p| p.path.clone()).collect(), bytes: total };
+        record.write(&self.layout.staged_record).map_err(|e| format!("{} could not be written ({e})", self.layout.staged_record.display()))
+    }
 
-        let program = dest.to_string_lossy();
+    /// What the signed manifest says must fit the release it came with, and what the updater takes from it must
+    /// be a hash it can compare.
+    fn check_manifest(&self, m: &Manifest, offer: &Offer) -> Result<(), String> {
+        if m.version != offer.version {
+            return Err(format!("the manifest is for version {}, not {}", m.version, offer.version));
+        }
+        if m.exe.name != format!("streamloop-v{}.exe", offer.version) {
+            return Err(format!("the manifest names {} as the exe", m.exe.name));
+        }
+        if !is_sha256_hex(&m.exe.sha256) {
+            return Err("the manifest holds a checksum that cannot be read".into());
+        }
+        if let Some(bad) = m.update_parts().find(|p| !is_sha256_hex(&p.sha256)) {
+            return Err(format!("the manifest holds a checksum for {} that cannot be read", bad.path));
+        }
+        Ok(())
+    }
+
+    /// The update parts whose installed file is missing or differs, each with a URL that may be downloaded from.
+    async fn parts_to_download(&self, m: &Manifest) -> Result<Vec<Part>, String> {
+        let (root, cache_path, manifest) = (self.layout.root.clone(), self.layout.parts_cache.clone(), m.clone());
+        let found = tokio::task::spawn_blocking(move || {
+            let mut cache = PartCache::load(&cache_path);
+            let found = parts_to_stage(&manifest, &root, &mut cache).map(|v| v.into_iter().cloned().collect::<Vec<Part>>());
+            if let Err(e) = cache.save(&cache_path) {
+                tracing::warn!(error = %e, "Could not save the part hashes");
+            }
+            found
+        })
+        .await
+        .map_err(|e| format!("the installed files could not be checked ({e})"))?
+        .map_err(|e| format!("an installed file could not be read ({e})"))?;
+        if let Some(bad) = found.iter().find(|p| !self.url_is_plain(&p.url)) {
+            return Err(format!("the manifest names a download for {} that is not allowed: {}", bad.path, bad.url));
+        }
+        Ok(found)
+    }
+
+    /// Downloads `url` to `dest` (a `.part` path) and checks its size and SHA-256. On any failure `dest` is gone.
+    /// `done` and `total` are the bytes of the whole staging, for the download percentage.
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_checked(&self, url: &str, dest: &Path, size: u64, sha256: &str, done: u64, total: u64, counter: &Mutex<DownloadCounter>) -> Result<(), String> {
+        remove_file(dest);
+        let report = |received: u64, expected: Option<u64>| {
+            // The server's own length for this file stands in for the manifest's when it sent one.
+            let whole = total - size + expected.unwrap_or(size);
+            let percent = counter.lock().unwrap_or_else(|e| e.into_inner()).on_progress(done + received, Some(whole), self.clock.now());
+            if let Some(p) = percent {
+                self.lock().download_percent = Some(p);
+            }
+        };
+        tracing::info!(%url, "Downloading a file of the update");
+        let outcome = match self.http.download_with_progress(url, dest, &report).await {
+            Ok(_) => check_file(dest, size, sha256).await,
+            Err(e) => Err(e.message),
+        };
+        if outcome.is_err() {
+            remove_file(dest);
+        }
+        outcome
+    }
+
+    async fn check_exe_version(&self, exe: &Path, version: &str) -> Result<(), String> {
+        let program = exe.to_string_lossy();
         let out = self.runner.run(RunSpec::new(&program, &["--version"], VERSION_CHECK_TIMEOUT)).await.map_err(|e| match e.kind {
             RunErrorKind::Timeout => "the downloaded exe did not answer --version within 10 seconds".to_string(),
             _ => format!("the downloaded exe did not run ({})", e.message),
@@ -669,10 +781,34 @@ impl Inner {
             None => return Err("the downloaded exe ended without an exit code on --version".into()),
         }
         let printed = out.stdout_text().trim().to_string();
-        if printed != offer.version {
-            return Err(format!("the downloaded exe reports version {printed}, not {}", offer.version));
+        if printed != version {
+            return Err(format!("the downloaded exe reports version {printed}, not {version}"));
         }
-        std::fs::rename(&part, &self.layout.staged_exe).map_err(|e| format!("{} could not be renamed ({e})", part.display()))
+        Ok(())
+    }
+
+    /// Removes everything an earlier staging left, `_update\landed` aside.
+    fn clear_staging(&self) -> Result<(), String> {
+        for file in [self.part_path(), self.layout.staged_exe.clone(), self.layout.staged_record.clone(), self.layout.staged_manifest.clone()] {
+            if let Err(e) = std::fs::remove_file(&file) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("an earlier {} could not be removed ({e})", file.display()));
+                }
+            }
+        }
+        let parts = self.layout.update_dir.join("parts");
+        if let Err(e) = std::fs::remove_dir_all(&parts) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("an earlier {} could not be removed ({e})", parts.display()));
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_staging_quietly(&self) {
+        if let Err(e) = self.clear_staging() {
+            tracing::warn!(error = %e, "Could not remove what a failed staging left");
+        }
     }
 }
 
@@ -688,7 +824,7 @@ impl Drop for CutOffStage<'_> {
         if !self.armed {
             return;
         }
-        remove_file(&self.inner.part_path());
+        self.inner.clear_staging_quietly();
         let mut st = self.inner.lock();
         st.download_percent = None;
         if st.status == UpdateStatus::Downloading {
@@ -698,22 +834,10 @@ impl Drop for CutOffStage<'_> {
     }
 }
 
-/// `https` on one of `hosts`, or under the test hook only `http://127.0.0.1:<port>`.
-fn url_allowed(url: &reqwest::Url, hosts: &[&str], test_hook: bool) -> bool {
-    if test_hook {
-        return url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port().is_some();
-    }
-    url.scheme() == "https" && url.host_str().is_some_and(|h| hosts.contains(&h))
-}
-
-pub fn redirect_allowed(url: &str, test_hook: bool) -> bool {
-    reqwest::Url::parse(url).is_ok_and(|u| url_allowed(&u, &REDIRECT_HOSTS, test_hook))
-}
-
 /// The updater's HTTP client: it follows redirects only to GitHub's hosts, or to 127.0.0.1 under
 /// the test hook (`STREAMLOOP_TEST_RELEASES`).
 pub fn updater_http(test_hook: bool) -> ReqwestHttp {
-    ReqwestHttp::following_only(move |u| url_allowed(u, &REDIRECT_HOSTS, test_hook))
+    ReqwestHttp::following_only(move |u| github::redirect_allowed(u.as_str(), test_hook))
 }
 
 fn remove_file(path: &Path) {
@@ -724,19 +848,33 @@ fn remove_file(path: &Path) {
     }
 }
 
-async fn sha256_file(path: &Path) -> std::io::Result<String> {
-    use tokio::io::AsyncReadExt;
-    let mut file = tokio::fs::File::open(path).await?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
+/// A downloaded file is what the manifest says: the size first, which tells a cut-off download from a wrong one,
+/// then the SHA-256.
+async fn check_file(path: &Path, size: u64, sha256: &str) -> Result<(), String> {
+    let file = path.to_path_buf();
+    let (hash, len) = tokio::task::spawn_blocking(move || -> std::io::Result<(String, u64)> {
+        let mut hashing = Hashing::new(std::io::sink());
+        std::io::copy(&mut std::fs::File::open(&file)?, &mut hashing)?;
+        let (_, hash, len) = hashing.finish();
+        Ok((hash, len))
+    })
+    .await
+    .map_err(|e| format!("a downloaded file could not be checked ({e})"))?
+    .map_err(|e| format!("a downloaded file could not be read ({e})"))?;
+    if len < size {
+        return Err(STAGE_CUT_OFF.into());
     }
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    if len != size {
+        return Err(WRONG_SIZE.into());
+    }
+    if hash != sha256 {
+        return Err(WRONG_CHECKSUM.into());
+    }
+    Ok(())
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// The `to` of `data\update-rolled-back`: the version that did not come up.
@@ -818,30 +956,30 @@ fn asset_url<'a>(r: &'a GithubRelease, name: &str) -> Option<&'a str> {
     r.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.as_str())
 }
 
-/// `streamloop-vX.Y.Z.exe` and its checksum, `streamloop-vX.Y.Z.exe.sha256`. `streamloop-vX.Y.Z.sha256` is the
-/// full ZIP's, so a release that has only that one is still uploading.
-pub fn select_exe_assets(r: &GithubRelease) -> Option<ExeAssets> {
+/// `streamloop-vX.Y.Z.exe`, its manifest `streamloop-vX.Y.Z.json` and the signature `streamloop-vX.Y.Z.json.sig`.
+/// A release missing one of them is still uploading.
+pub fn select_release_assets(r: &GithubRelease) -> Option<ReleaseAssets> {
     let v = release_version(r)?;
-    let exe = format!("streamloop-v{v}.exe");
-    let exe_url = asset_url(r, &exe)?;
-    let checksum_url = asset_url(r, &format!("{exe}.sha256"))?;
-    Some(ExeAssets { exe_url: exe_url.into(), checksum_url: checksum_url.into() })
+    let exe_url = asset_url(r, &format!("streamloop-v{v}.exe"))?;
+    let manifest_url = asset_url(r, &manifest::manifest_name(&v))?;
+    let signature_url = asset_url(r, &manifest::signature_name(&v))?;
+    Some(ReleaseAssets { exe_url: exe_url.into(), manifest_url: manifest_url.into(), signature_url: signature_url.into() })
 }
 
-/// The newest release with the running major version that carries the full ZIP, the exe and its
-/// checksum. 3.x installs beside 2.x, so neither takes the other's; from 3 up prereleases count.
+/// The newest release with the running major version that carries the exe, its manifest and the signature. 3.x
+/// installs beside 2.x, so neither takes the other's; from 3 up prereleases count. A tag other than `vX.Y.Z`
+/// (a release candidate's `vX.Y.Z-rc.N` among them) is never picked.
 pub fn pick_release<'a>(releases: &'a [GithubRelease], current: &str) -> Option<&'a GithubRelease> {
     let major = strip_v(current).split('.').next().unwrap_or("");
     let allow_prerelease = js_number(major).is_some_and(|n| n >= 3.0);
     let mut best: Option<&GithubRelease> = None;
     for r in releases {
-        let Some(version) = release_version(r) else { continue };
         let Some([release_major, _, _]) = tag_parts(&r.tag_name) else { continue };
         if r.draft || (r.prerelease && !allow_prerelease) || release_major != major {
             continue;
         }
         // A release still uploading its assets must not beat a complete older one.
-        if asset_url(r, &format!("streamloop-v{version}.zip")).is_none() || select_exe_assets(r).is_none() {
+        if select_release_assets(r).is_none() {
             continue;
         }
         if best.is_none_or(|b| compare_versions(&r.tag_name, &b.tag_name) == Ordering::Greater) {

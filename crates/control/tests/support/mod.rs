@@ -68,6 +68,7 @@ pub fn idle_update() -> UpdateInfo {
         parts: vec![],
         same_version: false,
         download_percent: None,
+        download_mb: None,
     }
 }
 
@@ -415,3 +416,5 @@ pub fn write(path: &Path, bytes: &[u8]) {
     }
     std::fs::write(path, bytes).unwrap();
 }
+
+pub mod release;

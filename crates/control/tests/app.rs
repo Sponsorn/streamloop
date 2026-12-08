@@ -10,7 +10,6 @@ use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use streamloop_common::api::{ControlCmd, EncoderStatus, SupervisorStatus};
 use streamloop_common::paths::{Layout, Root};
 use streamloop_common::time::local_date;
@@ -34,10 +33,6 @@ const NEW_HOOK: &str = "https://discord.example/new";
 /// A release newer than this build, with the running major version.
 const NEW_VERSION: &str = "3.9.9";
 const NEW_EXE: &str = "new exe";
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
-}
 
 /// Records each spawn and never starts a process. With a gate, each `launch` helper hands off only once the
 /// gate gets a permit.
@@ -227,7 +222,7 @@ impl Rig {
     /// A local release list offering `NEW_VERSION`, its exe served from 127.0.0.1 through the updater's fake.
     fn offer_new_version(&mut self) {
         let base = "http://127.0.0.1:9/";
-        let assets: Vec<Value> = [format!("streamloop-v{NEW_VERSION}.zip"), format!("streamloop-v{NEW_VERSION}.exe"), format!("streamloop-v{NEW_VERSION}.exe.sha256")]
+        let assets: Vec<Value> = [format!("streamloop-v{NEW_VERSION}.exe"), format!("streamloop-v{NEW_VERSION}.json"), format!("streamloop-v{NEW_VERSION}.json.sig")]
             .into_iter()
             .map(|name| json!({ "name": name, "browser_download_url": format!("{base}{name}") }))
             .collect();
@@ -236,8 +231,10 @@ impl Rig {
         std::fs::write(&file, list.to_string()).unwrap();
         self.vars.test_releases = Some(file);
         self.updater_http.respond(&format!("{base}streamloop-v{NEW_VERSION}.exe"), 200, NEW_EXE);
-        let checksum = format!("{}  streamloop-v{NEW_VERSION}.exe", sha256_hex(NEW_EXE.as_bytes()));
-        self.updater_http.respond(&format!("{base}streamloop-v{NEW_VERSION}.exe.sha256"), 200, &checksum);
+        let manifest = support::release::manifest_bytes(NEW_VERSION, NEW_EXE.as_bytes(), base.trim_end_matches('/'), &[]);
+        self.updater_http.respond(&format!("{base}streamloop-v{NEW_VERSION}.json"), 200, std::str::from_utf8(&manifest).unwrap());
+        self.updater_http.respond(&format!("{base}streamloop-v{NEW_VERSION}.json.sig"), 200, &support::release::sign(&manifest));
+        self.vars.test_release_key = Some(support::release::public_key_b64());
         self.from_exe = true;
     }
 

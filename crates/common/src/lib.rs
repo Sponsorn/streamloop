@@ -3,6 +3,7 @@ pub mod config;
 pub mod console;
 pub mod encoder;
 pub mod events;
+pub mod github;
 pub mod local_only;
 pub mod manifest;
 pub mod parts;

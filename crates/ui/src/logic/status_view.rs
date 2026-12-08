@@ -404,11 +404,19 @@ pub fn update_offer_text(status: &UpdateStatus) -> String {
             names.join(", ")
         );
     }
+    let size = status
+        .download_mb
+        .filter(|mb| *mb > BIG_DOWNLOAD_MB)
+        .map(|mb| format!(", {mb} MB"))
+        .unwrap_or_default();
     format!(
-        "Version {latest} is available (current: {})",
+        "Version {latest} is available (current: {}){size}",
         status.current_version.as_deref().unwrap_or("")
     )
 }
+
+/// The banner names the download's size only when it is more than this many MB.
+const BIG_DOWNLOAD_MB: u64 = 50;
 
 /// The banner while an app-only update downloads; a full update shows `update_progress_text` instead.
 pub fn app_download_text(status: &UpdateStatus) -> String {
@@ -1218,6 +1226,28 @@ mod tests {
         fn offer_text_keeps_the_app_only_text() {
             assert_eq!(
                 update_offer_text(&offer_base()),
+                "Version 3.0.6 is available (current: 3.0.5)"
+            );
+        }
+
+        #[test]
+        fn the_banner_adds_the_size_over_50_mb() {
+            let with = |mb| UpdateStatus { download_mb: mb, ..offer_base() };
+
+            assert_eq!(
+                update_offer_text(&with(Some(120))),
+                "Version 3.0.6 is available (current: 3.0.5), 120 MB"
+            );
+            assert_eq!(
+                update_offer_text(&with(Some(51))),
+                "Version 3.0.6 is available (current: 3.0.5), 51 MB"
+            );
+            assert_eq!(
+                update_offer_text(&with(Some(50))),
+                "Version 3.0.6 is available (current: 3.0.5)"
+            );
+            assert_eq!(
+                update_offer_text(&with(None)),
                 "Version 3.0.6 is available (current: 3.0.5)"
             );
         }

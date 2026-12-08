@@ -590,6 +590,25 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_banner_adds_the_size_over_50_mb(cx: &mut TestAppContext) {
+        // Arrange
+        let mut big = offered_json("idle");
+        big["downloadMb"] = json!(120);
+        let mut small = offered_json("idle");
+        small["downloadMb"] = json!(50);
+
+        // Act
+        let (_, big_window, _) = open(cx, big);
+        let big_text = banner_text(cx, big_window);
+        let (_, small_window, _) = open(cx, small);
+        let small_text = banner_text(cx, small_window);
+
+        // Assert
+        assert_eq!(big_text.as_deref(), Some("Version 3.0.6 is available (current: 3.0.5), 120 MB"));
+        assert_eq!(small_text.as_deref(), Some("Version 3.0.6 is available (current: 3.0.5)"));
+    }
+
+    #[gpui::test]
     fn later_shows_only_beside_an_update_waiting_to_install(cx: &mut TestAppContext) {
         // Arrange
         let (fake, window, _) = open(cx, offered_json("idle"));

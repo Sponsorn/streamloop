@@ -45,6 +45,33 @@ impl LandedRecord {
     }
 }
 
+/// `_update\staged.json`: what the updater staged, written once every file of it is in place. Landing takes the
+/// staged files from it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedRecord {
+    pub version: String,
+    /// The parts staged beside the exe, by path below the root with `/` between names.
+    pub parts: Vec<String>,
+    /// What was downloaded: the exe and the parts, in bytes.
+    pub bytes: u64,
+}
+
+impl StagedRecord {
+    /// `None` when the file is missing or holds no record.
+    pub fn read(path: &Path) -> Option<StagedRecord> {
+        let text = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+    }
+
+    /// Through a temp file and a rename, so a reader never sees half a record.
+    pub fn write(&self, path: &Path) -> io::Result<()> {
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        std::fs::write(&tmp, serde_json::to_string(self).map_err(io::Error::other)?)?;
+        std::fs::rename(&tmp, path)
+    }
+}
+
 /// The file operations of a swap, so tests can answer instead of the disk.
 pub trait Fs: Send + Sync {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
@@ -487,5 +514,20 @@ mod tests {
         assert!(!fs.exists(&l.exe_bad));
         assert!(!fs.exists(&bad_part));
         assert!(fs.exists(&l.exe));
+    }
+
+    #[test]
+    fn a_staged_record_survives_a_write_and_a_read() {
+        // Arrange
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("staged.json");
+        let record = StagedRecord { version: "3.3.1".into(), parts: vec!["ffmpeg/ffmpeg.exe".into()], bytes: 99 };
+        // Act
+        record.write(&path).unwrap();
+        let read = StagedRecord::read(&path);
+        // Assert
+        assert_eq!(read, Some(record));
+        assert!(!dir.path().join("staged.json.tmp").exists());
+        assert_eq!(StagedRecord::read(&dir.path().join("missing.json")), None);
     }
 }

@@ -19,6 +19,10 @@ pub struct Layout {
     pub exe_bad: PathBuf,
     pub update_dir: PathBuf,
     pub staged_exe: PathBuf,
+    /// `_update\staged.json`: what is staged, written after every file of it is in place.
+    pub staged_record: PathBuf,
+    /// `_update\manifest.json`: the verified manifest the staged files came from.
+    pub staged_manifest: PathBuf,
     pub landed: PathBuf,
     pub app_dir: PathBuf,
     pub app_logs: PathBuf,
@@ -59,6 +63,8 @@ impl Layout {
             exe_bad: at("streamloop.exe.bad"),
             update_dir: at("_update"),
             staged_exe: at("_update/streamloop.exe"),
+            staged_record: at("_update/staged.json"),
+            staged_manifest: at("_update/manifest.json"),
             landed: at("_update/landed"),
             app_dir: at("app"),
             app_logs: at("app/logs"),

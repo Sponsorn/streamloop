@@ -141,6 +141,9 @@ pub struct UpdateStatus {
     pub same_version: bool,
     #[serde(deserialize_with = "lenient")]
     pub download_percent: Option<f64>,
+    /// The exe plus the parts to stage, in MB rounded up, once the control process knows it.
+    #[serde(deserialize_with = "lenient")]
+    pub download_mb: Option<u64>,
     #[serde(deserialize_with = "lenient")]
     pub progress: Option<UpdateProgress>,
     #[serde(deserialize_with = "lenient")]
