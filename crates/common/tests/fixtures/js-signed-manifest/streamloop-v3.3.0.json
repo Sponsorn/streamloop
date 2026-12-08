@@ -1,0 +1,58 @@
+{
+  "version": "3.3.0",
+  "exe": {
+    "name": "streamloop-v3.3.0.exe",
+    "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "size": 10
+  },
+  "parts": [
+    {
+      "path": "ffmpeg/ffmpeg.exe",
+      "version": "8.0",
+      "url": "https://github.com/Sponsorn/streamloop/releases/download/v3.3.0/ffmpeg-8.0.exe",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "size": 100,
+      "update": true
+    },
+    {
+      "path": "yt-dlp/deno.exe",
+      "version": "2.9.8",
+      "url": "https://github.com/Sponsorn/streamloop/releases/download/v3.3.0/deno-2.9.8.exe",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "size": 200,
+      "update": true
+    },
+    {
+      "path": "yt-dlp/yt-dlp.exe",
+      "version": "2026.12.07.232651",
+      "url": "https://github.com/Sponsorn/streamloop/releases/download/v3.3.0/yt-dlp-2026.12.07.232651.exe",
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "size": 300,
+      "update": false
+    },
+    {
+      "path": "yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip",
+      "version": "2.0.0",
+      "url": "https://github.com/Sponsorn/streamloop/releases/download/v3.3.0/bgutil-ytdlp-pot-provider-2.0.0.zip",
+      "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "size": 400,
+      "update": true
+    },
+    {
+      "path": "supervisor/streamloop-pot.exe",
+      "version": "1.0.0",
+      "url": "https://github.com/Sponsorn/streamloop/releases/download/v3.3.0/streamloop-pot-1.0.0.exe",
+      "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "size": 500,
+      "update": true
+    },
+    {
+      "path": "supervisor/slate.mp4",
+      "version": "ffffffff",
+      "url": "https://github.com/Sponsorn/streamloop/releases/download/v3.3.0/slate-ffffffff.mp4",
+      "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "size": 600,
+      "update": true
+    }
+  ]
+}

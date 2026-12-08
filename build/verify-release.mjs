@@ -1,19 +1,26 @@
-// node build/verify-release.mjs <zip>
-// Checks a release ZIP against the install layout, then runs its streamloop.exe with --version and
-// its token server until /ping answers, and expects the version in the ZIP's file name from the exe and the version in tokenserver/Cargo.toml from the token server.
-// A streamloop-vX.Y.Z.exe beside the ZIP must be the same file as the one inside.
+// node build/verify-release.mjs <dist dir> [--release]
+// Checks a built release: the manifest's signature, every checksum and size, the part paths against
+// release-layout.js, the exe's --version, and the token server's /ping naming the version the manifest lists.
+// Without --release the signature is checked against test-release-key.txt, which a build without
+// STREAMLOOP_SIGNING_KEY writes. With --release it is checked against the key built into the exe
+// (`streamloop.exe --release-key`), and a TEST-SIGNED build fails.
+// The 3.3.0 bridge ZIP, when there is one, is checked against its layout and its two checksum files.
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createHash, createPublicKey, verify } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
-import { FULL_LAYOUT, missingPaths } from './release-layout.js';
+import { basename, join, resolve } from 'node:path';
+import { BRIDGE_ZIP_LAYOUT, PART_PATHS, missingPaths } from './release-layout.js';
+import { BRIDGE_VERSION, RELEASE_DOWNLOAD_BASE } from './manifest.mjs';
 
-const freePort = () => new Promise((resolve, reject) => {
+const TAR = 'C:\\Windows\\System32\\tar.exe';
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+
+const freePort = () => new Promise((resolvePort, reject) => {
   const s = net.createServer().once('error', reject).listen(0, '127.0.0.1', () => {
     const { port } = s.address();
-    s.close(() => resolve(port));
+    s.close(() => resolvePort(port));
   });
 });
 
@@ -21,7 +28,7 @@ const freePort = () => new Promise((resolve, reject) => {
 async function tokenServerIdentity(exe, cwd) {
   const port = await freePort();
   const child = spawn(exe, ['server', '--host', '127.0.0.1', '--port', String(port)], { cwd, stdio: 'ignore', windowsHide: true });
-  const exited = new Promise((resolve) => child.once('exit', resolve));
+  const exited = new Promise((done) => child.once('exit', done));
   try {
     for (const until = Date.now() + 10_000; Date.now() < until;) {
       if (child.exitCode !== null) return `an exit with code ${child.exitCode}`;
@@ -29,7 +36,7 @@ async function tokenServerIdentity(exe, cwd) {
         .then((r) => r.json())
         .catch(() => null);
       if (ping) return ping.implementation;
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((done) => setTimeout(done, 250));
     }
     return 'no answer on /ping within 10 s';
   } finally {
@@ -38,52 +45,102 @@ async function tokenServerIdentity(exe, cwd) {
   }
 }
 
-const TAR = 'C:\\Windows\\System32\\tar.exe';
-const zip = process.argv[2];
-const name = zip && basename(zip).match(/^streamloop-v(.+)\.zip$/);
-if (!name) {
-  console.error('usage: node build/verify-release.mjs dist/streamloop-vX.Y.Z.zip');
+const sha256Of = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
+
+function fail(message) {
+  console.error(message);
+  process.exit(1);
+}
+
+const args = process.argv.slice(2);
+const release = args.includes('--release');
+const dirArg = args.find((a) => !a.startsWith('--'));
+if (!dirArg) {
+  console.error('usage: node build/verify-release.mjs <dist dir> [--release]');
   process.exit(2);
 }
-const version = name[1];
-const potVersion = readFileSync(join(import.meta.dirname, '..', 'tokenserver', 'Cargo.toml'), 'utf-8').match(/^version = "(\d+\.\d+\.\d+)"/m)?.[1];
-if (!potVersion) {
-  console.error('no version line in tokenserver/Cargo.toml');
-  process.exit(1);
+const dist = resolve(dirArg);
+
+if (release && existsSync(join(dist, 'TEST-SIGNED'))) {
+  fail(`${dist} is a test-signed build (TEST-SIGNED): it was signed with a throwaway key and cannot be released. Build again with STREAMLOOP_SIGNING_KEY set.`);
 }
 
-const entries = execFileSync(TAR, ['-tf', zip], { encoding: 'utf-8', maxBuffer: 1 << 28, windowsHide: true })
-  .split(/\r?\n/)
-  .filter(Boolean);
-const missing = missingPaths(entries, FULL_LAYOUT);
-if (missing.length) {
-  console.error(`${basename(zip)} is missing:\n${missing.map((p) => `  ${p}`).join('\n')}`);
-  process.exit(1);
+const manifestFile = readdirSync(dist).find((f) => /^streamloop-v.+\.json$/.test(f));
+if (!manifestFile) fail(`no streamloop-vX.Y.Z.json in ${dist}`);
+const version = manifestFile.match(/^streamloop-v(.+)\.json$/)[1];
+const exePath = join(dist, `streamloop-v${version}.exe`);
+const sigPath = join(dist, `${manifestFile}.sig`);
+for (const p of [exePath, sigPath]) if (!existsSync(p)) fail(`${basename(p)} is missing from ${dist}`);
+
+// The signature covers the file's exact bytes, so it is checked before anything is read from the manifest.
+const manifestBytes = readFileSync(join(dist, manifestFile));
+const signature = Buffer.from(readFileSync(sigPath, 'utf-8').trim(), 'base64');
+let keyB64;
+if (release) {
+  keyB64 = execFileSync(exePath, ['--release-key'], { encoding: 'utf-8', timeout: 10000, windowsHide: true }).trim();
+} else {
+  const keyFile = join(dist, 'test-release-key.txt');
+  if (!existsSync(keyFile)) fail(`test-release-key.txt is missing from ${dist}; without --release the signature is checked against it`);
+  keyB64 = readFileSync(keyFile, 'utf-8').trim();
+}
+const keyBytes = Buffer.from(keyB64, 'base64');
+if (keyBytes.length !== 32) fail(`the public key is not 32 bytes: ${keyB64}`);
+const publicKey = createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, keyBytes]), format: 'der', type: 'spki' });
+if (!verify(null, manifestBytes, publicKey, signature)) {
+  fail(`${manifestFile}: the signature does not match ${release ? "the key built into the exe" : 'test-release-key.txt'}`);
 }
 
-/** The first problem with the ZIP's two exes, or null. */
-async function checkExes(work) {
-  execFileSync(TAR, ['-xf', zip, '-C', work, 'streamloop/streamloop.exe', 'streamloop/supervisor/streamloop-pot.exe'], { windowsHide: true });
-  const exe = join(work, 'streamloop', 'streamloop.exe');
-  const printed = execFileSync(exe, ['--version'], { encoding: 'utf-8', cwd: work, timeout: 10000, windowsHide: true }).trim();
-  if (printed !== version) return `${basename(zip)}: streamloop.exe --version printed "${printed}", expected "${version}"`;
-  const pot = await tokenServerIdentity(join(work, 'streamloop', 'supervisor', 'streamloop-pot.exe'), work);
-  if (pot !== `streamloop-pot ${potVersion}`) return `${basename(zip)}: the token server gave ${JSON.stringify(pot)}, expected "streamloop-pot ${potVersion}"`;
-  const loose = join(dirname(zip), `streamloop-v${version}.exe`);
-  const hash = (p) => createHash('sha256').update(readFileSync(p)).digest('hex');
-  if (existsSync(loose) && hash(loose) !== hash(exe)) return `${basename(loose)} differs from the streamloop.exe inside ${basename(zip)}`;
-  return null;
+const manifest = JSON.parse(manifestBytes.toString('utf-8'));
+if (manifest.version !== version) fail(`${manifestFile} names version ${manifest.version}`);
+if (manifest.exe.name !== basename(exePath)) fail(`the manifest names the exe ${manifest.exe.name}, expected ${basename(exePath)}`);
+if (manifest.exe.sha256 !== sha256Of(exePath) || manifest.exe.size !== statSync(exePath).size) fail(`${basename(exePath)} differs from the manifest's checksum or size`);
+const printed = execFileSync(exePath, ['--version'], { encoding: 'utf-8', timeout: 10000, windowsHide: true }).trim();
+if (printed !== version) fail(`${basename(exePath)} --version printed "${printed}", expected "${version}"`);
+
+const listed = manifest.parts.map((p) => p.path);
+if (JSON.stringify(listed) !== JSON.stringify(PART_PATHS)) fail(`the manifest's part paths ${JSON.stringify(listed)} differ from PART_PATHS`);
+
+const notes = [];
+const hosted = new Map();
+for (const part of manifest.parts) {
+  if (!part.url.startsWith(`${RELEASE_DOWNLOAD_BASE}/v`)) fail(`${part.path}: the url ${part.url} is not a StreamLoop release asset`);
+  if (typeof part.update !== 'boolean' || !part.version) fail(`${part.path}: no version or update flag`);
+  const file = join(dist, 'parts', decodeURIComponent(part.url.split('/').pop()));
+  if (!existsSync(file)) {
+    notes.push(`${part.path} is hosted by an earlier release`);
+    continue;
+  }
+  if (sha256Of(file) !== part.sha256 || statSync(file).size !== part.size) fail(`${basename(file)} differs from the manifest's checksum or size`);
+  hosted.set(part.path, file);
+}
+if (manifest.parts.find((p) => p.path === 'yt-dlp/yt-dlp.exe').update !== false) fail('yt-dlp must be install only');
+
+const pot = manifest.parts.find((p) => p.path === 'supervisor/streamloop-pot.exe');
+if (hosted.has(pot.path)) {
+  const work = mkdtempSync(join(tmpdir(), 'streamloop-verify-'));
+  try {
+    const identity = await tokenServerIdentity(hosted.get(pot.path), work);
+    if (identity !== `streamloop-pot ${pot.version}`) fail(`the token server gave ${JSON.stringify(identity)}, expected "streamloop-pot ${pot.version}"`);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+} else {
+  notes.push('the token server was not run: its asset is not in this build');
 }
 
-const work = mkdtempSync(join(tmpdir(), 'streamloop-verify-'));
-let problem;
-try {
-  problem = await checkExes(work);
-} finally {
-  rmSync(work, { recursive: true, force: true });
+if (version === BRIDGE_VERSION) {
+  const zip = join(dist, `streamloop-v${version}.zip`);
+  for (const f of [zip, join(dist, `streamloop-v${version}.sha256`), join(dist, `streamloop-v${version}.exe.sha256`)]) {
+    if (!existsSync(f)) fail(`the bridge release needs ${basename(f)}`);
+  }
+  const entries = execFileSync(TAR, ['-tf', zip], { encoding: 'utf-8', maxBuffer: 1 << 28, windowsHide: true }).split(/\r?\n/).filter(Boolean);
+  const missing = missingPaths(entries, BRIDGE_ZIP_LAYOUT);
+  if (missing.length) fail(`${basename(zip)} is missing:\n${missing.map((p) => `  ${p}`).join('\n')}`);
+  for (const [sumFile, target] of [[`streamloop-v${version}.sha256`, zip], [`streamloop-v${version}.exe.sha256`, exePath]]) {
+    const [hash, name] = readFileSync(join(dist, sumFile), 'utf-8').trim().split(/\s+/);
+    if (hash !== sha256Of(target) || name !== basename(target)) fail(`${sumFile} does not match ${basename(target)}`);
+  }
+  notes.push('the bridge ZIP and its checksums match');
 }
-if (problem) {
-  console.error(problem);
-  process.exit(1);
-}
-console.log(`${basename(zip)}: ${entries.length} entries, layout complete, streamloop.exe --version ${version}, token server streamloop-pot ${potVersion}`);
+
+console.log(`${basename(dist)}: ${manifestFile} signed (${release ? 'release key' : 'test key'}), ${manifest.parts.length} parts, streamloop.exe --version ${version}${notes.length ? `; ${notes.join('; ')}` : ''}`);

@@ -12,18 +12,25 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(repo().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
 }
 
-/// The quoted paths inside `FULL_LAYOUT = [ ... ];` of build/release-layout.js.
+/// The quoted paths inside `PART_PATHS = [ ... ];` of build/release-layout.js, and the exe.
 fn full_layout() -> Vec<String> {
     let js = read("build/release-layout.js");
-    let start = js.find("FULL_LAYOUT = [").expect("FULL_LAYOUT in release-layout.js");
+    let start = js.find("PART_PATHS = [").expect("PART_PATHS in release-layout.js");
     let body = &js[start..];
-    let body = &body[..body.find("];").expect("end of FULL_LAYOUT")];
-    body.split('\'').skip(1).step_by(2).map(str::to_string).collect()
+    let body = &body[..body.find("];").expect("end of PART_PATHS")];
+    let mut paths: Vec<String> = body.split('\'').skip(1).step_by(2).map(str::to_string).collect();
+    paths.push("streamloop.exe".to_string());
+    paths
 }
 
 /// A path is covered when the layout names it, a folder above it, or a file inside it.
 fn covered(layout: &[String], rel: &str) -> bool {
     layout.iter().any(|p| p == rel || rel.starts_with(&format!("{p}/")) || p.starts_with(&format!("{rel}/")))
+}
+
+/// `app` and `data` are folders the install or the bridge ZIP creates empty; what is inside them is made at run time.
+fn is_made_at_run_time(rel: &str) -> bool {
+    ["app", "data"].iter().any(|dir| rel == *dir || rel.starts_with(&format!("{dir}/")))
 }
 
 #[test]
@@ -42,23 +49,30 @@ fn layout_covers_every_path_the_layout_struct_names() {
     let missing: Vec<String> = named
         .iter()
         .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"))
+        .filter(|rel| !is_made_at_run_time(rel))
         .filter(|rel| !covered(&layout, rel))
         .collect();
 
     // Assert
-    assert!(layout.len() > 8, "parsed only {layout:?}");
-    assert!(missing.is_empty(), "paths in Layout but not in FULL_LAYOUT: {missing:?}");
+    assert!(layout.len() > 6, "parsed only {layout:?}");
+    assert!(missing.is_empty(), "paths in Layout but not in PART_PATHS: {missing:?}");
 }
 
 #[test]
-fn layout_ships_no_config_json_but_the_example() {
+fn the_release_ships_no_config_example_and_no_start_bat() {
     // Arrange
     let layout = full_layout();
+    let prepare = read("build/prepare-release.js");
 
     // Assert
-    assert!(!layout.iter().any(|p| p == "app/config.json"), "{layout:?}");
-    assert!(layout.iter().any(|p| p == "app/config.example.json"));
     assert!(layout.iter().any(|p| p == "streamloop.exe"));
+    for gone in ["app/config.json", "app/config.example.json", "START.bat", "README.txt"] {
+        assert!(!layout.iter().any(|p| p == gone), "{gone} is in {layout:?}");
+    }
+    assert!(
+        !prepare.contains("START.bat") && !prepare.contains("README.txt") && !prepare.contains("config.example.json"),
+        "the build still copies a legacy file"
+    );
 }
 
 #[test]

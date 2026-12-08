@@ -11,6 +11,7 @@ pub enum Mode {
     Check,
     Protect,
     Version,
+    ReleaseKey,
 }
 
 impl Mode {
@@ -18,7 +19,7 @@ impl Mode {
     /// `launch` and `supervisor` never do, so the supervisor cannot be on START.bat's console and closing
     /// that window cannot end it.
     pub fn attaches_to_console(self) -> bool {
-        matches!(self, Mode::Control | Mode::Check | Mode::Protect | Mode::Version)
+        matches!(self, Mode::Control | Mode::Check | Mode::Protect | Mode::Version | Mode::ReleaseKey)
     }
 }
 
@@ -34,6 +35,7 @@ pub fn pick(args: &[String], start_set: bool) -> (Mode, Vec<String>) {
         Some("check") => Mode::Check,
         Some("protect") => Mode::Protect,
         Some("--version") => Mode::Version,
+        Some("--release-key") => Mode::ReleaseKey,
         _ if start_set => return (Mode::Control, args.to_vec()),
         _ => return (Mode::Ui, args.to_vec()),
     };
@@ -117,6 +119,7 @@ mod tests {
             ("check", Mode::Check),
             ("protect", Mode::Protect),
             ("--version", Mode::Version),
+            ("--release-key", Mode::ReleaseKey),
         ] {
             for start_set in [true, false] {
                 // Act
@@ -146,6 +149,7 @@ mod tests {
             (Mode::Check, true),
             (Mode::Protect, true),
             (Mode::Version, true),
+            (Mode::ReleaseKey, true),
             (Mode::Ui, false),
             (Mode::Detach, false),
             (Mode::Launch, false),

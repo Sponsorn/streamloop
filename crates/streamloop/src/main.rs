@@ -32,6 +32,10 @@ fn main() {
             println!("{VERSION}");
             0
         }
+        Mode::ReleaseKey => {
+            println!("{}", streamloop_common::manifest::release_public_key_b64());
+            0
+        }
         Mode::Control if cfg!(feature = "test-control-fails") => broken("control", "test-control-fails"),
         Mode::Control => streamloop_control::app::run(rest),
     };

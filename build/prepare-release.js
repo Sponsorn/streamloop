@@ -3,24 +3,33 @@
  *
  * node build/prepare-release.js writes, in dist\:
  *
- *   streamloop-vX.Y.Z.zip           the install: streamloop.exe, app\ (config.example.json
- *                                   only), supervisor\slate.mp4 and supervisor\streamloop-pot.exe (the
- *                                   token server), ffmpeg\, yt-dlp\ (with deno and the PO-token plugin),
- *                                   data\, START.bat. No node\ and no pot\.
- *   streamloop-vX.Y.Z.exe           the same streamloop.exe, which the updater downloads
- *   streamloop-vX.Y.Z.sha256        <hash>  <file name> for the ZIP
- *   streamloop-vX.Y.Z.exe.sha256    the same for the exe
+ *   streamloop-vX.Y.Z.exe           streamloop.exe, which the updater and the setup download
+ *   streamloop-vX.Y.Z.json          the manifest: the exe and every part with url, SHA-256 and size
+ *   streamloop-vX.Y.Z.json.sig      its Ed25519 signature, base64
+ *   parts\<asset name>              each part as its release asset (ffmpeg-8.0.exe, deno-<version>.exe, ...)
+ *   upload.txt                      the files to upload: the exe, the manifest, the signature and the parts no
+ *                                   earlier release hosts
  *
- * It then runs verify-release.mjs on the ZIP. The build needs cargo for both Cargo projects (the root
- * workspace and tokenserver/, which links V8 and has its own static-CRT config) and
- * spikes/buffer/media/slate.mp4. ffmpeg, deno, yt-dlp and the yt-dlp plugin are pinned by SHA-256 (PINNED and YTDLP); a mismatch fails the build.
+ * Only for the bridge release (BRIDGE_VERSION, 3.3.0), whose ZIP 3.2.x's updater requires, also:
+ *   streamloop-vX.Y.Z.zip, streamloop-vX.Y.Z.sha256 and streamloop-vX.Y.Z.exe.sha256
+ *
+ * The manifest is signed with the PEM named by STREAMLOOP_SIGNING_KEY. Without it the build signs with a
+ * throwaway key, writes its public half to test-release-key.txt and marks dist\ with TEST-SIGNED, which
+ * `verify-release.mjs dist --release` refuses. The previous release's manifest, read with `gh`, tells which parts
+ * are already hosted; with none readable every part is new.
+ *
+ * It then runs verify-release.mjs on dist\. The build needs cargo for both Cargo projects (the root workspace and
+ * tokenserver/, which links V8 and has its own static-CRT config) and spikes/buffer/media/slate.mp4. ffmpeg, deno,
+ * yt-dlp and the yt-dlp plugin are pinned by SHA-256 (PINNED and YTDLP); a mismatch fails the build.
  */
 
 import { execSync, execFileSync } from 'child_process';
 import { createHash } from 'crypto';
-import { mkdirSync, cpSync, existsSync, rmSync, writeFileSync, readFileSync, createReadStream, createWriteStream } from 'fs';
+import { mkdirSync, cpSync, existsSync, rmSync, writeFileSync, readFileSync, statSync, createReadStream, createWriteStream } from 'fs';
 import { join, resolve } from 'path';
 import { pipeline } from 'stream/promises';
+import { BRIDGE_ZIP_LAYOUT } from './release-layout.js';
+import { buildManifest, makeTestKeyPair, partAssetName, releaseOutputs, signManifest } from './manifest.mjs';
 
 // Every part's bytes change only on purpose: each download is checked against its SHA-256 and a mismatch fails the build.
 // The checksums come from the publishers' own files (deno's .sha256sum, yt-dlp's SHA2-256SUMS, gyan.dev's and the plugin's release).
@@ -51,8 +60,28 @@ export const YTDLP = {
 const TAR = 'C:\\Windows\\System32\\tar.exe';
 const ROOT = resolve(import.meta.dirname, '..');
 const DIST = join(ROOT, 'dist');
-const RELEASE = join(DIST, 'streamloop');
+const PARTS = join(DIST, 'parts');
 const WORK = join(DIST, 'work');
+
+/** The newest non-draft release's manifest, or null with the reason printed. The build then treats every part as new. */
+function previousManifest() {
+  const gh = (args) => execFileSync('gh', args, { encoding: 'utf-8', maxBuffer: 1 << 26, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  try {
+    const releases = JSON.parse(gh(['release', 'list', '--limit', '30', '--json', 'tagName,isDraft']));
+    for (const { tagName, isDraft } of releases) {
+      if (isDraft) continue;
+      const { assets } = JSON.parse(gh(['release', 'view', tagName, '--json', 'assets']));
+      const found = assets.find((a) => /^streamloop-v.+\.json$/.test(a.name));
+      if (!found) continue;
+      console.log(`Previous manifest: ${found.name} of ${tagName}`);
+      return JSON.parse(gh(['release', 'download', tagName, '--pattern', found.name, '--output', '-']));
+    }
+    console.log('No release has a manifest yet: every part is new.');
+  } catch (err) {
+    console.log(`Could not read the previous release's manifest (${String(err.message).split('\n')[0]}): every part is new.`);
+  }
+  return null;
+}
 
 async function main() {
   console.log('=== StreamLoop Release Builder ===\n');
@@ -63,19 +92,32 @@ async function main() {
   }
 
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf-8'));
-  const base = `streamloop-v${pkg.version}`;
-  const zipFilename = `${base}.zip`;
-  const exeFilename = `${base}.exe`;
-  const outputs = [zipFilename, `${base}.sha256`, exeFilename, `${exeFilename}.sha256`].map((f) => join(DIST, f));
+  const version = pkg.version;
+  const potVersion = readFileSync(join(ROOT, 'tokenserver', 'Cargo.toml'), 'utf-8').match(/^version = "(\d+\.\d+\.\d+)"/m)?.[1];
+  if (!potVersion) throw new Error('no version line in tokenserver/Cargo.toml');
+  const outputs = releaseOutputs(version);
+  const exeFilename = `streamloop-v${version}.exe`;
+
+  const signingKey = process.env.STREAMLOOP_SIGNING_KEY;
+  let privatePem;
+  let testKey = null;
+  if (signingKey) {
+    privatePem = readFileSync(signingKey, 'utf-8');
+  } else {
+    testKey = makeTestKeyPair();
+    privatePem = testKey.privatePem;
+    console.log('STREAMLOOP_SIGNING_KEY is not set: signing with a throwaway key. This build cannot be released.\n');
+  }
 
   mkdirSync(DIST, { recursive: true });
-  for (const p of [RELEASE, WORK, ...outputs]) rmSync(p, { recursive: true, force: true });
+  const stale = [...outputs.always, ...outputs.bridge, 'upload.txt', 'TEST-SIGNED', 'test-release-key.txt'];
+  for (const p of [join(DIST, 'streamloop'), PARTS, WORK, ...stale.map((f) => join(DIST, f))]) rmSync(p, { recursive: true, force: true });
   mkdirSync(WORK, { recursive: true });
+  mkdirSync(PARTS, { recursive: true });
 
   console.log('streamloop.exe...');
   execSync('cargo build --release -p streamloop', { cwd: ROOT, stdio: 'inherit', windowsHide: true });
   const builtExe = join(ROOT, 'target', 'release', 'streamloop.exe');
-  cpSync(builtExe, join(RELEASE, 'streamloop.exe'));
   cpSync(builtExe, join(DIST, exeFilename));
 
   // tokenserver/ is no workspace member: its .cargo/config.toml (static CRT) applies only from its own folder.
@@ -85,40 +127,77 @@ async function main() {
   execSync('cargo build --release', { cwd: join(ROOT, 'tokenserver'), env: potEnv, stdio: 'inherit', windowsHide: true });
   const builtPot = join(ROOT, 'tokenserver', 'target', 'release', 'streamloop-pot.exe');
 
-  // no config.json: the control process creates it from the example on first start
-  console.log('app\\...');
-  mkdirSync(join(RELEASE, 'app'));
-  cpSync(join(ROOT, 'config.example.json'), join(RELEASE, 'app', 'config.example.json'));
+  // Each part is made at its install path under WORK\files, then copied to PARTS under its asset name.
+  const files = join(WORK, 'files');
+  const at = (path) => join(files, ...path.split('/'));
+  for (const dir of ['supervisor', 'ffmpeg', 'yt-dlp/plugins']) mkdirSync(join(files, ...dir.split('/')), { recursive: true });
+  cpSync(join(ROOT, 'spikes', 'buffer', 'media', 'slate.mp4'), at('supervisor/slate.mp4'));
+  cpSync(builtPot, at('supervisor/streamloop-pot.exe'));
 
-  console.log('supervisor\\...');
-  mkdirSync(join(RELEASE, 'supervisor'));
-  cpSync(join(ROOT, 'spikes', 'buffer', 'media', 'slate.mp4'), join(RELEASE, 'supervisor', 'slate.mp4'));
-  cpSync(builtPot, join(RELEASE, 'supervisor', 'streamloop-pot.exe'));
-
-  console.log('ffmpeg\\...');
+  console.log('ffmpeg...');
   const ffmpegZip = join(WORK, 'ffmpeg.zip');
   await downloadPinned(PINNED.ffmpeg, ffmpegZip);
   execFileSync(TAR, ['-xf', ffmpegZip, '-C', WORK, PINNED.ffmpeg.exe], { stdio: 'inherit', windowsHide: true });
-  mkdirSync(join(RELEASE, 'ffmpeg'));
-  cpSync(join(WORK, PINNED.ffmpeg.exe), join(RELEASE, 'ffmpeg', 'ffmpeg.exe'));
+  cpSync(join(WORK, PINNED.ffmpeg.exe), at('ffmpeg/ffmpeg.exe'));
 
   // yt-dlp nightly tracks YouTube's challenge changes faster than stable (pinned to one nightly); deno solves
   // the n-param challenge; the plugin fetches PO tokens from the token server.
-  console.log('yt-dlp\\...');
-  const ytdlpDir = join(RELEASE, 'yt-dlp');
-  mkdirSync(join(ytdlpDir, 'plugins'), { recursive: true });
-  await downloadPinned(YTDLP, join(ytdlpDir, 'yt-dlp.exe'));
+  console.log('yt-dlp, deno, plugin...');
+  await downloadPinned(YTDLP, at('yt-dlp/yt-dlp.exe'));
   const denoZip = join(WORK, 'deno.zip');
   await downloadPinned(PINNED.deno, denoZip);
-  execFileSync(TAR, ['-xf', denoZip, '-C', ytdlpDir], { stdio: 'inherit', windowsHide: true });
-  await downloadPinned(PINNED.plugin, join(ytdlpDir, 'plugins', 'bgutil-ytdlp-pot-provider.zip'));
+  execFileSync(TAR, ['-xf', denoZip, '-C', join(files, 'yt-dlp')], { stdio: 'inherit', windowsHide: true });
+  await downloadPinned(PINNED.plugin, at('yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip'));
 
-  mkdirSync(join(RELEASE, 'data'));
-  cpSync(join(ROOT, 'scripts', 'README.txt'), join(RELEASE, 'README.txt'));
-  cpSync(join(ROOT, 'scripts', 'START.bat'), join(RELEASE, 'START.bat'));
+  const partInputs = [];
+  for (const [path, partVersion, update] of [
+    ['ffmpeg/ffmpeg.exe', PINNED.ffmpeg.version, true],
+    ['yt-dlp/deno.exe', PINNED.deno.version, true],
+    ['yt-dlp/yt-dlp.exe', YTDLP.version, false],
+    ['yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip', PINNED.plugin.version, true],
+    ['supervisor/streamloop-pot.exe', potVersion, true],
+    ['supervisor/slate.mp4', null, true],
+  ]) {
+    const sha256 = await sha256File(at(path));
+    const v = partVersion ?? sha256.slice(0, 8);
+    cpSync(at(path), join(PARTS, partAssetName(path, v, sha256)));
+    partInputs.push({ path, version: v, sha256, size: statSync(at(path)).size, update });
+  }
+
+  const exePath = join(DIST, exeFilename);
+  const exe = { name: exeFilename, sha256: await sha256File(exePath), size: statSync(exePath).size };
+  const { manifest, upload } = buildManifest({ version, exe, parts: partInputs, previous: previousManifest() });
+  const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
+  writeFileSync(join(DIST, `streamloop-v${version}.json`), manifestBytes);
+  writeFileSync(join(DIST, `streamloop-v${version}.json.sig`), signManifest(manifestBytes, privatePem));
+  if (testKey) {
+    writeFileSync(join(DIST, 'test-release-key.txt'), testKey.publicKeyB64);
+    writeFileSync(join(DIST, 'TEST-SIGNED'), 'Signed with a throwaway key. Do not upload.\n');
+  }
+  writeFileSync(join(DIST, 'upload.txt'), `${[...outputs.always, ...upload.map((a) => `parts\\${a}`)].join('\r\n')}\r\n`);
+  console.log(`Parts to upload: ${upload.length} of ${partInputs.length}`);
+
+  if (outputs.bridge.length) await writeBridge(version, exeFilename, files);
+  rmSync(WORK, { recursive: true, force: true });
+
+  execFileSync(process.execPath, [join(ROOT, 'build', 'verify-release.mjs'), DIST], { stdio: 'inherit', windowsHide: true });
+
+  console.log('\nRelease built:');
+  for (const f of [...outputs.always, ...outputs.bridge, 'upload.txt']) console.log(`  ${join(DIST, f)}`);
+}
+
+/** The bridge ZIP: the install layout under streamloop\, with empty app\ and data\, and the two checksum files 3.2.x's updater requires. */
+async function writeBridge(version, exeFilename, files) {
+  const top = join(DIST, 'streamloop');
+  cpSync(files, top, { recursive: true });
+  cpSync(join(DIST, exeFilename), join(top, 'streamloop.exe'));
+  mkdirSync(join(top, 'app'));
+  mkdirSync(join(top, 'data'));
+  for (const p of BRIDGE_ZIP_LAYOUT) if (!existsSync(join(top, ...p.split('/')))) throw new Error(`the bridge ZIP lacks ${p}`);
 
   // antivirus may still hold freshly written files, so the ZIP is retried
   console.log('Creating ZIP...');
+  const zipFilename = `streamloop-v${version}.zip`;
   const zipPath = join(DIST, zipFilename);
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
@@ -131,15 +210,9 @@ async function main() {
       rmSync(zipPath, { force: true });
     }
   }
-
-  writeFileSync(join(DIST, `${base}.sha256`), `${await sha256File(zipPath)}  ${zipFilename}\n`);
+  writeFileSync(join(DIST, `streamloop-v${version}.sha256`), `${await sha256File(zipPath)}  ${zipFilename}\n`);
   writeFileSync(join(DIST, `${exeFilename}.sha256`), `${await sha256File(join(DIST, exeFilename))}  ${exeFilename}\n`);
-  rmSync(WORK, { recursive: true, force: true });
-
-  execFileSync(process.execPath, [join(ROOT, 'build', 'verify-release.mjs'), zipPath], { stdio: 'inherit', windowsHide: true });
-
-  console.log('\nRelease built:');
-  for (const p of outputs) console.log(`  ${p}`);
+  rmSync(top, { recursive: true, force: true });
 }
 
 async function downloadFile(url, dest) {

@@ -1,3 +1,4 @@
 *.bat text eol=crlf
 scripts/START.bat -text
 tokenserver/vendor/rustypipe-botguard/**/*.br binary
+crates/common/tests/fixtures/js-signed-manifest/* -text

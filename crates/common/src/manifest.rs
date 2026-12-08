@@ -9,6 +9,11 @@ pub const RELEASE_PUBLIC_KEY: [u8; 32] = [
     0x7a, 0xc5, 0xa6, 0xf2, 0x11, 0x2f, 0xa8, 0x88, 0xd9, 0xf4, 0x30, 0x70, 0xa4, 0xdc, 0x77, 0xb6,
 ];
 
+/// What `streamloop.exe --release-key` prints, for the release build's check of a signature.
+pub fn release_public_key_b64() -> String {
+    STANDARD.encode(RELEASE_PUBLIC_KEY)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub version: String,
