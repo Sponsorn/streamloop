@@ -1662,13 +1662,20 @@ async fn a_quit_while_the_hand_over_runs_is_refused_and_stops_nothing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn under_start_bat_an_update_is_neither_staged_nor_landed() {
-    // Arrange: an install under START.bat whose hand-over failed, offered a release with a new ffmpeg
+    // Arrange: an install under START.bat whose hand-over failed, offered a release with a new ffmpeg, and that
+    // release already in `_update\` as a staging leaves it
     let mut rig = Rig::new("PLrealplaylist001");
     rig.patch_config(json!({ "autoUpdateCheck": true }));
     rig.vars.start = Some("restart".into());
     rig.runner.push(Ok(detach_failed("")));
-    rig.offer_new_version_with(&[PartSpec::new("ffmpeg/ffmpeg.exe", b"new ffmpeg")]);
+    let ffmpeg = PartSpec::new("ffmpeg/ffmpeg.exe", b"new ffmpeg");
+    rig.offer_new_version_with(std::slice::from_ref(&ffmpeg));
     rig.write("streamloop.exe", b"old exe");
+    rig.write("_update/streamloop.exe", NEW_EXE.as_bytes());
+    rig.write("_update/parts/ffmpeg/ffmpeg.exe", &ffmpeg.bytes);
+    rig.write("_update/manifest.json", &support::release::manifest_bytes(NEW_VERSION, NEW_EXE.as_bytes(), "http://127.0.0.1:9", std::slice::from_ref(&ffmpeg)));
+    let staged = json!({ "version": NEW_VERSION, "parts": ["ffmpeg/ffmpeg.exe"], "bytes": NEW_EXE.len() + ffmpeg.bytes.len() });
+    rig.write("_update/staged.json", staged.to_string().as_bytes());
     let app = rig.start().await;
     rig.wait_until("the hand-over is tried", || !rig.detach_calls().is_empty()).await;
 
@@ -1682,12 +1689,12 @@ async fn under_start_bat_an_update_is_neither_staged_nor_landed() {
 
     // Assert
     assert_eq!(checked["updateAvailable"], true);
-    assert!(!rig.layout().staged_exe.exists() && !rig.layout().staged_part("ffmpeg/ffmpeg.exe").exists());
     let downloads: Vec<String> = rig.updater_http.requests().into_iter().map(|r| r.url).filter(|u| u.contains("part-") || u.ends_with(".exe")).collect();
     assert!(downloads.is_empty(), "{downloads:?}");
     assert_eq!(applied.status(), 200);
     assert_eq!(update["progress"]["reason"], "StreamLoop is finishing a move and installs updates in a moment.");
     assert!(!rig.landed_anything());
+    assert_eq!(std::fs::read(rig.layout().part("ffmpeg/ffmpeg.exe")).unwrap(), b"part");
     drop(app);
 }
 
