@@ -1,5 +1,5 @@
-//! Lands a staged exe (spec steps 1 to 4: stop the supervisor, swap `streamloop.exe` by renames,
-//! start the supervisor from the new exe), and on the next start confirms the update or rolls it back.
+//! Lands a staged update (spec steps 1 to 4: stop the supervisor, swap the staged parts and then `streamloop.exe`
+//! by renames, start the supervisor from the new files), and on the next start confirms the update or rolls it back.
 //! A landing or a rollback never changes whether the stream is held.
 
 use std::io;
@@ -11,10 +11,12 @@ use std::time::{Duration, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use streamloop_common::api::SupervisorStatus;
+use streamloop_common::manifest::Manifest;
+use streamloop_common::parts;
 use streamloop_common::paths::Layout;
 use streamloop_common::time::iso;
 pub use streamloop_common::update_files::LandedRecord;
-use streamloop_common::update_files::{self, Fs, RealFs};
+use streamloop_common::update_files::{self, Fs, RealFs, StagedRecord};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -48,10 +50,11 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 /// The wait before a failed check of a held landing runs again, until the confirmation window ends.
 const CHECK_RETRY: Duration = Duration::from_secs(5);
 const PERCENT_POLL: Duration = Duration::from_secs(1);
-/// After a confirmation, `streamloop.exe.old` is tried again this often while Windows refuses to remove it,
-const OLD_EXE_RETRY: Duration = Duration::from_secs(5);
+/// After a confirmation, a file the update replaced (`streamloop.exe.old`, a part's `.old`) is tried again this
+/// often while Windows refuses to remove it,
+const OLD_FILE_RETRY: Duration = Duration::from_secs(5);
 /// for this long.
-const OLD_EXE_TRIES_FOR: Duration = Duration::from_secs(120);
+const OLD_FILE_TRIES_FOR: Duration = Duration::from_secs(120);
 const CHECK_PREFIX: &str = "streamloop-supervisor check:";
 /// Master's text for an update that a restart cut off.
 const RESTARTED: &str = "StreamLoop was restarted during the update.";
@@ -71,9 +74,13 @@ pub enum Confirmation {
 
 type Outcome = Option<Result<(), String>>;
 
-/// One landing at a time, and never beside the app's Quit. Build it with `LandingGate::default()`.
+/// One landing at a time, and never beside the app's Quit. Build it with `LandingGate::default()`; clones share
+/// one gate, so the read-back and the playlist fetches see the landing's own.
+#[derive(Clone, Default)]
+pub struct LandingGate(Arc<Gate>);
+
 #[derive(Default)]
-pub struct LandingGate {
+struct Gate {
     /// The landing that runs, or the one that went through. A failed one is cleared, so Update Now can try again.
     current: Mutex<Option<watch::Receiver<Outcome>>>,
     in_progress: AtomicBool,
@@ -86,24 +93,30 @@ pub struct LandingGate {
 }
 
 impl LandingGate {
-    /// Marks a landing as begun, unless a quit has begun.
-    fn begin_landing(&self) -> bool {
-        let _one = self.begin.lock().unwrap_or_else(|e| e.into_inner());
-        if self.quitting.load(Ordering::SeqCst) {
+    /// Marks a landing as begun, unless a quit has begun. `land` calls it before it stops the supervisor.
+    pub fn begin_landing(&self) -> bool {
+        let _one = self.0.begin.lock().unwrap_or_else(|e| e.into_inner());
+        if self.0.quitting.load(Ordering::SeqCst) {
             return false;
         }
-        self.in_progress.store(true, Ordering::SeqCst);
+        self.0.in_progress.store(true, Ordering::SeqCst);
         true
     }
 
     /// Marks the quit as begun, unless a landing has begun.
     fn begin_quit(&self) -> bool {
-        let _one = self.begin.lock().unwrap_or_else(|e| e.into_inner());
-        if self.in_progress.load(Ordering::SeqCst) {
+        let _one = self.0.begin.lock().unwrap_or_else(|e| e.into_inner());
+        if self.0.in_progress.load(Ordering::SeqCst) {
             return false;
         }
-        self.quitting.store(true, Ordering::SeqCst);
+        self.0.quitting.store(true, Ordering::SeqCst);
         true
+    }
+
+    /// True from a landing's first step until the process exits, or until the landing fails. The read-back and the
+    /// playlist fetches start no run of a part's exe while it is true.
+    pub fn landing_in_progress(&self) -> bool {
+        self.0.in_progress.load(Ordering::SeqCst)
     }
 }
 
@@ -121,13 +134,15 @@ pub struct LandingDeps {
     pub pid_on_port: PidOnPort,
     /// A first run (no playlist saved yet) counts as held: nothing is launched, and the check confirms the update.
     pub first_run: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// The renames and removals of the swap, its rollback and the clean-up after a confirmation.
+    pub fs: Arc<dyn Fs>,
     pub gate: LandingGate,
 }
 
 impl LandingDeps {
     /// True from the landing's first step until the process exits, or until the landing fails.
     pub fn landing_in_progress(&self) -> bool {
-        self.gate.in_progress.load(Ordering::SeqCst)
+        self.gate.landing_in_progress()
     }
 
     /// The app's Quit. False when a landing has begun; otherwise, from now until the process exits, no landing
@@ -141,18 +156,18 @@ impl LandingDeps {
     }
 
     pub fn quitting(&self) -> bool {
-        self.gate.quitting.load(Ordering::SeqCst)
+        self.gate.0.quitting.load(Ordering::SeqCst)
     }
 
     /// The process is exiting. A landing that has not stopped the supervisor gives up before it does, and one
     /// that has gets up to `limit` to launch the new supervisor, so the exit does not leave the stream stopped.
     pub async fn finish_before_exit(&self, limit: Duration) {
         // Set before `in_progress` is read, as the landing sets `in_progress` before it reads this.
-        self.gate.closing.store(true, Ordering::SeqCst);
-        if !self.gate.in_progress.load(Ordering::SeqCst) {
+        self.gate.0.closing.store(true, Ordering::SeqCst);
+        if !self.gate.landing_in_progress() {
             return;
         }
-        let current = self.gate.current.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let current = self.gate.0.current.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(mut outcome) = current.filter(|rx| rx.borrow().is_none()) else { return };
         tracing::info!("Waiting for the update to finish landing before exiting");
         if tokio::time::timeout(limit, outcome.wait_for(Option::is_some)).await.is_err() {
@@ -195,8 +210,8 @@ pub enum UpdateResult {
     RolledBack,
 }
 
-/// `data\update-state.json` in master's shape and key order, which the dashboard reads unchanged.
-/// An exe update replaces no parts, so `parts` and `folders` stay empty and `baseline` null.
+/// `data\update-state.json` in master's shape and key order, which the dashboard reads unchanged. `parts` and
+/// `folders` stay empty and `baseline` null: the parts a landing replaces are in `_update\landed`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateState {
@@ -341,8 +356,8 @@ struct Running<'a> {
 impl Drop for Running<'_> {
     fn drop(&mut self) {
         if !self.went_through {
-            self.gate.in_progress.store(false, Ordering::SeqCst);
-            *self.gate.current.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.gate.0.in_progress.store(false, Ordering::SeqCst);
+            *self.gate.0.current.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
 }
@@ -351,7 +366,7 @@ impl Drop for Running<'_> {
 /// call while one runs waits for it and returns its result. On `Ok` the caller exits 75.
 pub async fn land(deps: &LandingDeps) -> Result<(), String> {
     let joined = {
-        let mut current = deps.gate.current.lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = deps.gate.0.current.lock().unwrap_or_else(|e| e.into_inner());
         match current.as_ref() {
             Some(rx) => Err(rx.clone()),
             None => {
@@ -452,14 +467,14 @@ fn spawn_swap(fs: Arc<dyn Fs>, layout: Layout, parts: Vec<String>, swap: Arc<Swa
     })
 }
 
-/// For a landing dropped before it saw its swap end. A swap that went through leaves the record and `.old`
-/// for the next start to confirm or roll back, and this returns true. Otherwise it puts a cut-off exe back,
-/// removes the record, and returns false.
-fn undo_cut_off(layout: &Layout, swap: &SwapState, limit: Duration) -> bool {
+/// For a landing dropped before it saw its swap end. A swap that went through leaves the record and the `.old`
+/// files for the next start to confirm or roll back, and this returns true. A swap that failed has put the parts
+/// back itself; this puts a cut-off exe back, removes the record, and returns false.
+fn undo_cut_off(fs: &dyn Fs, layout: &Layout, swap: &SwapState, limit: Duration) -> bool {
     if swap.settle(limit) == SwapPhase::Swapped {
         return true;
     }
-    update_files::restore_cut_off_exe(&RealFs, layout);
+    update_files::restore_cut_off_exe(fs, layout);
     let _ = std::fs::remove_file(&layout.landed);
     false
 }
@@ -470,7 +485,7 @@ impl Drop for Landing<'_> {
             return;
         }
         // After the swap the next start confirms the update, so its progress stays `running` for that check.
-        if !(self.swapped || self.landed_written && undo_cut_off(&self.deps.layout, &self.swap, SWAP_SETTLE)) {
+        if !(self.swapped || self.landed_written && undo_cut_off(self.deps.fs.as_ref(), &self.deps.layout, &self.swap, SWAP_SETTLE)) {
             if let Some(p) = self.progress.as_mut() {
                 let step = p.state.step;
                 p.finish(step, UpdateResult::Failed, Some(RESTARTED.into()));
@@ -511,8 +526,13 @@ impl<'a> Landing<'a> {
         let Some(to) = deps.updater.staged_version() else {
             return Err(self.fail_before_stop("No update is staged.".into()));
         };
+        // A staged part that went missing would fail the swap with the stream already stopped; the failure makes
+        // the next check stage everything again.
+        let Some(parts) = staged_parts(&deps.layout, &to) else {
+            return Err(self.fail_before_stop("No update is staged.".into()));
+        };
         let from = deps.updater.status().current_version;
-        if deps.gate.closing.load(Ordering::SeqCst) {
+        if deps.gate.0.closing.load(Ordering::SeqCst) {
             return Err(self.fail_before_stop(CLOSED.into()));
         }
 
@@ -537,7 +557,7 @@ impl<'a> Landing<'a> {
         stop_supervisor(deps).await;
 
         self.step(UpdateStep::Swap);
-        let record = LandedRecord { from, to, on_air, held: self.held, rollback_failed: false, parts: Vec::new() };
+        let record = LandedRecord { from, to, on_air, held: self.held, rollback_failed: false, parts };
         if let Err(reason) = self.swap_in(&record).await {
             return Err(self.fail_at_swap(reason).await);
         }
@@ -586,14 +606,14 @@ impl<'a> Landing<'a> {
         result
     }
 
-    /// The record first, then the renames: Windows lets a running exe be renamed, not overwritten.
+    /// The record first, then the renames, the exe's last: Windows lets a running exe be renamed, not overwritten.
     /// When one fails the ones before it are undone and the record goes, so nothing is left to confirm.
     async fn swap_in(&mut self, record: &LandedRecord) -> Result<(), String> {
         let layout = &self.deps.layout;
         record.write(&layout.landed).map_err(|e| format!("_update\\landed could not be written ({e})."))?;
         self.landed_written = true;
         let (swap_layout, parts) = (layout.clone(), record.parts.clone());
-        let swapped = spawn_swap(Arc::new(RealFs), swap_layout, parts, self.swap.clone()).await;
+        let swapped = spawn_swap(self.deps.fs.clone(), swap_layout, parts, self.swap.clone()).await;
         let Err(reason) = swapped.unwrap_or_else(|e| Err(format!("The file swap stopped ({e})."))) else { return Ok(()) };
         if let Err(e) = std::fs::remove_file(&layout.landed) {
             tracing::error!(error = %e, "Could not remove _update\\landed after a landing that failed");
@@ -633,6 +653,13 @@ impl<'a> Landing<'a> {
         }
         reason
     }
+}
+
+/// The parts staged with `version`: those its `_update\staged.json` lists, when it names that version and each of
+/// them is in `_update\parts\`.
+fn staged_parts(layout: &Layout, version: &str) -> Option<Vec<String>> {
+    let staged = StagedRecord::read(&layout.staged_record).filter(|s| s.version == version)?;
+    staged.parts.iter().all(|rel| layout.staged_part(rel).is_file()).then_some(staged.parts)
 }
 
 /// Waits up to 10 s for a `launch` helper that is still running, then asks the supervisor to shut down and gives
@@ -701,7 +728,15 @@ pub fn settle_unfinished_update(layout: &Layout, clock: &dyn Clock, running_vers
 pub async fn confirm_or_roll_back(deps: &LandingDeps, record: LandedRecord, within: Duration) -> Confirmation {
     let running = deps.updater.status().current_version;
     if running != record.to {
-        // The landing stopped before its swap, so the old exe still runs and there is nothing to put back.
+        // The landing stopped before it swapped the exe, so the old exe runs. Parts it had swapped go back before
+        // the launcher can start a supervisor on them.
+        if !record.parts.is_empty() {
+            deps.launcher.suspend();
+            if let Err(reason) = put_back_cut_off_parts(deps, &record).await {
+                tracing::error!(%reason, "A file the cut-off update had replaced could not be put back");
+            }
+            deps.launcher.resume();
+        }
         tracing::warn!(to = %record.to, %running, "Dropping the record of a landing that did not swap");
         if let Err(e) = std::fs::remove_file(&deps.layout.landed) {
             tracing::error!(error = %e, "Could not remove _update\\landed");
@@ -795,7 +830,8 @@ async fn confirm(deps: &LandingDeps, record: &LandedRecord, progress: Option<Pro
     if let Err(e) = remove_if_there(&layout.landed) {
         tracing::warn!(path = %layout.landed.display(), error = %e, "Could not remove a file the update left");
     }
-    remove_old_exe(layout);
+    keep_manifest(layout, &record.to);
+    remove_old_files(deps, record);
     if let Err(e) = std::fs::remove_dir_all(&layout.update_dir) {
         if e.kind() != io::ErrorKind::NotFound {
             tracing::warn!(error = %e, "Could not remove _update");
@@ -811,46 +847,96 @@ async fn confirm(deps: &LandingDeps, record: &LandedRecord, progress: Option<Pro
     }
 }
 
-/// Removes streamloop.exe.old. When Windows refuses (the old app still runs from it), a task of its own tries
-/// again every 5 s for 2 minutes, then leaves it and logs a warning; the caller does not wait for that task.
-pub(crate) fn remove_old_exe(layout: &Layout) {
-    let path = layout.exe_old.clone();
-    let Err(e) = remove_if_there(&path) else { return };
-    tracing::info!(error = %e, "streamloop.exe.old is still in use; trying again every 5 s for 2 minutes");
+/// Saves the staged manifest as `data\manifest.json` through a temp file, so it is never half written. Without one
+/// (a landing staged by 3.2.x), or with another version's, the saved one stays.
+fn keep_manifest(layout: &Layout, version: &str) {
+    let bytes = match std::fs::read(&layout.staged_manifest) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => {
+            tracing::warn!(error = %e, "Could not read the manifest the update came with");
+            return;
+        }
+    };
+    if !serde_json::from_slice::<Manifest>(&bytes).is_ok_and(|m| m.version == version) {
+        tracing::warn!(%version, "The manifest in _update is not this version's; keeping the saved one");
+        return;
+    }
+    if let Err(e) = parts::save_manifest(layout, &bytes) {
+        tracing::warn!(error = %e, "Could not save the manifest the update came with");
+    }
+}
+
+/// Removes `streamloop.exe.old` and each replaced part's `.old`. One Windows still refuses (the old app, a read-back's
+/// ffmpeg) is tried again every 5 s for 2 minutes by a task the caller does not wait for, then left with a warning.
+fn remove_old_files(deps: &LandingDeps, record: &LandedRecord) {
+    let mut held = update_files::remove_old_files(deps.fs.as_ref(), &deps.layout, record);
+    if held.is_empty() {
+        return;
+    }
+    tracing::info!(files = ?held, "Files the update replaced are still in use; trying again every 5 s for 2 minutes");
+    let fs = deps.fs.clone();
     tokio::spawn(async move {
-        let until = Instant::now() + OLD_EXE_TRIES_FOR;
+        let until = Instant::now() + OLD_FILE_TRIES_FOR;
         loop {
-            tokio::time::sleep(OLD_EXE_RETRY).await;
-            match remove_if_there(&path) {
+            tokio::time::sleep(OLD_FILE_RETRY).await;
+            let last = Instant::now() >= until;
+            held.retain(|path| match remove_with(fs.as_ref(), path) {
                 Ok(()) => {
-                    tracing::info!("Removed streamloop.exe.old");
-                    return;
+                    tracing::info!(path = %path.display(), "Removed a file the update replaced");
+                    false
                 }
-                Err(e) if Instant::now() >= until => {
-                    tracing::warn!(path = %path.display(), error = %e, "Could not remove streamloop.exe.old; leaving it");
-                    return;
+                Err(e) => {
+                    if last {
+                        tracing::warn!(path = %path.display(), error = %e, "Could not remove a file the update replaced; leaving it");
+                    }
+                    true
                 }
-                Err(_) => {}
+            });
+            if held.is_empty() || last {
+                return;
             }
         }
     });
 }
 
-/// Removes streamloop.exe.old when streamloop.exe exists and _update\landed does not. With `landed` the update may
-/// still roll back to it, and without `streamloop.exe` START.bat renames it back. Blocking file work.
-pub(crate) fn remove_stale_old_exe(layout: &Layout) {
-    if !layout.exe.is_file() || layout.landed.exists() || !layout.exe_old.exists() {
+/// At every start: the stale `.old` files (see `remove_stale_old`) and the `.bad` files a rollback set aside, for the
+/// saved manifest's parts and the rolled-back update's, which may name a part new in it. Blocking file work.
+pub(crate) fn remove_stale_update_files(layout: &Layout) {
+    let saved: Vec<String> = parts::saved_manifest(layout).map(|m| m.parts.into_iter().map(|p| p.path).collect()).unwrap_or_default();
+    remove_stale_old(layout, &layout.exe);
+    for rel in &saved {
+        remove_stale_old(layout, &layout.part(rel));
+    }
+    let mut set_aside = saved;
+    for rel in LandedRecord::read(&layout.rolled_back).map(|r| r.parts).unwrap_or_default() {
+        if !set_aside.contains(&rel) {
+            set_aside.push(rel);
+        }
+    }
+    update_files::remove_bad_files(&RealFs, layout, &set_aside);
+}
+
+/// Removes `live`'s `.old` when `live` exists and `_update\landed` does not, so no later rollback puts it back. With
+/// `landed` the update may still roll back to it; without `live` it is the only copy.
+fn remove_stale_old(layout: &Layout, live: &Path) {
+    let old = Layout::old_of(live);
+    if !live.is_file() || layout.landed.exists() || !old.exists() {
         return;
     }
-    match remove_if_there(&layout.exe_old) {
-        Ok(()) => tracing::info!(path = %layout.exe_old.display(), "Removed the streamloop.exe.old of an earlier update"),
-        Err(err) => tracing::warn!(path = %layout.exe_old.display(), %err, "Could not remove the streamloop.exe.old of an earlier update"),
+    match remove_if_there(&old) {
+        Ok(()) => tracing::info!(path = %old.display(), "Removed a file an earlier update replaced"),
+        Err(err) => tracing::warn!(path = %old.display(), %err, "Could not remove a file an earlier update replaced"),
     }
 }
 
 /// A file that is not there counts as removed.
 fn remove_if_there(path: &Path) -> io::Result<()> {
-    match std::fs::remove_file(path) {
+    remove_with(&RealFs, path)
+}
+
+fn remove_with(fs: &dyn Fs, path: &Path) -> io::Result<()> {
+    match fs.remove(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
     }
@@ -860,7 +946,7 @@ async fn roll_back(deps: &LandingDeps, record: &LandedRecord, progress: Option<P
     let layout = &deps.layout;
     tracing::error!(to = %record.to, from = %record.from, %reason, "The update did not come up; rolling back");
     deps.launcher.suspend();
-    if let Err(e) = swap_back(layout, record).await {
+    if let Err(e) = swap_back(deps, record).await {
         keep_after_failed_rollback(deps, record, progress, &e).await;
         return Confirmation::Confirmed;
     }
@@ -900,9 +986,16 @@ async fn keep_after_failed_rollback(deps: &LandingDeps, record: &LandedRecord, p
     deps.timeline.flush().await;
 }
 
-async fn swap_back(layout: &Layout, record: &LandedRecord) -> Result<(), String> {
-    let (layout, record) = (layout.clone(), record.clone());
-    tokio::task::spawn_blocking(move || update_files::swap_back(&RealFs, &layout, &record)).await.unwrap_or_else(|e| Err(format!("The file swap stopped ({e}).")))
+async fn swap_back(deps: &LandingDeps, record: &LandedRecord) -> Result<(), String> {
+    let (fs, layout, record) = (deps.fs.clone(), deps.layout.clone(), record.clone());
+    tokio::task::spawn_blocking(move || update_files::swap_back(fs.as_ref(), &layout, &record)).await.unwrap_or_else(|e| Err(format!("The file swap stopped ({e}).")))
+}
+
+async fn put_back_cut_off_parts(deps: &LandingDeps, record: &LandedRecord) -> Result<(), String> {
+    let (fs, layout, parts) = (deps.fs.clone(), deps.layout.clone(), record.parts.clone());
+    tokio::task::spawn_blocking(move || update_files::put_back_cut_off_parts(fs.as_ref(), &layout, &parts))
+        .await
+        .unwrap_or_else(|e| Err(format!("The file swap stopped ({e}).")))
 }
 
 /// Moves `_update\landed` to `data\update-rolled-back`, which keeps the version from landing by itself again.
@@ -916,8 +1009,14 @@ async fn keep_rolled_back(layout: &Layout, record: &LandedRecord) {
             tracing::error!(error = %e, "Could not record the rollback");
         }
     }
-    // Empty once the staged exe and the record are gone.
-    let _ = std::fs::remove_dir(&layout.update_dir);
+    // Once the record has left, `_update\` holds only what the failed version was staged with.
+    if !layout.landed.exists() {
+        if let Err(e) = std::fs::remove_dir_all(&layout.update_dir) {
+            if e.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(error = %e, "Could not remove _update");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -959,7 +1058,7 @@ mod tests {
         go.send(()).unwrap();
         handle.await.unwrap().unwrap();
         // Act
-        let left_for_next_start = undo_cut_off(&layout, &swap, Duration::from_secs(10));
+        let left_for_next_start = undo_cut_off(&RealFs, &layout, &swap, Duration::from_secs(10));
         // Assert
         assert!(left_for_next_start);
         assert!(layout.landed.exists());
@@ -975,7 +1074,7 @@ mod tests {
             go.send(()).unwrap();
         });
         // Act: the drop waits for the outcome
-        let left_for_next_start = undo_cut_off(&layout, &swap, Duration::from_secs(10));
+        let left_for_next_start = undo_cut_off(&RealFs, &layout, &swap, Duration::from_secs(10));
         // Assert
         assert!(!left_for_next_start);
         assert!(!layout.landed.exists());
@@ -988,7 +1087,7 @@ mod tests {
         let (_dir, layout) = install_with(&["streamloop.exe", "_update/landed"]);
         let (go, swap, handle) = blocked_swap(&layout, true);
         // Act
-        let left_for_next_start = undo_cut_off(&layout, &swap, Duration::from_millis(50));
+        let left_for_next_start = undo_cut_off(&RealFs, &layout, &swap, Duration::from_millis(50));
         // Assert
         assert!(left_for_next_start);
         assert!(layout.landed.exists());
@@ -1015,7 +1114,7 @@ mod tests {
         let (_dir, layout) = install_with(&["streamloop.exe", "streamloop.exe.old"]);
 
         // Act
-        remove_stale_old_exe(&layout);
+        remove_stale_update_files(&layout);
 
         // Assert
         assert!(!layout.exe_old.exists());
@@ -1028,7 +1127,7 @@ mod tests {
         let (_dir, layout) = install_with(&["streamloop.exe", "streamloop.exe.old", "_update/landed"]);
 
         // Act
-        remove_stale_old_exe(&layout);
+        remove_stale_update_files(&layout);
 
         // Assert
         assert!(layout.exe_old.exists());
@@ -1041,7 +1140,7 @@ mod tests {
         let (_dir, layout) = install_with(&["streamloop.exe.old"]);
 
         // Act
-        remove_stale_old_exe(&layout);
+        remove_stale_update_files(&layout);
 
         // Assert
         assert!(layout.exe_old.exists());

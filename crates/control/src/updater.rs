@@ -447,7 +447,7 @@ impl Updater {
         st.stopped_before = stopped;
         let staged = self.inner.staged_locked(&st);
         drop(st);
-        should_land(&self.inner.policy, auto_check, staged.as_deref(), rolled_back.as_deref(), sup, stopped_to_land, off_air_for)
+        should_land(&self.inner.policy, auto_check, staged.as_deref(), rolled_back.as_deref(), sup, stopped_to_land, off_air_for, self.inner.under_start_bat)
     }
 
     /// Step 1 of a landing: the status reads `ready` until the process exits or the landing fails.
@@ -988,6 +988,8 @@ pub fn pick_release<'a>(releases: &'a [GithubRelease], current: &str) -> Option<
 
 /// With `autoUpdateCheck` on: stopped from the dashboard (`stopped`, as `Updater::observe` counts it), the encoder
 /// at the break, or no live encoder for `off_air_after`. A version that rolled back once waits for Update Now.
+/// Nothing lands under `START.bat`, whose rollback after a crash would put back the exe and leave new parts behind.
+#[allow(clippy::too_many_arguments)]
 pub fn should_land(
     policy: &BreakPolicy,
     auto: bool,
@@ -996,9 +998,10 @@ pub fn should_land(
     sup: Option<&SupervisorStatus>,
     stopped: bool,
     off_air_for: Duration,
+    under_start_bat: bool,
 ) -> bool {
     let Some(staged) = staged else { return false };
-    if !auto || rolled_back == Some(staged) {
+    if under_start_bat || !auto || rolled_back == Some(staged) {
         return false;
     }
     if stopped {

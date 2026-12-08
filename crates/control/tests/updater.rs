@@ -373,8 +373,8 @@ fn lands_at_171900_s_of_encoder_uptime_and_not_before() {
     // Arrange
     let policy = BreakPolicy::default();
     // Act
-    let before = should_land(&policy, true, Some(NEXT), None, Some(&live(171_899)), false, Duration::ZERO);
-    let at = should_land(&policy, true, Some(NEXT), None, Some(&live(171_900)), false, Duration::ZERO);
+    let before = should_land(&policy, true, Some(NEXT), None, Some(&live(171_899)), false, Duration::ZERO, false);
+    let at = should_land(&policy, true, Some(NEXT), None, Some(&live(171_900)), false, Duration::ZERO, false);
     // Assert
     assert!(!before);
     assert!(at);
@@ -385,7 +385,7 @@ fn lands_when_stopped_from_the_dashboard() {
     // Arrange
     let policy = BreakPolicy::default();
     // Act
-    let stopped = should_land(&policy, true, Some(NEXT), None, None, true, Duration::ZERO);
+    let stopped = should_land(&policy, true, Some(NEXT), None, None, true, Duration::ZERO, false);
     // Assert
     assert!(stopped);
 }
@@ -395,9 +395,9 @@ fn lands_after_300_s_with_no_live_encoder() {
     // Arrange
     let policy = BreakPolicy::default();
     // Act
-    let down_299 = should_land(&policy, true, Some(NEXT), None, None, false, Duration::from_secs(299));
-    let down_300 = should_land(&policy, true, Some(NEXT), None, None, false, Duration::from_secs(300));
-    let no_key_300 = should_land(&policy, true, Some(NEXT), None, Some(&no_encoder()), false, Duration::from_secs(300));
+    let down_299 = should_land(&policy, true, Some(NEXT), None, None, false, Duration::from_secs(299), false);
+    let down_300 = should_land(&policy, true, Some(NEXT), None, None, false, Duration::from_secs(300), false);
+    let no_key_300 = should_land(&policy, true, Some(NEXT), None, Some(&no_encoder()), false, Duration::from_secs(300), false);
     // Assert
     assert!(!down_299);
     assert!(down_300);
@@ -409,8 +409,8 @@ fn never_lands_by_itself_with_auto_check_off() {
     // Arrange
     let policy = BreakPolicy::default();
     // Act
-    let at_break = should_land(&policy, false, Some(NEXT), None, Some(&live(171_900)), false, Duration::ZERO);
-    let stopped = should_land(&policy, false, Some(NEXT), None, None, true, Duration::from_secs(3600));
+    let at_break = should_land(&policy, false, Some(NEXT), None, Some(&live(171_900)), false, Duration::ZERO, false);
+    let stopped = should_land(&policy, false, Some(NEXT), None, None, true, Duration::from_secs(3600), false);
     // Assert
     assert!(!at_break);
     assert!(!stopped);
@@ -421,8 +421,8 @@ fn does_not_land_a_rolled_back_version_by_itself() {
     // Arrange
     let policy = BreakPolicy::default();
     // Act
-    let same = should_land(&policy, true, Some(NEXT), Some(NEXT), None, true, Duration::from_secs(3600));
-    let newer = should_land(&policy, true, Some("3.1.2"), Some(NEXT), None, true, Duration::ZERO);
+    let same = should_land(&policy, true, Some(NEXT), Some(NEXT), None, true, Duration::from_secs(3600), false);
+    let newer = should_land(&policy, true, Some("3.1.2"), Some(NEXT), None, true, Duration::ZERO, false);
     // Assert
     assert!(!same);
     assert!(newer);
@@ -431,7 +431,21 @@ fn does_not_land_a_rolled_back_version_by_itself() {
 #[test]
 fn nothing_staged_never_lands() {
     let policy = BreakPolicy::default();
-    assert!(!should_land(&policy, true, None, None, None, true, Duration::from_secs(3600)));
+    assert!(!should_land(&policy, true, None, None, None, true, Duration::from_secs(3600), false));
+}
+
+#[test]
+fn nothing_lands_under_start_bat() {
+    // Arrange: a staged update and every moment that lands one otherwise
+    let policy = BreakPolicy::default();
+    // Act
+    let stopped = should_land(&policy, true, Some(NEXT), None, None, true, Duration::ZERO, true);
+    let at_break = should_land(&policy, true, Some(NEXT), None, Some(&live(171_900)), false, Duration::ZERO, true);
+    let off_air = should_land(&policy, true, Some(NEXT), None, None, false, Duration::from_secs(3600), true);
+    // Assert
+    assert!(!stopped);
+    assert!(!at_break);
+    assert!(!off_air);
 }
 
 #[test]
@@ -439,8 +453,8 @@ fn the_test_variable_moves_the_break() {
     // Arrange
     let policy = BreakPolicy::from_vars(|name| (name == "STREAMLOOP_TEST_BREAK_AT_S").then(|| "120".to_string()));
     // Act
-    let before = should_land(&policy, true, Some(NEXT), None, Some(&live(119)), false, Duration::ZERO);
-    let at = should_land(&policy, true, Some(NEXT), None, Some(&live(120)), false, Duration::ZERO);
+    let before = should_land(&policy, true, Some(NEXT), None, Some(&live(119)), false, Duration::ZERO, false);
+    let at = should_land(&policy, true, Some(NEXT), None, Some(&live(120)), false, Duration::ZERO, false);
     // Assert
     assert_eq!(policy.break_at_s, 120);
     assert!(!before);

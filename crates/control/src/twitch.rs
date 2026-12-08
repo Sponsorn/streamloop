@@ -16,6 +16,7 @@ use crate::clock::Clock;
 use crate::discord::Notifier;
 use crate::events::{Alert, AlertLevel, DiscordKind};
 use crate::http::{Http, HttpRequest};
+use crate::landing::LandingGate;
 use crate::readback::{encode_uri_component, form_encode, FfmpegGrab, FrameGrab, ReadbackHooks, ReadbackOptions, ReadbackStatus, TwitchReadback};
 use crate::runner::ProcessRunner;
 use crate::supervisor_client::SupervisorApi;
@@ -76,6 +77,8 @@ pub struct TwitchOptions {
     pub auth: Option<Arc<TwitchAuth>>,
     /// The broadcaster's user id in the stream key, when the key has Twitch's form.
     pub stream_key_user_id: Option<String>,
+    /// The landing's gate, which holds the read-back while an update lands.
+    pub landing: LandingGate,
 }
 
 /// The broadcaster's user id in a Twitch stream key, which reads `live_<user id>_<rest>`. `None` for any other form,
@@ -226,6 +229,7 @@ impl TwitchChecker {
                     gap: None,
                     threshold: None,
                     hls_url: test_hls_url,
+                    landing: opts.landing,
                 }));
             }
             inner

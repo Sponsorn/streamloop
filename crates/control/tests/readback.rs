@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use streamloop_common::api::{EncoderStatus, Hold, Playing, Recovery, SupervisorStatus};
 use streamloop_control::clock::TestClock;
 use streamloop_control::http::{FakeHttp, HttpError, HttpResponse};
+use streamloop_control::landing::LandingGate;
 use streamloop_control::readback::{
     grab_gray_region, is_ad_playlist, live_rendition, mean_abs_diff, timer_region, FfmpegGrab, FrameGrab, ReadbackHooks, ReadbackOptions,
     ReadbackState, Region, Rendition, TwitchReadback, DEFAULT_THRESHOLD,
@@ -163,11 +164,21 @@ struct Opts {
     live: Option<bool>,
     overlay: bool,
     hls_url: Option<String>,
+    landing: LandingGate,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { status: Some(live_status()), frames: Vec::new(), master: Some(MASTER.to_string()), media: Some(LIVE_MEDIA.to_string()), live: Some(true), overlay: true, hls_url: None }
+        Self {
+            status: Some(live_status()),
+            frames: Vec::new(),
+            master: Some(MASTER.to_string()),
+            media: Some(LIVE_MEDIA.to_string()),
+            live: Some(true),
+            overlay: true,
+            hls_url: None,
+            landing: LandingGate::default(),
+        }
     }
 }
 
@@ -189,6 +200,7 @@ fn setup(o: Opts) -> Setup {
         gap: Some(Duration::ZERO),
         threshold: None,
         hls_url: o.hls_url,
+        landing: o.landing,
     });
     Setup { rb, grab, hooks, http, media }
 }
@@ -604,6 +616,37 @@ async fn a_check_still_in_flight_when_stop_runs_does_nothing() {
     s.rb.check().await;
     // Assert
     assert_eq!(s.hooks.frozen(), 0);
+    *s.grab.on_grab.lock().unwrap() = None;
+}
+
+#[tokio::test]
+async fn the_read_back_starts_no_grab_while_a_landing_runs() {
+    // Arrange: one bad read, then an update begins landing
+    let landing = LandingGate::default();
+    let s = setup(Opts { frames: vec![still(), still(), still(), still()], landing: landing.clone(), ..Opts::default() });
+    s.rb.check().await;
+    landing.begin_landing();
+    // Act
+    s.rb.check().await;
+    // Assert
+    assert_eq!(s.grab.calls().len(), 2, "only the look before the landing grabbed");
+    assert_eq!((s.hooks.frozen(), s.hooks.unavailable()), (0, 0));
+}
+
+#[tokio::test]
+async fn a_landing_that_begins_between_the_two_grabs_stops_the_second() {
+    // Arrange: the landing begins while the first frame is grabbed
+    let landing = LandingGate::default();
+    let s = setup(Opts { frames: vec![still(), still()], landing: landing.clone(), ..Opts::default() });
+    let begins = landing.clone();
+    *s.grab.on_grab.lock().unwrap() = Some(Box::new(move || {
+        begins.begin_landing();
+    }));
+    // Act
+    s.rb.check().await;
+    // Assert
+    assert_eq!(s.grab.calls().len(), 1);
+    assert_eq!(s.hooks.unavailable(), 0, "a held look is no outage");
     *s.grab.on_grab.lock().unwrap() = None;
 }
 

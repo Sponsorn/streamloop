@@ -15,6 +15,7 @@ use streamloop_common::config::{is_first_run, Config};
 use streamloop_common::encoder::Encoder;
 use streamloop_common::manifest;
 use streamloop_common::paths::{install_root, Layout, Root};
+use streamloop_common::update_files::RealFs;
 use streamloop_common::version::VERSION;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -28,7 +29,7 @@ use crate::discord::{CurrentNotifier, DiscordNotifier, HeldBack, Notifier};
 use crate::events::{launcher_event, with_playlist_names, Alert, AlertGate, SupervisorEvent, SupervisorEvents};
 use crate::http::{Http, ReqwestHttp};
 use crate::landing::{self, Confirmation, KillTree, LandedRecord, LandingDeps, LandingGate, PidOnPort, CONFIRM_WITHIN, FINISH_BEFORE_EXIT};
-use crate::landing::remove_stale_old_exe;
+use crate::landing::remove_stale_update_files;
 use crate::launcher::{should_hold, Launcher, LauncherOptions, ProcessSpawner, Spawner, StartKind};
 use crate::logging;
 use crate::playlists::PlaylistCache;
@@ -296,6 +297,7 @@ struct TwitchParts {
     test_hls_url: Option<String>,
     /// The one sign-in every checker runs on.
     auth: Arc<TwitchAuth>,
+    landing: LandingGate,
 }
 
 impl TwitchParts {
@@ -308,6 +310,7 @@ impl TwitchParts {
             grab: None,
             auth: Some(self.auth.clone()),
             stream_key_user_id: stream_key_user_id_in(c),
+            landing: self.landing.clone(),
         };
         Arc::new(TwitchChecker::new(c, self.client.clone(), self.notifier.clone(), self.http.clone(), self.clock.clone(), opts))
     }
@@ -563,8 +566,8 @@ pub struct App {
 }
 
 impl App {
-    /// Loads the config, binds the port, removes a stale `streamloop.exe.old`, starts the confirmation of a landed
-    /// update and everything else that runs. `Err` is the exit code when it could not start.
+    /// Loads the config, binds the port, removes the `.old` and `.bad` files earlier updates left, starts the
+    /// confirmation of a landed update and everything else that runs. `Err` is the exit code when it could not start.
     pub async fn start(w: Wiring) -> Result<App, i32> {
         let Wiring {
             root,
@@ -598,8 +601,8 @@ impl App {
         tracing::info!(port, "Server listening");
 
         let stale = layout.clone();
-        if let Err(err) = tokio::task::spawn_blocking(move || remove_stale_old_exe(&stale)).await {
-            tracing::error!(%err, "Removing the stale streamloop.exe.old stopped");
+        if let Err(err) = tokio::task::spawn_blocking(move || remove_stale_update_files(&stale)).await {
+            tracing::error!(%err, "Removing what earlier updates left stopped");
         }
         let landed = landed_record(&layout);
 
@@ -620,7 +623,9 @@ impl App {
         let uptime_ms: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(move || started_at.elapsed().as_millis() as u64);
         let shared = Arc::new(RwLock::new(config.clone()));
         let timeline = Arc::new(EventLog::new(EventStore::new(&layout.app_logs, clock.clone())));
-        let playlists = Arc::new(PlaylistCache::new(runner.clone(), layout.ytdlp.clone(), config.ytdl_cookies_from_browser.clone(), clock.clone()));
+        // One gate for the landing, the read-back and the playlist fetches.
+        let gate = LandingGate::default();
+        let playlists = Arc::new(PlaylistCache::new(runner.clone(), layout.ytdlp.clone(), config.ytdl_cookies_from_browser.clone(), clock.clone(), gate.clone()));
 
         let discord_parts = DiscordParts { uptime_ms: uptime_ms.clone(), http: http.clone(), clock: clock.clone(), held: HeldBack::default() };
         let notifier = CurrentNotifier::new(discord_parts.build(&config));
@@ -697,7 +702,8 @@ impl App {
                 let config = shared.clone();
                 Arc::new(move || is_first_run(&read(&config)))
             },
-            gate: LandingGate::default(),
+            fs: Arc::new(RealFs),
+            gate: gate.clone(),
         });
 
         let add_event: AddEvent = {
@@ -739,6 +745,7 @@ impl App {
             restart_clock: RestartClock::new(),
             test_hls_url: vars.test_hls_url.clone(),
             auth: twitch_auth.clone(),
+            landing: gate,
         };
         let twitch = twitch_parts.build(&config);
         let confirming = Arc::new(AtomicBool::new(landed.is_some()));

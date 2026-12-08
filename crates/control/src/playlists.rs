@@ -10,6 +10,7 @@ use streamloop_common::playlist::{parse_playlist, PRINT_TEMPLATE};
 use tokio::sync::watch;
 
 use crate::clock::Clock;
+use crate::landing::LandingGate;
 use crate::runner::{RunSpec, Runner};
 use crate::ytdlp_update::run_ytdlp;
 
@@ -17,6 +18,7 @@ const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 /// A failed fetch is not retried for 5 min, so the dashboard cannot hammer YouTube outside the supervisor's gate.
 const FAILURE_TTL: Duration = Duration::from_secs(5 * 60);
 const YTDLP_TIMEOUT: Duration = Duration::from_secs(120);
+const LANDING: &str = "An update is running. Try again when it is done.";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PlaylistVideo {
@@ -83,12 +85,14 @@ pub struct PlaylistCache {
     ytdlp: PathBuf,
     cookies: String,
     clock: Arc<dyn Clock>,
+    /// A landing swaps `yt-dlp\deno.exe`, which yt-dlp runs, so no fetch starts while one runs.
+    landing: LandingGate,
     state: Mutex<State>,
 }
 
 impl PlaylistCache {
-    pub fn new(runner: Arc<dyn Runner>, ytdlp: PathBuf, cookies: String, clock: Arc<dyn Clock>) -> Self {
-        Self { runner, ytdlp, cookies, clock, state: Mutex::new(State::default()) }
+    pub fn new(runner: Arc<dyn Runner>, ytdlp: PathBuf, cookies: String, clock: Arc<dyn Clock>, landing: LandingGate) -> Self {
+        Self { runner, ytdlp, cookies, clock, landing, state: Mutex::new(State::default()) }
     }
 
     pub async fn fetch(&self, id: &str) -> Result<PlaylistMetadata, String> {
@@ -108,6 +112,8 @@ impl PlaylistCache {
             }
             match st.in_flight.get(id) {
                 Some(rx) => Err(rx.clone()),
+                // Not remembered as a failure, so the first fetch after a landing that failed runs at once.
+                None if self.landing.landing_in_progress() => return Err(LANDING.to_string()),
                 None => {
                     let (tx, rx) = watch::channel(None);
                     st.in_flight.insert(id.to_string(), rx);
@@ -191,7 +197,7 @@ mod tests {
 
     fn cache_with(runner: &Arc<FakeRunner>, cookies: &str) -> (PlaylistCache, Arc<TestClock>) {
         let clock = Arc::new(TestClock::new(UNIX_EPOCH + Duration::from_secs(1_000_000)));
-        let cache = PlaylistCache::new(runner.clone(), PathBuf::from("/tmp/yt-dlp"), cookies.into(), clock.clone());
+        let cache = PlaylistCache::new(runner.clone(), PathBuf::from("/tmp/yt-dlp"), cookies.into(), clock.clone(), LandingGate::default());
         (cache, clock)
     }
 
@@ -258,7 +264,7 @@ mod tests {
         let runner = Arc::new(FakeRunner::new());
         runner.push(Ok(RunOutput::ok("abc123\tVideo One\t120\n")));
         let clock = Arc::new(TestClock::new(UNIX_EPOCH + Duration::from_secs(1_000_000)));
-        let cache = PlaylistCache::new(runner.clone(), dir.path().join("yt-dlp.exe"), String::new(), clock);
+        let cache = PlaylistCache::new(runner.clone(), dir.path().join("yt-dlp.exe"), String::new(), clock, LandingGate::default());
         // Act
         cache.fetch("PLx").await.unwrap();
         // Assert
@@ -273,7 +279,7 @@ mod tests {
         let runner = Arc::new(FakeRunner::new());
         runner.push(Ok(RunOutput::ok("abc123\tVideo One\t120\n")));
         let clock = Arc::new(TestClock::new(UNIX_EPOCH + Duration::from_secs(1_000_000)));
-        let cache = PlaylistCache::new(runner.clone(), dir.path().join("yt-dlp.exe"), String::new(), clock);
+        let cache = PlaylistCache::new(runner.clone(), dir.path().join("yt-dlp.exe"), String::new(), clock, LandingGate::default());
         // Act
         cache.fetch("PLx").await.unwrap();
         // Assert
@@ -388,12 +394,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fetch_during_a_landing_runs_nothing_and_is_not_remembered_as_a_failure() {
+        // Arrange
+        let runner = Arc::new(FakeRunner::new());
+        let clock = Arc::new(TestClock::new(UNIX_EPOCH));
+        let landing = LandingGate::default();
+        landing.begin_landing();
+        let cache = PlaylistCache::new(runner.clone(), PathBuf::from("/tmp/yt-dlp"), String::new(), clock, landing);
+        // Act
+        let refused = cache.fetch("PL1").await;
+        // Assert
+        assert_eq!(refused, Err(LANDING.to_string()));
+        assert!(runner.calls().is_empty());
+        assert!(cache.state.lock().unwrap().failures.is_empty());
+    }
+
+    #[tokio::test]
     async fn concurrent_fetches_of_one_id_share_a_single_run() {
         // Arrange
         let runner = Arc::new(FakeRunner::new());
         runner.push(Ok(RunOutput::ok("a\tOne\t10\n")));
         let clock = Arc::new(TestClock::new(UNIX_EPOCH));
-        let cache = PlaylistCache::new(Arc::new(SlowRunner(runner.clone())), PathBuf::from("/tmp/yt-dlp"), String::new(), clock);
+        let cache = PlaylistCache::new(Arc::new(SlowRunner(runner.clone())), PathBuf::from("/tmp/yt-dlp"), String::new(), clock, LandingGate::default());
         // Act
         let (a, b) = tokio::join!(cache.fetch("PL1"), cache.fetch("PL1"));
         // Assert

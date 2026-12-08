@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use streamloop_common::api::{ControlCmd, EncoderStatus, ReloadRequest, SupervisorStatus};
 use streamloop_common::paths::Layout;
+use streamloop_common::update_files::{Fs, RealFs};
 use streamloop_control::clock::TestClock;
 use streamloop_control::discord::{EmbedField, Level, Notifier};
 use streamloop_control::events::Alert;
@@ -22,6 +23,7 @@ use streamloop_control::supervisor_client::{ControlResult, ReloadResult, Supervi
 use streamloop_control::timeline::{EventLog, EventStore};
 use streamloop_control::updater::{BreakPolicy, UpdateStatus, Updater, UpdaterOptions, GITHUB_RELEASES_URL};
 use support::captured_logs;
+use support::release::PartSpec;
 use tokio::time::Instant;
 
 const OLD: &str = "3.1.0";
@@ -317,6 +319,7 @@ fn rig(version: &str, exe_bytes: &[u8], runner: Arc<FakeRunner>, hold_for_start:
         }),
         pid_on_port: Arc::new(move |port| (port == 4417 && port_sup.answering()).then_some(PID)),
         first_run: Arc::new(|| false),
+        fs: Arc::new(RealFs),
         gate: LandingGate::default(),
     };
     Rig { deps, sup, spawns, kills, posts, http, runner, clock, layout, _dir: dir }
@@ -326,14 +329,89 @@ const GH: &str = "https://github.com/Sponsorn/streamloop/releases/download";
 
 /// GitHub offers `version`, whose exe is `bytes`. A later offer replaces an earlier one.
 fn offer(http: &SlowHttp, version: &str, bytes: &[u8]) {
+    offer_with(http, version, bytes, &[]);
+}
+
+/// `offer` with `parts` in the manifest, each served at its URL.
+fn offer_with(http: &SlowHttp, version: &str, bytes: &[u8], parts: &[PartSpec]) {
     let names = [format!("streamloop-v{version}.exe"), format!("streamloop-v{version}.json"), format!("streamloop-v{version}.json.sig")];
     let assets: Vec<Value> = names.iter().map(|n| json!({ "name": n, "browser_download_url": format!("{GH}/v{version}/{n}") })).collect();
     let list = json!([{ "tag_name": format!("v{version}"), "draft": false, "prerelease": true, "assets": assets }]).to_string();
     http.inner.respond(GITHUB_RELEASES_URL, 200, &list);
     http.inner.respond(&format!("{GH}/v{version}/streamloop-v{version}.exe"), 200, std::str::from_utf8(bytes).unwrap());
-    let manifest = support::release::manifest_bytes(version, bytes, GH, &[]);
+    let manifest = support::release::manifest_bytes(version, bytes, GH, parts);
     http.inner.respond(&format!("{GH}/v{version}/streamloop-v{version}.json"), 200, std::str::from_utf8(&manifest).unwrap());
     http.inner.respond(&format!("{GH}/v{version}/streamloop-v{version}.json.sig"), 200, &support::release::sign(&manifest));
+    for part in parts {
+        let body = part.bytes.clone();
+        http.inner.route(&part.url(GH, version), move |_| Ok(HttpResponse::new(200, body.clone())));
+    }
+}
+
+/// The two parts every part landing here replaces, by path.
+const PARTS: [&str; 2] = ["ffmpeg/ffmpeg.exe", "yt-dlp/deno.exe"];
+
+fn old_part(rel: &str) -> Vec<u8> {
+    format!("the running {rel}").into_bytes()
+}
+
+fn new_part(rel: &str) -> Vec<u8> {
+    format!("the new {rel}").into_bytes()
+}
+
+fn new_parts() -> Vec<PartSpec> {
+    PARTS.iter().map(|rel| PartSpec::new(rel, &new_part(rel))).collect()
+}
+
+fn part_names() -> Vec<String> {
+    PARTS.iter().map(|rel| rel.to_string()).collect()
+}
+
+/// Writes `bytes` at `path`, with its folder.
+fn put(path: &Path, bytes: &[u8]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// The old control process: OLD on air with the running parts, and NEW staged in `_update\` with new ones.
+async fn part_landing_rig() -> Rig {
+    let runner = Arc::new(FakeRunner::new());
+    runner.push(Ok(RunOutput::ok(&format!("{NEW}\r\n"))));
+    let r = rig(OLD, OLD_EXE, runner, false);
+    for rel in PARTS {
+        put(&r.layout.part(rel), &old_part(rel));
+    }
+    offer_with(&r.http, NEW, NEW_EXE, &new_parts());
+    r.deps.updater.check().await;
+    r.deps.updater.wait_for_stage().await;
+    assert_eq!(r.deps.updater.staged_version().as_deref(), Some(NEW), "the exe and the parts were staged");
+    r.sup.answer(Some(status(OLD, true)));
+    r.deps.launcher.start();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r
+}
+
+/// The real disk, except that one rename, counted from 1, is refused as a held file would be.
+struct FailingFs {
+    fail_at: usize,
+    renames: AtomicUsize,
+}
+
+impl Fs for FailingFs {
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        if self.renames.fetch_add(1, Ordering::SeqCst) + 1 == self.fail_at {
+            return Err(std::io::Error::from_raw_os_error(5));
+        }
+        RealFs.rename(from, to)
+    }
+
+    fn exists(&self, p: &Path) -> bool {
+        RealFs.exists(p)
+    }
+
+    fn remove(&self, p: &Path) -> std::io::Result<()> {
+        RealFs.remove(p)
+    }
 }
 
 /// The old control process: OLD on air, the launcher watching, and NEW staged in `_update\`.
@@ -390,6 +468,10 @@ fn record(on_air: bool, held: bool) -> LandedRecord {
     LandedRecord { from: OLD.into(), to: NEW.into(), on_air, held, rollback_failed: false, parts: Vec::new() }
 }
 
+fn part_record(on_air: bool, held: bool) -> LandedRecord {
+    LandedRecord { parts: part_names(), ..record(on_air, held) }
+}
+
 /// The new control process right after a landing: NEW in place, OLD kept as `.old`, the record in `_update\`.
 fn confirming_rig(record: LandedRecord, hold_for_start: bool) -> Rig {
     let r = rig(NEW, NEW_EXE, Arc::new(FakeRunner::new()), hold_for_start);
@@ -399,6 +481,22 @@ fn confirming_rig(record: LandedRecord, hold_for_start: bool) -> Rig {
     std::fs::create_dir_all(&r.layout.data).unwrap();
     std::fs::write(&r.layout.update_state, STATE_AT_START).unwrap();
     r
+}
+
+/// `confirming_rig` after a landing that also swapped `PARTS`: each new part in place, its old one as `.old`, and
+/// the verified manifest in `_update\`.
+fn confirming_parts_rig(record: LandedRecord) -> Rig {
+    let r = confirming_rig(record, false);
+    for rel in PARTS {
+        put(&r.layout.part(rel), &new_part(rel));
+        put(&Layout::old_of(&r.layout.part(rel)), &old_part(rel));
+    }
+    std::fs::write(&r.layout.staged_manifest, staged_manifest()).unwrap();
+    r
+}
+
+fn staged_manifest() -> Vec<u8> {
+    support::release::manifest_bytes(NEW, NEW_EXE, GH, &new_parts())
 }
 
 fn check_failing(line: &str) -> RunOutput {
@@ -562,6 +660,70 @@ async fn a_failed_second_rename_restores_the_old_exe() {
     let spawns = r.spawns.all();
     assert_eq!(spawns.len(), 1);
     assert_eq!(spawns[0].2.as_slice(), OLD_EXE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_swaps_the_staged_parts_and_records_them() {
+    // Arrange
+    let r = part_landing_rig().await;
+    // Act
+    let result = land(&r.deps).await;
+    // Assert
+    assert_eq!(result, Ok(()));
+    for rel in PARTS {
+        let live = r.layout.part(rel);
+        assert_eq!(r.read(&live), new_part(rel), "{rel}");
+        assert_eq!(r.read(&Layout::old_of(&live)), old_part(rel), "{rel}");
+        assert!(!r.layout.staged_part(rel).exists(), "{rel}");
+    }
+    assert_eq!(r.read(&r.layout.exe), NEW_EXE);
+    assert_eq!(r.read(&r.layout.exe_old), OLD_EXE);
+    assert_eq!(LandedRecord::read(&r.layout.landed), Some(part_record(true, false)));
+    let spawns = r.spawns.all();
+    assert_eq!((spawns.len(), spawns[0].2.as_slice()), (1, NEW_EXE));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_part_rename_relaunches_the_old_supervisor() {
+    // Arrange: the second rename, the new ffmpeg into place, is refused
+    let mut r = part_landing_rig().await;
+    r.deps.fs = Arc::new(FailingFs { fail_at: 2, renames: AtomicUsize::new(0) });
+    // Act
+    let result = land(&r.deps).await;
+    r.settle().await;
+    // Assert: the update did not land, and the old files are where they were
+    let reason = result.unwrap_err();
+    assert!(reason.starts_with(&format!("The new {} could not be moved into place", Path::new("ffmpeg").join("ffmpeg.exe").display())), "{reason}");
+    for rel in PARTS {
+        let live = r.layout.part(rel);
+        assert_eq!(r.read(&live), old_part(rel), "{rel}");
+        assert!(!Layout::old_of(&live).exists(), "{rel}");
+        assert_eq!(r.read(&r.layout.staged_part(rel)), new_part(rel), "{rel}");
+    }
+    assert_eq!(r.read(&r.layout.exe), OLD_EXE);
+    assert!(!r.layout.exe_old.exists());
+    assert!(!r.layout.landed.exists());
+    assert_eq!(r.deps.updater.status().status, UpdateStatus::Error);
+    let failure = format!("The update to 3.1.1 failed at replacing files: {}. Still on 3.1.0.", reason.trim_end_matches('.'));
+    assert!(r.timeline().contains(&failure), "{:?}", r.timeline());
+    let spawns = r.spawns.all();
+    assert_eq!((spawns.len(), spawns[0].2.as_slice()), (1, OLD_EXE));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_with_a_staged_part_missing_leaves_the_stream_alone() {
+    // Arrange: a staged part went missing after the staging
+    let r = part_landing_rig().await;
+    std::fs::remove_file(r.layout.staged_part(PARTS[1])).unwrap();
+    // Act
+    let result = land(&r.deps).await;
+    // Assert
+    assert_eq!(result, Err("No update is staged.".to_string()));
+    assert_eq!(r.sup.shutdowns.load(Ordering::SeqCst), 0);
+    assert_eq!(r.read(&r.layout.exe), OLD_EXE);
+    assert_eq!(r.read(&r.layout.part(PARTS[0])), old_part(PARTS[0]));
+    assert!(!r.layout.landed.exists());
+    assert!(!r.deps.landing_in_progress());
 }
 
 #[cfg(windows)]
@@ -981,6 +1143,99 @@ async fn confirm_does_not_wait_for_the_old_exe() {
     assert!(r.timeline().contains(&UPDATED.to_string()));
     let s = r.update_state();
     assert_eq!((s["step"].as_str(), s["result"].as_str()), (Some("done"), Some("ok")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_confirmation_removes_the_old_parts_and_saves_the_manifest() {
+    // Arrange
+    let r = confirming_parts_rig(part_record(true, false));
+    r.sup.answer(Some(status(NEW, true)));
+    // Act
+    let outcome = confirm_or_roll_back(&r.deps, part_record(true, false), CONFIRM_WITHIN).await;
+    // Assert
+    assert_eq!(outcome, Confirmation::Confirmed);
+    for rel in PARTS {
+        let live = r.layout.part(rel);
+        assert_eq!(r.read(&live), new_part(rel), "{rel}");
+        assert!(!Layout::old_of(&live).exists(), "{rel}");
+    }
+    assert!(!r.layout.exe_old.exists());
+    assert_eq!(r.read(&r.layout.saved_manifest), staged_manifest());
+    assert!(!r.layout.update_dir.exists());
+    assert!(r.timeline().contains(&UPDATED.to_string()));
+}
+
+#[cfg(windows)]
+#[tokio::test(start_paused = true)]
+async fn confirm_removes_a_held_old_part_once_it_is_let_go() {
+    // Arrange: a read-back's ffmpeg from before the landing runs from ffmpeg.exe.old for 7 s more
+    captured_logs();
+    let r = confirming_parts_rig(part_record(true, false));
+    r.sup.answer(Some(status(NEW, true)));
+    let old_ffmpeg = Layout::old_of(&r.layout.part(PARTS[0]));
+    let held = hold(&old_ffmpeg);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        drop(held);
+    });
+    // Act
+    let outcome = confirm_or_roll_back(&r.deps, part_record(true, false), CONFIRM_WITHIN).await;
+    let at_confirm = old_ffmpeg.exists();
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    // Assert
+    assert_eq!(outcome, Confirmation::Confirmed);
+    assert!(at_confirm, "refused while held");
+    assert!(!old_ffmpeg.exists(), "removed by the try at 10 s");
+    assert!(!Layout::old_of(&r.layout.part(PARTS[1])).exists());
+    assert!(!warned_about(&old_ffmpeg), "no warning");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rollback_puts_the_old_parts_back() {
+    // Arrange: the new supervisor never answers
+    let r = confirming_parts_rig(part_record(true, false));
+    // Act
+    let outcome = confirm_or_roll_back(&r.deps, part_record(true, false), CONFIRM_WITHIN).await;
+    // Assert
+    assert_eq!(outcome, Confirmation::RolledBack);
+    for rel in PARTS {
+        let live = r.layout.part(rel);
+        assert_eq!(r.read(&live), old_part(rel), "{rel}");
+        assert_eq!(r.read(&Layout::bad_of(&live)), new_part(rel), "{rel}");
+        assert!(!Layout::old_of(&live).exists(), "{rel}");
+    }
+    assert_eq!(r.read(&r.layout.exe), OLD_EXE);
+    assert_eq!(r.read(&r.layout.exe_bad), NEW_EXE);
+    assert_eq!(r.rolled_back(), Some(part_record(true, false)));
+    assert!(!r.layout.saved_manifest.exists(), "the old version's manifest stays the saved one");
+    assert!(!r.layout.update_dir.exists(), "nothing of the failed version is left staged");
+    assert!(r.posts.all().contains(&format!("critical: {WENT_BACK}")));
+    let spawns = r.spawns.all();
+    assert_eq!((spawns.len(), spawns[0].2.as_slice()), (1, OLD_EXE));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_cut_off_mid_swap_gets_its_parts_back_at_the_next_start() {
+    // Arrange: the old control process died with ffmpeg swapped and deno between its two renames, before the exe,
+    // and was started again
+    let r = rig(OLD, OLD_EXE, Arc::new(FakeRunner::new()), false);
+    let (ffmpeg, deno) = (r.layout.part(PARTS[0]), r.layout.part(PARTS[1]));
+    put(&ffmpeg, &new_part(PARTS[0]));
+    put(&Layout::old_of(&ffmpeg), &old_part(PARTS[0]));
+    put(&Layout::old_of(&deno), &old_part(PARTS[1]));
+    put(&r.layout.staged_part(PARTS[1]), &new_part(PARTS[1]));
+    put(&r.layout.staged_exe, NEW_EXE);
+    std::fs::write(&r.layout.landed, serde_json::to_string(&part_record(true, false)).unwrap()).unwrap();
+    // Act
+    let outcome = confirm_or_roll_back(&r.deps, part_record(true, false), CONFIRM_WITHIN).await;
+    // Assert
+    assert_eq!(outcome, Confirmation::Confirmed);
+    assert_eq!(r.read(&ffmpeg), old_part(PARTS[0]));
+    assert_eq!(r.read(&Layout::bad_of(&ffmpeg)), new_part(PARTS[0]));
+    assert_eq!(r.read(&deno), old_part(PARTS[1]));
+    assert!(!Layout::old_of(&ffmpeg).exists() && !Layout::old_of(&deno).exists());
+    assert_eq!(r.read(&r.layout.exe), OLD_EXE);
+    assert!(!r.layout.landed.exists());
 }
 
 #[tokio::test(start_paused = true)]

@@ -22,6 +22,7 @@ use streamloop_control::clock::{Clock, SystemClock};
 use streamloop_control::discord::{EmbedField, Level, Notifier};
 use streamloop_control::events::Alert;
 use streamloop_control::http::{FakeHttp, HttpError, HttpResponse};
+use streamloop_control::landing::LandingGate;
 use streamloop_control::playlists::PlaylistCache;
 use streamloop_control::readback::ReadbackStatus;
 use streamloop_control::runner::FakeRunner;
@@ -278,7 +279,7 @@ impl Rig {
             client: self.sup.clone(),
             launcher: self.launcher.clone(),
             timeline: self.timeline.clone(),
-            playlists: Arc::new(PlaylistCache::new(self.ytdlp.clone(), PathBuf::from("yt-dlp.exe"), String::new(), clock)),
+            playlists: Arc::new(PlaylistCache::new(self.ytdlp.clone(), PathBuf::from("yt-dlp.exe"), String::new(), clock, LandingGate::default())),
             updates: self.updates.clone(),
             notifier: Arc::new(move || notifier.clone()),
             twitch: Arc::new(|| TwitchStatus {

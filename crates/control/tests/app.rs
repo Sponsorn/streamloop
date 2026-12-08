@@ -25,6 +25,7 @@ use streamloop_control::supervisor_client::fake::{Call, FakeSupervisor};
 use streamloop_control::supervisor_client::{ReloadResult, SupervisorApi};
 use streamloop_control::twitch_auth_store::{self as store, AuthFile, StoredSignIn};
 use support::captured_logs;
+use support::release::PartSpec;
 use tempfile::TempDir;
 use tokio::sync::{mpsc, Semaphore};
 
@@ -605,6 +606,97 @@ async fn node_and_pot_are_left_alone_at_start() {
         assert!(rig.root.join(rel).exists(), "{rel} stays");
     }
     drop(app);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bad_files_from_a_rollback_are_removed_at_the_next_start() {
+    // Arrange: a rollback set aside the new exe, two parts the saved manifest names, and a part that was new in the
+    // version that rolled back, so only its record names it
+    let rig = Rig::new("PLrealplaylist001");
+    let parts = [PartSpec::new("ffmpeg/ffmpeg.exe", b"ffmpeg"), PartSpec::new("yt-dlp/deno.exe", b"deno")];
+    rig.write("data/manifest.json", &support::release::manifest_bytes(VERSION, b"exe", "https://github.com/Sponsorn/streamloop/releases/download", &parts));
+    let record = json!({ "from": VERSION, "to": NEW_VERSION, "onAir": true, "held": false, "parts": ["ffmpeg/ffmpeg.exe", "supervisor/added.exe"] });
+    rig.write("data/update-rolled-back", record.to_string().as_bytes());
+    let bad = ["streamloop.exe.bad", "ffmpeg/ffmpeg.exe.bad", "yt-dlp/deno.exe.bad", "supervisor/added.exe.bad"];
+    let kept = ["streamloop.exe", "ffmpeg/ffmpeg.exe", "yt-dlp/deno.exe", "supervisor/slate.mp4.bad"];
+    for rel in bad.iter().chain(&kept) {
+        rig.write(rel, b"x");
+    }
+    // Act
+    let app = rig.start().await;
+    // Assert
+    for rel in bad {
+        assert!(!rig.root.join(rel).exists(), "{rel} goes");
+    }
+    for rel in kept {
+        assert!(rig.root.join(rel).exists(), "{rel} stays");
+    }
+    drop(app);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_old_part_is_removed_at_start_and_one_without_its_file_stays() {
+    // Arrange: a confirmed update whose ffmpeg.exe.old outlived the confirmation's tries, and a deno.exe.old whose
+    // deno.exe is gone
+    let rig = Rig::new("PLrealplaylist001");
+    let parts = [PartSpec::new("ffmpeg/ffmpeg.exe", b"ffmpeg"), PartSpec::new("yt-dlp/deno.exe", b"deno")];
+    rig.write("data/manifest.json", &support::release::manifest_bytes(VERSION, b"exe", "https://github.com/Sponsorn/streamloop/releases/download", &parts));
+    for rel in ["streamloop.exe", "ffmpeg/ffmpeg.exe", "ffmpeg/ffmpeg.exe.old", "yt-dlp/deno.exe.old"] {
+        rig.write(rel, b"x");
+    }
+    // Act
+    let app = rig.start().await;
+    // Assert
+    assert!(!rig.root.join("ffmpeg/ffmpeg.exe.old").exists());
+    assert!(rig.root.join("ffmpeg/ffmpeg.exe").exists());
+    assert!(rig.root.join("yt-dlp/deno.exe.old").exists(), "the only deno left");
+    drop(app);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_parts_stay_at_a_start_that_confirms_an_update() {
+    // Arrange: a part landing that the new supervisor has not confirmed yet
+    let rig = Rig::new("PLrealplaylist001");
+    rig.sup.set_status(None);
+    let parts = [PartSpec::new("ffmpeg/ffmpeg.exe", b"ffmpeg")];
+    rig.write("data/manifest.json", &support::release::manifest_bytes("3.0.9", b"exe", "https://github.com/Sponsorn/streamloop/releases/download", &parts));
+    let record = json!({ "from": "3.0.9", "to": VERSION, "onAir": true, "held": false, "parts": ["ffmpeg/ffmpeg.exe"] });
+    rig.write("_update/landed", record.to_string().as_bytes());
+    for rel in ["streamloop.exe", "streamloop.exe.old", "ffmpeg/ffmpeg.exe", "ffmpeg/ffmpeg.exe.old"] {
+        rig.write(rel, b"x");
+    }
+    // Act
+    let app = rig.start().await;
+    // Assert
+    assert!(rig.root.join("ffmpeg/ffmpeg.exe.old").exists(), "a rollback may still need it");
+    assert!(rig.layout().landed.exists());
+    drop(app);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_playlist_fetch_starts_while_a_landing_runs() {
+    // Arrange: Update Now with the new exe staged, held where it waits for the new supervisor's launch
+    let mut rig = Rig::new("PLrealplaylist001");
+    rig.offer_new_version();
+    rig.runner.push(Ok(RunOutput::ok(&format!("{NEW_VERSION}\r\n"))));
+    rig.launchable();
+    let gate = rig.hold_launches();
+    let app = rig.start().await;
+    rig.post("/api/update/check", json!({})).await;
+    rig.wait_until("the exe is staged", || rig.layout().staged_exe.exists()).await;
+    rig.sup.set_status(None);
+    let applied = rig.post("/api/update/apply", json!({})).await;
+    rig.wait_until("the new exe is launched", || rig.spawns() > 0).await;
+    // Act
+    let videos = reqwest::get(rig.url("/api/playlist/videos")).await.unwrap();
+    let videos_status = videos.status();
+    // Assert
+    assert_eq!(applied.status(), 200);
+    assert_eq!(videos_status, reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    let fetches = rig.runner.calls().into_iter().filter(|c| c.args.iter().any(|a| a == "--flat-playlist")).count();
+    assert_eq!(fetches, 0, "yt-dlp ran during the landing");
+    gate.add_permits(1);
+    assert_eq!(exit_code(app).await, 75);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

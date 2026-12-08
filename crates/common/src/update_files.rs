@@ -197,6 +197,26 @@ pub fn swap_back(fs: &dyn Fs, layout: &Layout, record: &LandedRecord) -> Result<
     Ok(())
 }
 
+/// For a landing cut off before it swapped the exe: puts back each part it had swapped. A moved-in part (staged file
+/// gone, `.old` there) goes to `.bad` and its `.old` back; a part new in the release stays. Every part is tried.
+pub fn put_back_cut_off_parts(fs: &dyn Fs, layout: &Layout, parts: &[String]) -> Result<(), String> {
+    let shown = |p: &Path| p.strip_prefix(&layout.root).unwrap_or(p).display().to_string();
+    let rename = |from: &Path, to: &Path| fs.rename(from, to).map_err(|e| format!("{} could not be renamed to {} ({e}).", shown(from), shown(to)));
+    let mut failed = Vec::new();
+    for rel in parts.iter().rev() {
+        let (live, staged) = (layout.part(rel), layout.staged_part(rel));
+        let old = Layout::old_of(&live);
+        let moved_in = !fs.exists(&staged) && fs.exists(&live) && fs.exists(&old);
+        let put_back = if moved_in { rename(&live, &Layout::bad_of(&live)) } else { Ok(()) };
+        // A rename onto a live file would replace it, so the old one goes back only where nothing is.
+        let put_back = put_back.and_then(|()| if !fs.exists(&live) && fs.exists(&old) { rename(&old, &live) } else { Ok(()) });
+        if let Err(reason) = put_back {
+            failed.push(reason);
+        }
+    }
+    if failed.is_empty() { Ok(()) } else { Err(failed.join(" ")) }
+}
+
 /// A file that is not there counts as removed.
 fn removed(fs: &dyn Fs, p: &Path) -> bool {
     match fs.remove(p) {
@@ -514,6 +534,82 @@ mod tests {
         assert!(!fs.exists(&l.exe_bad));
         assert!(!fs.exists(&bad_part));
         assert!(fs.exists(&l.exe));
+    }
+
+    /// The files a landing of `PARTS` leaves when it is cut off after `renames` of its renames, the exe's not reached.
+    fn cut_off_after(renames: usize) -> (Layout, FakeFs) {
+        let l = layout();
+        let fs = FakeFs::new(&staged_install(&l), None);
+        let journal: Vec<(PathBuf, PathBuf)> = PARTS.iter().flat_map(|rel| [(l.part(rel), Layout::old_of(&l.part(rel))), (l.staged_part(rel), l.part(rel))]).collect();
+        for (from, to) in &journal[..renames] {
+            fs.rename(from, to).unwrap();
+        }
+        (l, fs)
+    }
+
+    #[test]
+    fn put_back_cut_off_parts_restores_every_part_whatever_rename_the_landing_stopped_at() {
+        for renames in 0..=4 {
+            // Arrange
+            let (l, fs) = cut_off_after(renames);
+            // Act
+            let result = put_back_cut_off_parts(&fs, &l, &parts());
+            // Assert
+            assert_eq!(result, Ok(()), "after {renames} renames");
+            for rel in PARTS {
+                assert_eq!(fs.content(&l.part(rel)).as_deref(), Some("old part"), "{rel} after {renames} renames");
+                assert!(!fs.exists(&Layout::old_of(&l.part(rel))), "{rel} after {renames} renames");
+            }
+            let moved_in = (renames / 2).min(PARTS.len());
+            for (i, rel) in PARTS.iter().enumerate() {
+                let bad = fs.content(&Layout::bad_of(&l.part(rel)));
+                assert_eq!(bad.as_deref(), (i < moved_in).then_some("new part"), "{rel} after {renames} renames");
+            }
+        }
+    }
+
+    #[test]
+    fn put_back_cut_off_parts_leaves_a_part_that_had_no_old_file() {
+        // Arrange: a part new in the release, moved in, then the landing was cut off
+        let l = layout();
+        let fs = FakeFs::new(&[(l.exe.clone(), "old exe"), (l.staged_exe.clone(), "new exe"), (l.part(PARTS[0]), "new part")], None);
+        // Act
+        let result = put_back_cut_off_parts(&fs, &l, &[PARTS[0].to_string()]);
+        // Assert
+        assert_eq!(result, Ok(()));
+        assert_eq!(fs.content(&l.part(PARTS[0])).as_deref(), Some("new part"));
+        assert!(fs.renames().is_empty());
+    }
+
+    #[test]
+    fn put_back_cut_off_parts_leaves_parts_a_rollback_already_put_back() {
+        // Arrange: landed and rolled back, with the record left behind
+        let l = layout();
+        let fs = FakeFs::new(&staged_install(&l), None);
+        swap_in(&fs, &l, &parts()).unwrap();
+        swap_back(&fs, &l, &record()).unwrap();
+        let before = fs.names();
+        // Act
+        let result = put_back_cut_off_parts(&fs, &l, &parts());
+        // Assert
+        assert_eq!(result, Ok(()));
+        assert_eq!(fs.names(), before);
+        for rel in PARTS {
+            assert_eq!(fs.content(&l.part(rel)).as_deref(), Some("old part"));
+        }
+    }
+
+    #[test]
+    fn put_back_cut_off_parts_goes_on_past_a_part_it_cannot_move_and_names_it() {
+        // Arrange: both parts swapped; the first rename of the put-back, deno to `.bad`, is refused
+        let (l, landed) = cut_off_after(4);
+        let fs = landed.copy_failing_at(1);
+        // Act
+        let reason = put_back_cut_off_parts(&fs, &l, &parts()).unwrap_err();
+        // Assert
+        assert!(reason.starts_with("yt-dlp\\deno.exe could not be renamed to yt-dlp\\deno.exe.bad ("), "{reason}");
+        assert_eq!(fs.content(&l.part(PARTS[0])).as_deref(), Some("old part"));
+        assert_eq!(fs.content(&l.part(PARTS[1])).as_deref(), Some("new part"));
     }
 
     #[test]

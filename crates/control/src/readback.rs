@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 use crate::api::{stream_state, StreamState};
 use crate::clock::Clock;
 use crate::http::{Http, HttpRequest};
+use crate::landing::LandingGate;
 use crate::launcher::LauncherState;
 use crate::runner::{RunSpec, Runner};
 use crate::supervisor_client::SupervisorApi;
@@ -306,6 +307,8 @@ pub struct ReadbackOptions {
     pub threshold: Option<f64>,
     /// Test runs only (`STREAMLOOP_TEST_HLS_URL`): read this 1080p HLS instead of asking Twitch for the channel's.
     pub hls_url: Option<String>,
+    /// A landing swaps `ffmpeg\ffmpeg.exe`, so no grab starts while one runs.
+    pub landing: LandingGate,
 }
 
 struct State {
@@ -403,7 +406,20 @@ impl TwitchReadback {
         self.state.lock().unwrap().bad_reads = 0;
     }
 
+    /// True while an update lands, which may be renaming `ffmpeg\ffmpeg.exe`: the look ends without a grab and
+    /// counts as no read, as on the slate.
+    fn held_by_landing(&self) -> bool {
+        let held = self.opts.landing.landing_in_progress();
+        if held {
+            self.reset_bad_reads();
+        }
+        held
+    }
+
     async fn read(&self) {
+        if self.held_by_landing() {
+            return;
+        }
         let sup = self.opts.client.status().await;
         // Slate, holds, recoveries and missing keys show no clock, or no stream at all.
         if !on_air(&sup) || sup.as_ref().and_then(|s| s.playing.as_ref()).and_then(|p| p.source.as_deref()) == Some("slate") {
@@ -426,9 +442,16 @@ impl TwitchReadback {
         // Without a duration the overlay shows the title alone, which never moves.
         let duration = sup.as_ref().and_then(|s| s.playing.as_ref()).and_then(|p| p.duration).flatten().unwrap_or(0.0);
         let region = (self.opts.overlay && duration > 0.0).then(|| timer_region(rendition.width, rendition.height));
+        // Twitch's playlists can take a while, and so can the gap: a landing may have begun since the look began.
+        if self.held_by_landing() {
+            return;
+        }
         let a = self.opts.grab.grab(&rendition.url, region).await;
         if a.is_some() {
             tokio::time::sleep(self.opts.gap.unwrap_or(DEFAULT_GAP)).await;
+        }
+        if self.held_by_landing() {
+            return;
         }
         let b = match &a {
             Some(_) => self.opts.grab.grab(&rendition.url, region).await,
