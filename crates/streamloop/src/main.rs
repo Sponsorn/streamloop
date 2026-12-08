@@ -1,12 +1,16 @@
 //! One exe. The first argument names the mode (`dispatch::pick`): `supervisor`, `launch`, `protect` and
-//! `check` run the supervisor crate, `control` the control process, `ui` the app. Without a mode word it is
-//! the control process under START.bat and the app otherwise.
+//! `check` run the supervisor crate, `control` the control process, `ui` the app, `keeper` the keeper that
+//! restarts the control process. Without a mode word it is the control process under START.bat and the app
+//! otherwise.
 //!
 //! A Windows GUI program, so a double-click opens no console; the console modes attach to their parent's.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod detach;
 mod dispatch;
+mod keeper;
+#[cfg_attr(not(test), expect(dead_code, reason = "only a keeper started with --adopt opens a process by PID, and keeper_main refuses --adopt"))]
+mod process_watch;
 mod ui_mode;
 
 use dispatch::Mode;
@@ -28,6 +32,7 @@ fn main() {
         Mode::Check => streamloop_supervisor::check_main(rest),
         Mode::Ui => ui_mode::ui_main(rest),
         Mode::Detach => detach::detach_main(rest),
+        Mode::Keeper => keeper::keeper_main(rest),
         Mode::Version => {
             println!("{VERSION}");
             0

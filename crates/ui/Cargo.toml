@@ -20,9 +20,6 @@ url = "2"
 streamloop-common = { path = "../common" }
 async-channel = "2"
 anyhow = "1"
-sha2 = "0.11.1"
-# Only the process list, for the command lines of running cmd.exe.
-sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 
 [target.'cfg(windows)'.dependencies]
 # The single-instance mutex and show event, the foreground right for the first app, the tray's icon images

@@ -6,6 +6,7 @@ pub enum Mode {
     Control,
     Ui,
     Detach,
+    Keeper,
     Supervisor,
     Launch,
     Check,
@@ -30,6 +31,7 @@ pub fn pick(args: &[String], start_set: bool) -> (Mode, Vec<String>) {
         Some("control") => Mode::Control,
         Some("ui") => Mode::Ui,
         Some("detach") => Mode::Detach,
+        Some("keeper") => Mode::Keeper,
         Some("supervisor") => Mode::Supervisor,
         Some("launch") => Mode::Launch,
         Some("check") => Mode::Check,
@@ -114,6 +116,7 @@ mod tests {
             ("control", Mode::Control),
             ("ui", Mode::Ui),
             ("detach", Mode::Detach),
+            ("keeper", Mode::Keeper),
             ("supervisor", Mode::Supervisor),
             ("launch", Mode::Launch),
             ("check", Mode::Check),
@@ -152,11 +155,28 @@ mod tests {
             (Mode::ReleaseKey, true),
             (Mode::Ui, false),
             (Mode::Detach, false),
+            (Mode::Keeper, false),
             (Mode::Launch, false),
             (Mode::Supervisor, false),
         ] {
             // Act + Assert
             assert_eq!(mode.attaches_to_console(), attaches, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn the_keeper_mode_never_attaches_to_a_console() {
+        // Arrange: the keeper's word, with START.bat's variable set or not
+        let keeper = args(&["keeper", "--root", "D"]);
+
+        // Act
+        let picked = [pick(&keeper, true), pick(&keeper, false)];
+
+        // Assert
+        for (mode, rest) in picked {
+            assert_eq!(mode, Mode::Keeper);
+            assert_eq!(rest, args(&["--root", "D"]));
+            assert!(!mode.attaches_to_console());
         }
     }
 }

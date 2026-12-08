@@ -209,3 +209,14 @@ fn detach_with_bad_arguments_says_the_usage() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("streamloop.exe detach"));
     assert_eq!(out.status.code(), Some(64));
 }
+
+#[test]
+fn streamloop_exe_keeper_with_a_bad_argument_exits_64() {
+    // Act
+    let out = exe().args(["keeper", "--bogus"]).output().unwrap();
+
+    // Assert
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("streamloop.exe keeper"), "{stderr}");
+    assert_eq!(out.status.code(), Some(64));
+}

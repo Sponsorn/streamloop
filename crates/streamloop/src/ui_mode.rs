@@ -76,7 +76,7 @@ pub fn ui_main(args: Vec<String>) -> i32 {
 }
 
 /// `dir` from the current folder, with no trailing separator, so `C:\SL\` and `C:\SL` name one install.
-fn full_path(dir: PathBuf) -> PathBuf {
+pub(crate) fn full_path(dir: PathBuf) -> PathBuf {
     std::path::absolute(&dir).unwrap_or(dir).components().collect()
 }
 

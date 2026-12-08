@@ -7103,6 +7103,8 @@ dependencies = [
  "streamloop-control",
  "streamloop-supervisor",
  "streamloop-ui",
+ "tempfile",
+ "windows-sys 0.59.0",
  "winresource",
 ]
 
@@ -7115,6 +7117,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "sysinfo",
  "tempfile",
  "windows-sys 0.59.0",
 ]
@@ -7165,9 +7168,7 @@ dependencies = [
  "indexmap",
  "serde",
  "serde_json",
- "sha2 0.11.1",
  "streamloop-common",
- "sysinfo",
  "tray-icon",
  "ureq",
  "url",

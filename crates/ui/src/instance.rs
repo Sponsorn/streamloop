@@ -6,25 +6,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sha2::{Digest, Sha256};
-
 /// How often a claim that may wait tries the mutex again.
 const RETRY_EVERY: Duration = Duration::from_millis(100);
 
-/// Local\StreamLoop-app-H and Local\StreamLoop-show-H, H the first 16 hex digits of SHA-256 of the root's
-/// full path, lowercased; "nil" for H without a root.
+/// Local\StreamLoop-app-H and Local\StreamLoop-show-H, as `streamloop_common::instance::names` hashes the root.
 pub fn instance_names(root: Option<&Path>) -> (String, String) {
-    let h = match root {
-        Some(root) => {
-            let digest = Sha256::digest(root.to_string_lossy().to_lowercase().as_bytes());
-            digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
-        }
-        None => "nil".to_string(),
-    };
-    (
-        format!(r"Local\StreamLoop-app-{h}"),
-        format!(r"Local\StreamLoop-show-{h}"),
-    )
+    let names = streamloop_common::instance::names(root);
+    (names.app, names.show)
 }
 
 /// This app's hold on its install. The lock goes when it is dropped or the process ends.

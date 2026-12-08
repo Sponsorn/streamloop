@@ -10,6 +10,10 @@ streamloop-control = { path = "../control" }
 streamloop-supervisor = { path = "../../supervisor" }
 streamloop-ui = { path = "../ui" }
 
+[target.'cfg(windows)'.dependencies]
+# The keeper's watch of a control process it did not start, by PID.
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
 [features]
 # Broken builds for install-session.mjs's rollback runs, never in a release: supervisor mode, or
 # control mode, exits 1 at start.
@@ -18,6 +22,7 @@ test-control-fails = []
 
 [dev-dependencies]
 serde_json = "1"
+tempfile = "3.27.0"
 
 [build-dependencies]
 # The exe's icon and version resource. Its default feature only reads `package.metadata.winresource`.
