@@ -4,6 +4,7 @@ pub mod console;
 pub mod encoder;
 pub mod events;
 pub mod local_only;
+pub mod manifest;
 pub mod paths;
 pub mod playlist;
 pub mod procs;
