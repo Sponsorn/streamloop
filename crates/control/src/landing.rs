@@ -5,7 +5,7 @@
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -371,7 +371,7 @@ pub async fn land(deps: &LandingDeps) -> Result<(), String> {
         }
     };
     let mut running = Running { gate: &deps.gate, went_through: false };
-    let mut landing = Landing { deps, progress: None, held: false, suspended: false, landed_written: false, swapped: false, swap_in_flight: Arc::new(AtomicBool::new(false)), ended: false };
+    let mut landing = Landing { deps, progress: None, held: false, suspended: false, landed_written: false, swapped: false, swap: SwapState::new(), ended: false };
     let result = landing.run().await;
     landing.ended = true;
     running.went_through = result.is_ok();
@@ -387,37 +387,81 @@ struct Landing<'a> {
     suspended: bool,
     landed_written: bool,
     swapped: bool,
-    /// True while the blocking swap runs, which keeps going after this landing is dropped.
-    swap_in_flight: Arc<AtomicBool>,
+    /// What the blocking swap did, which it keeps doing after this landing is dropped.
+    swap: Arc<SwapState>,
     ended: bool,
 }
 
-/// Clears the flag when the blocking swap ends, however it ends.
-struct ClearOnDrop(Arc<AtomicBool>);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwapPhase {
+    Idle,
+    InFlight,
+    Swapped,
+    Failed,
+}
 
-impl Drop for ClearOnDrop {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+/// The swap's own outcome, set by its blocking thread before it returns, so a dropped landing acts on what
+/// happened and not on what its future got to see.
+struct SwapState {
+    phase: Mutex<SwapPhase>,
+    changed: Condvar,
+}
+
+impl SwapState {
+    fn new() -> Arc<Self> {
+        Arc::new(SwapState { phase: Mutex::new(SwapPhase::Idle), changed: Condvar::new() })
+    }
+
+    fn set(&self, phase: SwapPhase) {
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = phase;
+        self.changed.notify_all();
+    }
+
+    /// The outcome once a running swap ends. After `limit` it counts as swapped: the renames retry for a few
+    /// seconds at most, so a swap still running is left for the next start to confirm or roll back.
+    fn settle(&self, limit: Duration) -> SwapPhase {
+        let phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        let (phase, waited) = self.changed.wait_timeout_while(phase, limit, |p| *p == SwapPhase::InFlight).unwrap_or_else(|e| e.into_inner());
+        if waited.timed_out() { SwapPhase::Swapped } else { *phase }
     }
 }
 
-/// Runs the swap on a blocking thread, with `in_flight` set from before it starts until it ends.
-fn spawn_swap(fs: Arc<dyn Fs>, layout: Layout, parts: Vec<String>, in_flight: Arc<AtomicBool>) -> tokio::task::JoinHandle<Result<(), String>> {
-    in_flight.store(true, Ordering::SeqCst);
+/// Marks the swap failed when its thread ends without an outcome, a panic included.
+struct EndSwap(Arc<SwapState>);
+
+impl Drop for EndSwap {
+    fn drop(&mut self) {
+        let in_flight = *self.0.phase.lock().unwrap_or_else(|e| e.into_inner()) == SwapPhase::InFlight;
+        if in_flight {
+            self.0.set(SwapPhase::Failed);
+        }
+    }
+}
+
+/// How long a dropped landing waits for its swap to end.
+const SWAP_SETTLE: Duration = Duration::from_secs(10);
+
+/// Runs the swap on a blocking thread, `InFlight` from before it starts and `Swapped` or `Failed` before it returns.
+fn spawn_swap(fs: Arc<dyn Fs>, layout: Layout, parts: Vec<String>, swap: Arc<SwapState>) -> tokio::task::JoinHandle<Result<(), String>> {
+    swap.set(SwapPhase::InFlight);
     tokio::task::spawn_blocking(move || {
-        let _clear = ClearOnDrop(in_flight);
-        update_files::swap_in(fs.as_ref(), &layout, &parts)
+        let _end = EndSwap(swap.clone());
+        let result = update_files::swap_in(fs.as_ref(), &layout, &parts);
+        swap.set(if result.is_ok() { SwapPhase::Swapped } else { SwapPhase::Failed });
+        result
     })
 }
 
-/// For a landing dropped before its swap: puts a cut-off exe back and removes the record. While the swap
-/// still runs it does neither, so the next start confirms or rolls back whatever the swap leaves.
-fn undo_unswapped(layout: &Layout, swap_in_flight: &AtomicBool) {
-    if swap_in_flight.load(Ordering::SeqCst) {
-        return;
+/// For a landing dropped before it saw its swap end. A swap that went through leaves the record and `.old`
+/// for the next start to confirm or roll back, and this returns true. Otherwise it puts a cut-off exe back,
+/// removes the record, and returns false.
+fn undo_cut_off(layout: &Layout, swap: &SwapState, limit: Duration) -> bool {
+    if swap.settle(limit) == SwapPhase::Swapped {
+        return true;
     }
     update_files::restore_cut_off_exe(&RealFs, layout);
     let _ = std::fs::remove_file(&layout.landed);
+    false
 }
 
 impl Drop for Landing<'_> {
@@ -426,10 +470,7 @@ impl Drop for Landing<'_> {
             return;
         }
         // After the swap the next start confirms the update, so its progress stays `running` for that check.
-        if !self.swapped && !self.swap_in_flight.load(Ordering::SeqCst) {
-            if self.landed_written {
-                undo_unswapped(&self.deps.layout, &self.swap_in_flight);
-            }
+        if !(self.swapped || self.landed_written && undo_cut_off(&self.deps.layout, &self.swap, SWAP_SETTLE)) {
             if let Some(p) = self.progress.as_mut() {
                 let step = p.state.step;
                 p.finish(step, UpdateResult::Failed, Some(RESTARTED.into()));
@@ -552,7 +593,7 @@ impl<'a> Landing<'a> {
         record.write(&layout.landed).map_err(|e| format!("_update\\landed could not be written ({e})."))?;
         self.landed_written = true;
         let (swap_layout, parts) = (layout.clone(), record.parts.clone());
-        let swapped = spawn_swap(Arc::new(RealFs), swap_layout, parts, self.swap_in_flight.clone()).await;
+        let swapped = spawn_swap(Arc::new(RealFs), swap_layout, parts, self.swap.clone()).await;
         let Err(reason) = swapped.unwrap_or_else(|e| Err(format!("The file swap stopped ({e})."))) else { return Ok(()) };
         if let Err(e) = std::fs::remove_file(&layout.landed) {
             tracing::error!(error = %e, "Could not remove _update\\landed after a landing that failed");
@@ -884,13 +925,13 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
-    /// Blocks every rename until the test sends a go-ahead.
-    struct BlockedFs(Mutex<mpsc::Receiver<()>>);
+    /// Blocks every rename until the test sends a go-ahead, then answers `ok`.
+    struct BlockedFs(Mutex<mpsc::Receiver<()>>, bool);
 
     impl Fs for BlockedFs {
         fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
             self.0.lock().unwrap().recv().unwrap();
-            Ok(())
+            if self.1 { Ok(()) } else { Err(io::Error::from_raw_os_error(5)) }
         }
 
         fn exists(&self, _: &Path) -> bool {
@@ -902,26 +943,58 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_landing_dropped_while_the_swap_runs_leaves_the_record_for_the_next_start() {
-        // Arrange: a swap blocked inside its first rename, and the record on disk
-        let (_dir, layout) = install_with(&["_update/landed"]);
+    fn blocked_swap(layout: &Layout, ok: bool) -> (mpsc::Sender<()>, Arc<SwapState>, tokio::task::JoinHandle<Result<(), String>>) {
         let (go, wait) = mpsc::channel();
-        let in_flight = Arc::new(AtomicBool::new(false));
-        let swap = spawn_swap(Arc::new(BlockedFs(Mutex::new(wait))), layout.clone(), Vec::new(), in_flight.clone());
-        // Act: the landing is dropped now
-        undo_unswapped(&layout, &in_flight);
+        let swap = SwapState::new();
+        let handle = spawn_swap(Arc::new(BlockedFs(Mutex::new(wait), ok)), layout.clone(), Vec::new(), swap.clone());
+        (go, swap, handle)
+    }
+
+    #[tokio::test]
+    async fn a_swap_that_completed_before_the_drop_leaves_the_record_for_the_next_start() {
+        // Arrange: the swap is done, but the landing never saw it end
+        let (_dir, layout) = install_with(&["streamloop.exe", "_update/landed"]);
+        let (go, swap, handle) = blocked_swap(&layout, true);
+        go.send(()).unwrap();
+        go.send(()).unwrap();
+        handle.await.unwrap().unwrap();
+        // Act
+        let left_for_next_start = undo_cut_off(&layout, &swap, Duration::from_secs(10));
         // Assert
-        assert!(in_flight.load(Ordering::SeqCst));
+        assert!(left_for_next_start);
         assert!(layout.landed.exists());
-        // Act: the swap ends, and a later drop may clean up
-        go.send(()).unwrap();
-        go.send(()).unwrap();
-        swap.await.unwrap().unwrap();
-        undo_unswapped(&layout, &in_flight);
+    }
+
+    #[tokio::test]
+    async fn a_swap_that_fails_while_the_drop_waits_removes_the_record_and_keeps_the_old_exe() {
+        // Arrange: the swap is blocked in its first rename, which the disk then refuses
+        let (_dir, layout) = install_with(&["streamloop.exe", "_update/landed"]);
+        let (go, swap, _handle) = blocked_swap(&layout, false);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            go.send(()).unwrap();
+        });
+        // Act: the drop waits for the outcome
+        let left_for_next_start = undo_cut_off(&layout, &swap, Duration::from_secs(10));
         // Assert
-        assert!(!in_flight.load(Ordering::SeqCst));
+        assert!(!left_for_next_start);
         assert!(!layout.landed.exists());
+        assert!(layout.exe.exists());
+    }
+
+    #[tokio::test]
+    async fn a_swap_still_running_after_the_wait_is_left_for_the_next_start() {
+        // Arrange: a swap blocked for good
+        let (_dir, layout) = install_with(&["streamloop.exe", "_update/landed"]);
+        let (go, swap, handle) = blocked_swap(&layout, true);
+        // Act
+        let left_for_next_start = undo_cut_off(&layout, &swap, Duration::from_millis(50));
+        // Assert
+        assert!(left_for_next_start);
+        assert!(layout.landed.exists());
+        go.send(()).unwrap();
+        go.send(()).unwrap();
+        handle.await.unwrap().unwrap();
     }
 
     /// An install in a temp folder holding `files`, each a path below the root with `/` between its parts.
