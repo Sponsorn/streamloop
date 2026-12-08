@@ -442,6 +442,11 @@ impl Launcher {
         self.inner.state.lock().unwrap().repairing = true;
     }
 
+    /// Whether `hold_for_repair` is on: no landing begins meanwhile, since a new supervisor could not start.
+    pub fn is_repairing(&self) -> bool {
+        self.inner.state.lock().unwrap().repairing
+    }
+
     /// Ends `hold_for_repair`. A Start that came meanwhile launches now; a landing's suspend stays as it is.
     pub fn end_repair_hold(&self) {
         self.inner.state.lock().unwrap().repairing = false;
@@ -568,7 +573,7 @@ impl Inner {
                 }
                 let paused = st.last_version_restart.is_some_and(|at| since(t, at) < VERSION_RESTART_PAUSE);
                 match &self.own_version {
-                    Some(own) if !st.stopped_by_user && !st.suspended && !st.quitting && !paused && status.version.as_ref() != Some(own) => {
+                    Some(own) if !st.stopped_by_user && !st.suspended && !st.quitting && !st.repairing && !paused && status.version.as_ref() != Some(own) => {
                         Next::ReplaceVersion(status.version)
                     }
                     _ => Next::Done,
@@ -609,7 +614,7 @@ impl Inner {
             let mut st = self.state.lock().unwrap();
             // Whether or not it went, the next try waits out the pause.
             st.last_version_restart = Some(now);
-            if !shut || st.stopped_by_user || st.suspended || st.quitting {
+            if !shut || st.stopped_by_user || st.suspended || st.quitting || st.repairing {
                 return;
             }
             st.draining = true;

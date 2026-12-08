@@ -88,6 +88,20 @@ pub fn status_line(status: &Status) -> StreamLine {
     stream_line(Some(&status.stream), youtube_note(youtube).as_deref())
 }
 
+/// The wizard's go-live line: the stream's word and reason, or the repair's line while a missing file is being
+/// downloaded, which is what the stream waits for.
+pub fn wizard_line(status: &Status) -> String {
+    let line = if status.repair.is_some() {
+        status_line(status)
+    } else {
+        stream_line(Some(&status.stream), None)
+    };
+    match line.reason.as_deref().filter(|r| !r.is_empty()) {
+        Some(reason) => format!("{}: {reason}", line.word),
+        None => line.word.to_string(),
+    }
+}
+
 /// Why YouTube is off limits, from the supervisor's /status youtube part; None when it is not.
 /// The next try is in local time, HH:MM.
 pub fn youtube_note(youtube: Option<&Youtube>) -> Option<String> {
@@ -604,6 +618,20 @@ mod tests {
 
     mod stream_line_tests {
         use super::*;
+
+        #[test]
+        fn the_wizards_line_shows_the_repair_progress_and_its_error() {
+            let mut status = Status { stream: stream("starting", Some("The stream is starting.")), ..Status::default() };
+            let plain = wizard_line(&status);
+            status.repair = Some(Repair { received_mb: 1, total_mb: 9, error: None });
+            let downloading = wizard_line(&status);
+            status.repair = Some(Repair { received_mb: 1, total_mb: 9, error: Some("Check the internet connection.".into()) });
+            let failed = wizard_line(&status);
+
+            assert_eq!(plain, "Starting: The stream is starting.");
+            assert_eq!(downloading, "Starting: Downloading what StreamLoop needs... 1 of 9 MB.");
+            assert_eq!(failed, "Off air: Check the internet connection.");
+        }
 
         #[test]
         fn the_stream_line_shows_the_repair_progress_and_its_error() {

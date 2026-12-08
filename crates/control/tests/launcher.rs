@@ -1153,6 +1153,19 @@ async fn leaves_another_version_alone_while_suspended() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn leaves_another_version_alone_while_repair_holds_the_launcher() {
+    // Arrange: nothing could relaunch the supervisor if it were shut down now
+    let r = versioned(Some("3.0.9"));
+    r.launcher.hold_for_repair();
+    // Act
+    r.launcher.start();
+    r.advance(20_000).await;
+    r.launcher.stop();
+    // Assert
+    assert_eq!(r.shutdowns(), 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn never_restarts_a_freshly_launched_supervisor_of_the_same_version() {
     // Arrange: a supervisor between its port bind and its first status answers `starting`
     let r = rig(Setup { own_version: Some(OWN), ..Setup::default() });

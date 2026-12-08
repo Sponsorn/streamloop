@@ -706,6 +706,36 @@ async fn an_install_missing_a_part_it_cannot_download_launches_nothing_and_says_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_update_lands_while_repair_holds_the_launcher() {
+    // Arrange: a stopped stream would land the staged exe within seconds, but a part is missing and cannot be
+    // downloaded
+    let mut rig = Rig::new("PLrealplaylist001");
+    rig.patch_config(json!({ "autoUpdateCheck": true }));
+    rig.offer_new_version();
+    rig.runner.push(Ok(RunOutput::ok(&format!("{NEW_VERSION}\r\n"))));
+    rig.launchable();
+    std::fs::remove_file(rig.layout().part("supervisor/slate.mp4")).unwrap();
+    let app = rig.start().await;
+    rig.post("/api/update/check", json!({})).await;
+    rig.wait_until("the exe is staged", || rig.layout().staged_exe.exists()).await;
+
+    // Act
+    rig.post("/api/stream/stop", json!({})).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let planned = rig.get("/api/update/status").await;
+    let staged_after_the_planned_time = rig.layout().staged_exe.exists();
+    rig.post("/api/update/apply", json!({})).await;
+    let update = rig.get("/api/update/status").await;
+
+    // Assert
+    assert!(!rig.landed_anything(), "neither the planned landing nor Update Now began");
+    assert_eq!(planned["error"], Value::Null, "the planned landing did not even try");
+    assert!(staged_after_the_planned_time, "the staged update waits");
+    assert_eq!(update["error"], "StreamLoop is still downloading a file it needs. Try the update again when that is done.");
+    drop(app);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_playlist_fetch_starts_while_a_landing_runs() {
     // Arrange: Update Now with the new exe staged, held where it waits for the new supervisor's launch
     let mut rig = Rig::new("PLrealplaylist001");

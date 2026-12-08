@@ -8,10 +8,14 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use streamloop_common::parts::{save_manifest, saved_manifest};
 use streamloop_common::paths::{Layout, PART_PATHS};
-use streamloop_control::clock::TestClock;
+use streamloop_control::clock::{SystemClock, TestClock};
+use streamloop_control::discord::{EmbedField, Level, Notifier};
+use streamloop_control::events::Alert;
 use streamloop_control::http::{FakeHttp, HttpError, HttpResponse};
 use streamloop_control::launcher::{Launcher, LauncherOptions, SpawnHandle, Spawner};
-use streamloop_control::repair::{self, RepairDeps, RepairStatus, REPAIR_FAILED};
+use streamloop_control::repair::{self, RepairDeps, RepairStatus, REPAIRED, REPAIR_FAILED};
+use streamloop_control::timeline::{EventLog, EventStore};
+use streamloop_control::updater::GITHUB_RELEASES_URL;
 use streamloop_control::supervisor_client::fake::FakeSupervisor;
 use support::release::{self, PartSpec};
 
@@ -214,8 +218,8 @@ async fn nothing_missing_means_no_repair_and_a_null_field() {
     let r = rig();
     r.save_manifest();
     let rig = support::Rig::new();
-    let progress = Arc::new(Mutex::new(None));
-    let app = rig.app_with(|deps| deps.repair = progress.clone());
+    *r.status.lock().unwrap() = Some(RepairStatus { received_mb: 1, total_mb: 2, error: None });
+    let app = rig.app_with(|deps| deps.repair = r.status.clone());
 
     // Act
     let result = repair::repair(&r.deps).await;
@@ -343,7 +347,8 @@ async fn a_failed_repair_reports_the_text_and_holds_the_launcher() {
     r.http.route(&r.parts[0].url(BASE, VERSION), |_| Err(HttpError::other("no connection")));
     let (launcher, spawner) = launcher_for(&r);
     let deps = Arc::new(RepairDeps { http: r.http.clone(), ..clone_deps(&r.deps) });
-    let task = repair::start(deps, launcher.clone());
+    let (timeline, notifier) = reporting(&r);
+    let task = repair::start(deps, launcher.clone(), timeline, notifier);
     launcher.start();
 
     // Act
@@ -381,7 +386,8 @@ async fn the_launcher_is_not_held_when_no_file_is_missing_and_the_manifest_fetch
     let (launcher, spawner) = launcher_for(&r);
     let deps = Arc::new(clone_deps(&r.deps));
     assert!(!repair::holds_launcher(&deps));
-    let task = repair::start(deps, launcher.clone());
+    let (timeline, notifier) = reporting(&r);
+    let task = repair::start(deps, launcher.clone(), timeline, notifier);
     launcher.start();
 
     // Act
@@ -392,6 +398,142 @@ async fn the_launcher_is_not_held_when_no_file_is_missing_and_the_manifest_fetch
     assert_eq!(r.status(), None, "no repair is shown");
     task.abort();
     launcher.stop();
+}
+
+#[derive(Default)]
+struct Criticals(Mutex<Vec<String>>);
+
+#[async_trait]
+impl Notifier for Criticals {
+    async fn notify_critical(&self, message: &str) {
+        self.0.lock().unwrap().push(message.to_string());
+    }
+    async fn notify_event(&self, _alert: Alert) {}
+    async fn notify_twitch_mismatch(&self, _channel: &str) {}
+    async fn notify_twitch_restart(&self, _channel: &str) {}
+    async fn send(&self, _content: &str, _level: Level, _fields: Option<Vec<EmbedField>>) {}
+    async fn flush(&self) {}
+}
+
+fn reporting(r: &Rig) -> (Arc<EventLog>, Arc<dyn Notifier>) {
+    let store = EventStore::new(&r.layout.root.join("timeline"), Arc::new(SystemClock));
+    (Arc::new(EventLog::new(store)), Arc::new(Criticals::default()))
+}
+
+fn messages(timeline: &EventLog) -> Vec<String> {
+    timeline.entries().into_iter().map(|e| e.message).collect()
+}
+
+/// A minute at a time, with the tasks given room to run.
+async fn settle_minutes(minutes: u64) {
+    for _ in 0..minutes {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(60)).await;
+    }
+    // File work runs on other threads, which paused time does not move.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failing_repair_that_holds_the_launcher_sends_one_critical_across_its_retries() {
+    // Arrange
+    let r = rig();
+    r.save_manifest();
+    r.delete("ffmpeg/ffmpeg.exe");
+    r.http.route(&r.parts[0].url(BASE, VERSION), |_| Err(HttpError::other("no connection")));
+    let (launcher, _spawner) = launcher_for(&r);
+    let store = EventStore::new(&r.layout.root.join("timeline"), Arc::new(SystemClock));
+    let timeline = Arc::new(EventLog::new(store));
+    let criticals = Arc::new(Criticals::default());
+    let task = repair::start(Arc::new(clone_deps(&r.deps)), launcher.clone(), timeline.clone(), criticals.clone());
+
+    // Act: five failed tries, then the connection is back
+    settle_minutes(5).await;
+    let during = (criticals.0.lock().unwrap().clone(), messages(&timeline));
+    let bytes = FFMPEG.to_vec();
+    r.http.route(&r.parts[0].url(BASE, VERSION), move |_| Ok(HttpResponse::new(200, bytes.clone())));
+    settle_minutes(1).await;
+
+    // Assert
+    assert_eq!(during.0, [REPAIR_FAILED], "one critical for the streak");
+    assert_eq!(during.1, [REPAIR_FAILED], "one line on the timeline for the streak");
+    assert_eq!(messages(&timeline), [REPAIR_FAILED, REPAIRED]);
+    assert_eq!(criticals.0.lock().unwrap().len(), 1);
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_no_part_missing_the_manifest_fetch_is_tried_again_every_hour_not_every_minute() {
+    // Arrange: every part is there, GitHub answers with no releases
+    let mut r = rig();
+    r.deps.test_releases = None;
+    r.http.respond(GITHUB_RELEASES_URL, 200, "[]");
+    let (launcher, _spawner) = launcher_for(&r);
+    let (timeline, notifier) = reporting(&r);
+    let task = repair::start(Arc::new(clone_deps(&r.deps)), launcher.clone(), timeline.clone(), notifier);
+    let asked = || r.requested().iter().filter(|u| u.as_str() == GITHUB_RELEASES_URL).count();
+
+    // Act
+    settle_minutes(59).await;
+    let in_the_first_hour = asked();
+    settle_minutes(2).await;
+    let after_it = asked();
+
+    // Assert
+    assert_eq!((in_the_first_hour, after_it), (1, 2));
+    assert_eq!(messages(&timeline), Vec::<String>::new(), "nothing is held, so nothing is announced");
+    task.abort();
+}
+
+/// A part the manifest describes wrongly or that is served wrongly: nothing is placed and no `.part` is left.
+async fn refuses(case: &str, spec: PartSpec) {
+    let r = rig();
+    let manifest = release::manifest_bytes(VERSION, b"exe", BASE, &[spec.clone(), PartSpec::new("supervisor/slate.mp4", SLATE)]);
+    save_manifest(&r.layout, &manifest).unwrap();
+    r.delete("ffmpeg/ffmpeg.exe");
+    let served = spec.bytes.clone();
+    r.http.route(&spec.url.clone().unwrap_or_else(|| spec.url(BASE, VERSION)), move |_| Ok(HttpResponse::new(200, served.clone())));
+
+    let result = repair::repair(&r.deps).await;
+
+    assert_eq!(result, Err(REPAIR_FAILED.to_string()), "{case}");
+    assert!(!r.layout.part("ffmpeg/ffmpeg.exe").exists(), "{case}: a part was placed");
+    assert!(not_a_part_file_left(&r.layout, "ffmpeg/ffmpeg.exe"), "{case}: a .part is left");
+    assert_eq!(r.status().and_then(|s| s.error), Some(REPAIR_FAILED.to_string()), "{case}");
+}
+
+#[tokio::test]
+async fn a_part_that_does_not_match_its_manifest_entry_is_never_placed() {
+    let right = PartSpec::new("ffmpeg/ffmpeg.exe", FFMPEG);
+    refuses("served bytes of another hash", PartSpec { sha256: Some("a".repeat(64)), ..right.clone() }).await;
+    refuses("a manifest size below the body", PartSpec { size: Some(3), ..right.clone() }).await;
+    refuses("a manifest size above the body", PartSpec { size: Some(FFMPEG.len() as u64 + 50), ..right.clone() }).await;
+    refuses("a malformed hash", PartSpec { sha256: Some("not-a-hash".into()), ..right.clone() }).await;
+    refuses("an uppercase hash", PartSpec { sha256: Some(release::sha256_hex(FFMPEG).to_uppercase()), ..right.clone() }).await;
+    refuses("a URL off the allowed hosts", PartSpec { url: Some("https://evil.example/ffmpeg.exe".into()), ..right.clone() }).await;
+    refuses("a URL with a dot segment", PartSpec { url: Some(format!("{BASE}/v3.3.1/../ffmpeg.exe")), ..right }).await;
+}
+
+#[tokio::test]
+async fn with_no_saved_manifest_and_every_part_present_the_manifest_is_saved_and_the_launcher_is_not_held() {
+    // Arrange
+    let r = rig();
+
+    // Act
+    let held = repair::holds_launcher(&r.deps);
+    let result = repair::repair(&r.deps).await;
+
+    // Assert
+    assert!(!held);
+    assert_eq!(result, Ok(()));
+    assert_eq!(std::fs::read(&r.layout.saved_manifest).unwrap(), r.manifest);
+    assert_eq!(r.status(), None);
+    assert!(r.requested().iter().all(|u| !u.contains("part-")), "no part is downloaded");
 }
 
 fn clone_deps(d: &RepairDeps) -> RepairDeps {

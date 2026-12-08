@@ -12,13 +12,22 @@ use streamloop_common::parts::{missing_parts, save_manifest, saved_manifest};
 use streamloop_common::paths::{Layout, PART_PATHS};
 use tokio::task::JoinHandle;
 
+use crate::discord::Notifier;
 use crate::http::Http;
 use crate::launcher::Launcher;
+use crate::timeline::EventLog;
 use crate::updater::{check_downloaded, fetch_release_list, fetch_small_asset, is_sha256_hex, select_release_assets, url_is_plain, GITHUB_RELEASES_URL};
 
 pub const REPAIR_FAILED: &str = "StreamLoop is missing a file it needs and could not download it. Check the internet connection.";
-/// How long a failed repair waits before it tries again.
+/// How long a failed repair waits before it tries again while a part is missing.
 pub const RETRY_EVERY: Duration = Duration::from_secs(60);
+/// With no part missing, only the manifest fetch is tried again. Each try is one GitHub API call, and GitHub
+/// allows 60 an hour without a login, which the updater's own checks share.
+pub const QUIET_RETRY_EVERY: Duration = Duration::from_secs(3600);
+/// Said by a landing that is asked for while repair holds the launcher: a new supervisor could not start then.
+pub const STILL_DOWNLOADING: &str = "StreamLoop is still downloading a file it needs. Try the update again when that is done.";
+/// The timeline line when a repair that was reported as failing succeeds.
+pub const REPAIRED: &str = "StreamLoop downloaded the file it was missing.";
 const MB: u64 = 1024 * 1024;
 
 /// `/api/status`'s `repair`: the download in progress, or why it failed. `None` when nothing is missing.
@@ -151,7 +160,7 @@ async fn download_part(deps: &RepairDeps, part: &Part, done: u64, total_mb: u64)
         return Err("the manifest holds a checksum that cannot be read".into());
     }
     let target = deps.layout.part(&part.path);
-    let dir = target.parent().ok_or("a part path has a folder")?;
+    let dir = target.parent().ok_or_else(|| format!("{} has no folder to put it in", target.display()))?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{} could not be created ({e})", dir.display()))?;
     let mut staging = target.clone().into_os_string();
     staging.push(".part");
@@ -176,20 +185,32 @@ async fn download_part(deps: &RepairDeps, part: &Part, done: u64, total_mb: u64)
     placed
 }
 
-/// Repairs at once and again every minute until it has succeeded. A missing file holds the launcher from here,
-/// before it first polls, until the repair ends; with every file in place the manifest is only fetched in the
-/// background and the stream is not held.
-pub fn start(deps: Arc<RepairDeps>, launcher: Launcher) -> JoinHandle<()> {
+/// Repairs at once and again until it has succeeded: every minute while a part is missing, every hour when only
+/// the manifest fetch fails. A missing file holds the launcher from here, before it first polls, until the repair
+/// ends; with every file in place the manifest is only fetched in the background and the stream is not held.
+/// A repair that fails while it holds the launcher says so once on the timeline and to Discord as a critical,
+/// and the success that ends that streak adds a line to the timeline.
+pub fn start(deps: Arc<RepairDeps>, launcher: Launcher, timeline: Arc<EventLog>, notifier: Arc<dyn Notifier>) -> JoinHandle<()> {
     let held = holds_launcher(&deps);
     if held {
         launcher.hold_for_repair();
     }
     tokio::spawn(async move {
+        let mut announced = false;
         while repair(&deps).await.is_err() {
-            tokio::time::sleep(RETRY_EVERY).await;
+            if held && !announced {
+                announced = true;
+                timeline.add(REPAIR_FAILED);
+                notifier.notify_critical(REPAIR_FAILED).await;
+            }
+            let wait = if holds_launcher(&deps) { RETRY_EVERY } else { QUIET_RETRY_EVERY };
+            tokio::time::sleep(wait).await;
         }
         if held {
             launcher.end_repair_hold();
+        }
+        if announced {
+            timeline.add(REPAIRED);
         }
     })
 }

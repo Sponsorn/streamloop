@@ -518,7 +518,7 @@ impl Control {
         let sup = self.launcher.last_status();
         let auto = read(&self.config).auto_update_check;
         let land = self.updater.observe(sup.as_ref(), self.launcher.is_stopped_by_user(), auto);
-        if !land || self.landing.quitting() || self.landing.landing_in_progress() || self.landing_running.swap(true, Ordering::SeqCst) {
+        if !land || self.launcher.is_repairing() || self.landing.quitting() || self.landing.landing_in_progress() || self.landing_running.swap(true, Ordering::SeqCst) {
             return;
         }
         let me = self.clone();
@@ -689,6 +689,8 @@ impl App {
                 status: repair_status.clone(),
             }),
             launcher.clone(),
+            timeline.clone(),
+            forwarding.clone(),
         );
 
         let updater = Updater::new(UpdaterOptions {

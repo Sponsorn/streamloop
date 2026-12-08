@@ -27,6 +27,7 @@ use crate::launcher::{LaunchOutcome, Launcher, LAUNCH_EXIT_WAIT};
 use crate::runner::{RunErrorKind, RunSpec, Runner};
 use crate::supervisor_client::SupervisorApi;
 use crate::timeline::EventLog;
+use crate::repair::STILL_DOWNLOADING;
 use crate::updater::{Updater, OUT_OF_PLACE};
 
 /// How long the new version has to come up before it is rolled back.
@@ -549,6 +550,9 @@ impl<'a> Landing<'a> {
         }
         if update_files::undo_pending(&deps.layout) {
             return Err(self.fail_before_stop(OUT_OF_PLACE.into()));
+        }
+        if deps.launcher.is_repairing() {
+            return Err(self.fail_before_stop(STILL_DOWNLOADING.into()));
         }
         // A check or a stage in flight could replace `_update\streamloop.exe` under the swap.
         deps.updater.wait_for_check().await;

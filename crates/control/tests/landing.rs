@@ -21,6 +21,7 @@ use streamloop_control::launcher::{Launcher, LauncherOptions, SpawnHandle, Spawn
 use streamloop_control::runner::{FakeRunner, RunOutput};
 use streamloop_control::supervisor_client::{ControlResult, ReloadResult, SupervisorApi};
 use streamloop_control::timeline::{EventLog, EventStore};
+use streamloop_control::repair::STILL_DOWNLOADING;
 use streamloop_control::updater::{BreakPolicy, UpdateStatus, Updater, UpdaterOptions, GITHUB_RELEASES_URL, OUT_OF_PLACE};
 use support::captured_logs;
 use support::release::PartSpec;
@@ -730,6 +731,21 @@ async fn a_landing_with_a_staged_part_missing_leaves_the_stream_alone() {
     assert_eq!(r.read(&r.layout.part(PARTS[0])), old_part(PARTS[0]));
     assert!(!r.layout.landed.exists());
     assert!(!r.deps.landing_in_progress());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_is_refused_while_repair_holds_the_launcher() {
+    // Arrange: the new files are staged and a part is being downloaded
+    let r = part_landing_rig().await;
+    r.deps.launcher.hold_for_repair();
+    // Act
+    let result = land(&r.deps).await;
+    // Assert
+    assert_eq!(result, Err(STILL_DOWNLOADING.to_string()));
+    assert_eq!(r.deps.updater.status().error.as_deref(), Some(STILL_DOWNLOADING));
+    assert_eq!(r.sup.shutdowns.load(Ordering::SeqCst), 0, "the supervisor was not stopped");
+    assert_eq!(r.read(&r.layout.exe), OLD_EXE);
+    assert!(!r.layout.landed.exists());
 }
 
 #[tokio::test(start_paused = true)]

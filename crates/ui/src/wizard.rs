@@ -23,7 +23,7 @@ use crate::{
     logic::{
         Verdict,
         admin::{PLAYBACK_FIELDS, PlaylistEntry, check_number},
-        stream_line, wizard_verdict,
+        wizard_line, wizard_verdict,
     },
     setup_check::{
         CHECKING_LABEL, EncoderSelect, RUN_LABEL, ReportArea, SetupCheck, apply_setup,
@@ -623,11 +623,7 @@ impl WizardView {
                 let api = client.clone();
                 // The server can drop a read while it takes the new config in; that one is skipped.
                 if let Ok(status) = cx.background_spawn(async move { api.status() }).await {
-                    let line = stream_line(Some(&status.stream), None).word;
-                    let text = match reason(&status.stream) {
-                        Some(reason) => format!("{line}: {reason}"),
-                        None => line.to_string(),
-                    };
+                    let text = wizard_line(&status);
                     let shown = this.update_in(cx, |this, _, cx| {
                         this.status = text.into();
                         cx.notify();
