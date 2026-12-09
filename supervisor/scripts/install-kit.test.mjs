@@ -920,6 +920,14 @@ describe('mayRemoveDefaultFolder', () => {
     expect(mayRemoveDefaultFolder({ folder, sandboxLocation: folder, realLocation: `${folder}\\`, hasInstall: true })).toBe(false);
   });
 
+  test('removes it when the test entry named it earlier and is gone now, with the settings an uninstall kept still there', () => {
+    expect(mayRemoveDefaultFolder({ folder, sandboxLocation: null, realLocation: null, hasInstall: true, seenDuringSession: true })).toBe(true);
+  });
+
+  test('keeps it when the test entry named it earlier but the user\'s own entry names it now', () => {
+    expect(mayRemoveDefaultFolder({ folder, sandboxLocation: null, realLocation: folder, hasInstall: true, seenDuringSession: true })).toBe(false);
+  });
+
   test('keeps an install that neither entry names', () => {
     expect(mayRemoveDefaultFolder({ folder, sandboxLocation: 'C:\\elsewhere', realLocation: 'C:\\other', hasInstall: true })).toBe(false);
   });

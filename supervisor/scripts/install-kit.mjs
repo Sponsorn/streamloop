@@ -555,12 +555,14 @@ Start-Process @a`;
 
 /** Whether the teardown may stop and remove `folder`, the install window's default: only when it is the session's own.
  *  `sandboxLocation` and `realLocation` are the InstallLocation of the test and of the user's own Uninstall entry
- *  (null when none); `hasInstall` is whether the folder holds an install (`app\config.json`). */
-export function mayRemoveDefaultFolder({ folder, sandboxLocation, realLocation, hasInstall }) {
+ *  (null when none); `hasInstall` is whether the folder holds an install (`app\config.json`); `seenDuringSession` is
+ *  whether the test entry named the folder at any look during the run, which an uninstall that kept the settings
+ *  leaves behind as a config with no entry. */
+export function mayRemoveDefaultFolder({ folder, sandboxLocation, realLocation, hasInstall, seenDuringSession = false }) {
   const norm = (p) => String(p ?? '').replace(/[\\/]+$/, '').toLowerCase();
   const f = norm(folder);
   if (realLocation && norm(realLocation) === f) return false;
-  if (sandboxLocation && norm(sandboxLocation) === f) return true;
+  if (seenDuringSession || (sandboxLocation && norm(sandboxLocation) === f)) return true;
   return !hasInstall;
 }
 

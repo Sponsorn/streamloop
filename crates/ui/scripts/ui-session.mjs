@@ -105,6 +105,8 @@ if (INSTALLER && existsSync(DEFAULT_ROOT)) { note(`BLOCKED: ${DEFAULT_ROOT} exis
 /** Every folder the session stops and removes at its end. The default folder is added by the teardown, only when
  *  the install in it is the session's (`mayRemoveDefaultFolder`), since a real one may have been put there meanwhile. */
 const DIRS = INSTALLER ? [ROOT, DOWNLOADS, TAKEN, EMPTY] : [ROOT];
+/** Whether the test Uninstall entry has named the default folder at any look of this run. */
+let sandboxNamedDefault = false;
 /** The user's own Run value, Settings, Apps entry and Start menu link, read only; the teardown checks them unchanged. */
 const machineBefore = INSTALLER ? await realMachine() : null;
 const swept = await sweepLeftovers({ dirs: DIRS, ascii: IN_TEMP, mediamtx: join(TOOLS, 'mediamtx.exe') });
@@ -343,11 +345,14 @@ async function installerSession() {
     '',
   ].join('\n'));
 
+  let tick = 0;
   while (!existsSync(STOP)) {
+    if (tick++ % 5 === 0) await lookAtEntry();
     for (const [name, act] of Object.entries(triggers)) {
       const file = join(OUT, name);
       if (!existsSync(file)) continue;
       rmSync(file, { force: true });
+      if (['state', 'uninstall', 'link'].includes(name)) await lookAtEntry();
       try { await act(); } catch (err) { note(`${name}: failed`, { error: String(err?.message ?? err) }); }
     }
     await sleep(1000);
@@ -368,6 +373,12 @@ async function takeLive() {
 }
 
 // Function declarations, not consts: the session's top-level await never returns, so a const below it never gets set.
+/** Reads the test entry (the test key only) and remembers when it names the default folder; answers its location. */
+async function lookAtEntry() {
+  const at = (await regValues(sandbox.uninstallKey))?.InstallLocation ?? null;
+  if (at && at.replace(/[\\/]+$/, '').toLowerCase() === DEFAULT_ROOT.replace(/[\\/]+$/, '').toLowerCase()) sandboxNamedDefault = true;
+  return at;
+}
 function isStreamLoop(p) { return /^streamloop[\w.-]*\.exe$/i.test(p.Name ?? ''); }
 function brief(p) { return { pid: p.ProcessId, exe: p.ExecutablePath ?? null, commandLine: p.CommandLine ?? null }; }
 
@@ -421,13 +432,13 @@ async function teardown() {
   if (teardown.done) return;
   teardown.done = true;
   // Read before the test key goes: the entry says where the session's own install is.
-  const sandboxAt = INSTALLER ? (await regValues(sandbox.uninstallKey))?.InstallLocation ?? null : null;
+  const sandboxAt = INSTALLER ? await lookAtEntry() : null;
   let dirs = DIRS;
   if (INSTALLER) {
     const realAt = (await regValues('Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\StreamLoop'))?.InstallLocation ?? null;
-    const mayRemove = mayRemoveDefaultFolder({ folder: DEFAULT_ROOT, sandboxLocation: sandboxAt, realLocation: realAt, hasInstall: existsSync(join(DEFAULT_ROOT, 'app', 'config.json')) });
+    const mayRemove = mayRemoveDefaultFolder({ folder: DEFAULT_ROOT, sandboxLocation: sandboxAt, realLocation: realAt, hasInstall: existsSync(join(DEFAULT_ROOT, 'app', 'config.json')), seenDuringSession: sandboxNamedDefault });
     if (mayRemove) dirs = [...DIRS, DEFAULT_ROOT];
-    else note(`left ${DEFAULT_ROOT} alone: a StreamLoop the session did not install is there`, { realAt, sandboxAt });
+    else note(`left ${DEFAULT_ROOT} alone: ${realAt ? 'the StreamLoop registered in Settings, Apps on this PC is installed there' : 'there is an install in it that this session did not make'}`, { realAt, sandboxAt });
   }
   const elsewhere = INSTALLER ? installedElsewhere(sandboxAt, [...DIRS, DEFAULT_ROOT]) : null;
   // The keepers first, so nothing starts the control process again; the sweep then ends the app and the rest.
