@@ -89,7 +89,7 @@ npm test                # the repo guards and the test harness's tests (vitest)
 npm run build:release
 ```
 
-It builds `streamloop.exe` and, in `tokenserver\`, `streamloop-pot.exe` with cargo, and writes, in `dist\`, `streamloop-vX.Y.Z.exe` (the download, which installs itself, and what the updater fetches), the release's signed list of files (`streamloop-vX.Y.Z.json` and its `.sig`), each part no earlier release hosts under `parts\`, and `upload.txt`, then checks them with `build/verify-release.mjs`. [CLAUDE.md](CLAUDE.md)'s release checklist has the steps, the signing key among them.
+It builds `streamloop.exe` and, in `tokenserver\`, `streamloop-pot.exe` with cargo, and writes, in `dist\`, `streamloop-vX.Y.Z.exe` (the download, which installs itself, and what the updater fetches), the release's signed list of files (`streamloop-vX.Y.Z.json` and its `.sig`), each part under `parts\`, and `upload.txt` naming the ones no earlier release hosts, then checks them with `build/verify-release.mjs`. [CLAUDE.md](CLAUDE.md)'s release checklist has the steps, the signing key among them.
 
 ## License
 
