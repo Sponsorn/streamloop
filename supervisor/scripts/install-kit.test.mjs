@@ -9,8 +9,10 @@ import { describe, expect, test } from 'vitest';
 import {
   variantsAfter, grepTree, checksumOf, discordMessages, makeTestKey, writeReleaseList, buildSlates, assetHost, installWithExe,
   killAll, quickStop, VARIANTS, ASSET_PORT, exeName, prepareBase, defaultPartsDirs, buildVariants, instanceNames, parseBreakaway,
-  gapStats, packets, resetReader, packetsAround, layOutParts, bridgeAssets, configDiff, entryOfInstall, bridgeRole,
+  gapStats, packets, resetReader, packetsAround, layOutParts, bridgeAssets, configDiff, entryOfInstall, bridgeRole, wizard, cmdLauncher,
+  KEY, INGEST,
 } from './install-kit.mjs';
+import { PLAYLIST } from './lib.mjs';
 import { partAssetName, BRIDGE_VERSION } from '../../build/manifest.mjs';
 import { PART_PATHS } from '../../build/release-layout.js';
 
@@ -787,5 +789,95 @@ describe('checksumOf', () => {
   test('answers null for a page that holds no hash', () => {
     // Act, assert
     for (const text of ['Not Found', '', 'f8d0511e  streamloop-v3.1.2.zip', undefined]) expect(checksumOf(text)).toBeNull();
+  });
+});
+
+describe('wizard', () => {
+  const answering = (answers, calls) => async (method, path, body) => {
+    calls.push({ method, path, body });
+    return answers[`${method} ${path}`] ?? { status: 200, json: null };
+  };
+
+  test('makes the first-run setup\'s calls in its order and saves only what the system check changed', async () => {
+    // Arrange
+    const calls = [];
+    const call = answering({
+      'GET /config': { status: 200, json: { supervisor: { encoder: 'h264_nvenc', cacheBudgetMb: 300 } } },
+      'POST /setup-check/run': { status: 200, json: { encoder: { works: true, chosen: 'h264_nvenc' }, cache: { recommendedMb: 4096 }, dependencies: [{ name: 'ffmpeg', ok: true }] } },
+    }, calls);
+    const record = {};
+
+    // Act
+    await wizard(record, { webhook: 'http://127.0.0.1:8790/webhook/x', call });
+
+    // Assert
+    expect(calls).toEqual([
+      { method: 'GET', path: '/config', body: undefined },
+      { method: 'POST', path: '/setup-check/run', body: undefined },
+      { method: 'POST', path: '/config', body: { supervisor: { cacheBudgetMb: 4096 } } },
+      { method: 'POST', path: '/stream-key', body: { key: KEY } },
+      { method: 'POST', path: '/config', body: { playlists: [{ id: PLAYLIST }], discord: { webhookUrl: 'http://127.0.0.1:8790/webhook/x' }, supervisor: { ingestUrl: INGEST } } },
+    ]);
+    expect(record).toEqual({
+      setupCheck: { status: 200, encoder: { works: true, chosen: 'h264_nvenc' }, cacheMb: 4096, failedDeps: [] },
+      setupSave: { patch: { cacheBudgetMb: 4096 }, status: 200 },
+      keyStatus: 200,
+      saveStatus: 200,
+    });
+  });
+
+  test('saves extra settings with Finish but never lets them move the ingest off local MediaMTX', async () => {
+    // Arrange
+    const calls = [];
+    const call = answering({}, calls);
+
+    // Act
+    await wizard({}, { webhook: 'http://127.0.0.1:8790/webhook/x', extra: { autoUpdateYtdlp: false, supervisor: { ingestUrl: 'rtmp://live.twitch.tv/app' } }, call });
+
+    // Assert
+    expect(calls.at(-1)).toEqual({
+      method: 'POST',
+      path: '/config',
+      body: { autoUpdateYtdlp: false, playlists: [{ id: PLAYLIST }], discord: { webhookUrl: 'http://127.0.0.1:8790/webhook/x' }, supervisor: { ingestUrl: INGEST } },
+    });
+  });
+});
+
+describe('cmdLauncher', () => {
+  test('sets each variable in a UTF-8 .cmd with CRLF line ends, clears the two start words, then runs its lines', () => {
+    // Arrange
+    const vars = { STREAMLOOP_TEST_RELEASES: 'C:\\Temp\\sl3 ui Ö\\releases.json', STREAMLOOP_TEST_RELEASE_KEY: 'ab+/cd==' };
+
+    // Act
+    const text = cmdLauncher(vars, ['start "" "%~dp0streamloop-v3.2.2.exe"']);
+
+    // Assert
+    expect(text.split('\r\n')).toEqual([
+      '@echo off',
+      'chcp 65001 >nul',
+      'set "STREAMLOOP_START="',
+      'set "STREAMLOOP_KEEPER="',
+      'set "STREAMLOOP_TEST_RELEASES=C:\\Temp\\sl3 ui Ö\\releases.json"',
+      'set "STREAMLOOP_TEST_RELEASE_KEY=ab+/cd=="',
+      'start "" "%~dp0streamloop-v3.2.2.exe"',
+      '',
+    ]);
+    expect(text.replaceAll('\r\n', '')).not.toMatch(/[\r\n]/);
+    expect(text.charCodeAt(0)).not.toBe(0xfeff);
+  });
+
+  test('doubles a percent sign in a value, which a .cmd would otherwise read as a variable', () => {
+    // Act
+    const text = cmdLauncher({ STREAMLOOP_TEST_START_MENU_DIR: 'C:\\100%\\menu' }, []);
+
+    // Assert
+    expect(text).toContain('set "STREAMLOOP_TEST_START_MENU_DIR=C:\\100%%\\menu"\r\n');
+  });
+
+  test('refuses a value with a quote or a line break, and a name that is not one, which would break the set line', () => {
+    // Act, assert
+    for (const vars of [{ A: 'x"y' }, { A: 'x\ny' }, { A: 'x\ry' }, { 'A=B': 'x' }, { 'A B': 'x' }]) {
+      expect(() => cmdLauncher(vars, [])).toThrow(/cannot be set in a \.cmd/);
+    }
   });
 });

@@ -65,9 +65,9 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import net from 'node:net';
-import { dailyFiles, EVENTS, PLAYLIST, redact, exeMode, installSandbox, testKeyDeleteArgs } from './lib.mjs';
+import { dailyFiles, EVENTS, redact, exeMode, installSandbox, testKeyDeleteArgs } from './lib.mjs';
 import {
-  run, KEY, INGEST, READ_URL, SUP, sleep, iso, Stop, useOut, note, waitFor, nodeUp, api, nodeStatus, supStatus, waitLive,
+  run, KEY, READ_URL, SUP, sleep, iso, Stop, useOut, note, waitFor, nodeUp, api, nodeStatus, supStatus, waitLive,
   packets, reconnects, runReader, stopReader, resetReader, gapStats, noDrop, packetsAround, sha256File, grepTree, portOpen,
   allProcesses, under, runningFrom, killAll, sweepLeftovers, onInterrupt, interrupted, quickStop, tempFolders, useApiPort,
   VARIANTS, exeName, ASSET_PORT, buildVariants, writeReleaseList, assetHost, discordMessages, makeTestKey, buildSlates, prepareBase,
@@ -75,6 +75,7 @@ import {
   installCensus, windowCensus, closeWindows, windowsOf, fullScreenApp, foregroundGate, runCommandParts, verdictOf, SKIPPED,
   cameToTheFront, endsOnTheQuitLine, startApp, explorerEnv, rawRequest, token, breakawayProbe,
   extract, releaseZip, writeQuietConfig, startBat, layOutParts, defaultPartsDirs, bridgeAssets, configDiff, entryOfInstall, bridgeRole,
+  wizard,
 } from './install-kit.mjs';
 import { partAssetName, BRIDGE_VERSION } from '../../build/manifest.mjs';
 import { PART_PATHS } from '../../build/release-layout.js';
@@ -293,7 +294,7 @@ async function install(r, { env = {}, label, updates = false, plant = true, fres
   i.firstRun = first?.firstRun ?? null;
   i.streamBeforeWizard = first?.stream?.state ?? null;
   i.beforeWizard = snapBrief(await installSnapshot());
-  if (i.firstRun) await wizard(i);
+  if (i.firstRun) await wizard(i, { webhook: WEBHOOK });
   const live = await waitLive(`live after the install (${label})`);
   if (!live.value) throw new Stop(`${label} did not go live after the install`);
   i.toLiveMs = live.ms;
@@ -301,19 +302,6 @@ async function install(r, { env = {}, label, updates = false, plant = true, fres
   runReader();
   note('installed and live', i);
   return i;
-}
-
-/** The wizard's calls in its order: config, the system check and its settings, then Finish (key first). */
-async function wizard(i) {
-  const cfg = (await api('GET', '/config')).json;
-  const check = await api('POST', '/setup-check/run');
-  i.setupCheck = { status: check.status, encoder: check.json?.encoder ?? null, cacheMb: check.json?.cache?.recommendedMb ?? null, failedDeps: check.json?.dependencies?.filter((d) => !d.ok).map((d) => d.name) ?? null };
-  const picked = { cacheBudgetMb: check.json?.cache?.recommendedMb };
-  if (check.json?.encoder?.works) picked.encoder = check.json.encoder.chosen;
-  const patch = Object.fromEntries(Object.entries(picked).filter(([k, v]) => v !== undefined && cfg?.supervisor?.[k] !== v));
-  i.setupSave = Object.keys(patch).length ? { patch, status: (await api('POST', '/config', { supervisor: patch })).status } : 'nothing differed';
-  i.keyStatus = (await api('POST', '/stream-key', { key: KEY })).status;
-  i.saveStatus = (await api('POST', '/config', { playlists: [{ id: PLAYLIST }], discord: { webhookUrl: WEBHOOK }, supervisor: { ingestUrl: INGEST } })).status;
 }
 
 function configFacts() {
@@ -1967,7 +1955,7 @@ async function zipInstall(r, zip, { env, label, updates, holdPause = false }) {
   i.batPid = bat.pid;
   i.controlUpMs = await nodeUp(`${label}: ${V322} under its START.bat`);
   i.firstRun = (await nodeStatus())?.firstRun ?? null;
-  if (i.firstRun) await wizard(i);
+  if (i.firstRun) await wizard(i, { webhook: WEBHOOK });
   const live = await waitLive(`live on ${V322} (${label})`);
   if (!live.value) throw new Stop(`${label}: ${V322} did not go live`);
   i.startToLiveMs = Date.now() - i.tStart;

@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import http from 'node:http';
-import { FFMPEG, FFPROBE, redact, exeMode, withModes } from './lib.mjs';
+import { FFMPEG, FFPROBE, PLAYLIST, redact, exeMode, withModes } from './lib.mjs';
 import { BRIDGE_VERSION, buildManifest, makeTestKeyPair, partAssetName, signManifest } from '../../build/manifest.mjs';
 
 const REPO = fileURLToPath(new URL('../..', import.meta.url));
@@ -149,6 +149,20 @@ export async function waitLive(what, timeoutMs = 240_000) {
     if (s?.supervisor?.youtube?.breaker === 'open') throw new Stop(`YouTube breaker open (${what}): ${JSON.stringify(s.supervisor.youtube)}`);
     return s?.stream?.state === 'live' ? s : null;
   }, timeoutMs, 2000);
+}
+
+/** The first-run setup's calls in its order, each answer into `record`: the config, the system check and its settings,
+ *  then Finish (key first), which saves `extra` with the playlist, `webhook` and the local ingest `extra` cannot replace. */
+export async function wizard(record, { webhook, extra = {}, call = api } = {}) {
+  const cfg = (await call('GET', '/config')).json;
+  const check = await call('POST', '/setup-check/run');
+  record.setupCheck = { status: check.status, encoder: check.json?.encoder ?? null, cacheMb: check.json?.cache?.recommendedMb ?? null, failedDeps: check.json?.dependencies?.filter((d) => !d.ok).map((d) => d.name) ?? null };
+  const picked = { cacheBudgetMb: check.json?.cache?.recommendedMb };
+  if (check.json?.encoder?.works) picked.encoder = check.json.encoder.chosen;
+  const patch = Object.fromEntries(Object.entries(picked).filter(([k, v]) => v !== undefined && cfg?.supervisor?.[k] !== v));
+  record.setupSave = Object.keys(patch).length ? { patch, status: (await call('POST', '/config', { supervisor: patch })).status } : 'nothing differed';
+  record.keyStatus = (await call('POST', '/stream-key', { key: KEY })).status;
+  record.saveStatus = (await call('POST', '/config', { ...extra, playlists: [{ id: PLAYLIST }], discord: { webhookUrl: webhook }, supervisor: { ingestUrl: INGEST } })).status;
 }
 
 // reader: one ffprobe on the RTMP output, reconnecting
@@ -509,6 +523,18 @@ export function explorerEnv(extra = {}) {
   for (const k of Object.keys(env)) if (/^STREAMLOOP_(START|KEEPER)$/i.test(k)) delete env[k];
   return env;
 }
+/** A .cmd that sets `vars` and clears STREAMLOOP_START and STREAMLOOP_KEEPER, as explorerEnv does, then runs `lines`.
+ *  Write it as UTF-8 with no BOM: its chcp 65001 lets cmd read a path with an Ö. A `%` in a value is doubled; a quote
+ *  or a line break in a value, or a name that is not one, would break its set line and throws. */
+export function cmdLauncher(vars, lines) {
+  const sets = Object.entries(vars).map(([name, value]) => {
+    const v = String(value);
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || /["\r\n]/.test(v)) throw new Stop(`${name} cannot be set in a .cmd: ${JSON.stringify(v)}`);
+    return `set "${name}=${v.replaceAll('%', '%%')}"`;
+  });
+  return [...['@echo off', 'chcp 65001 >nul', 'set "STREAMLOOP_START="', 'set "STREAMLOOP_KEEPER="'], ...sets, ...lines, ''].join('\r\n');
+}
+
 /** Starts `exe` as Explorer does, through PowerShell's Start-Process (ShellExecute): no console, its own folder as
  *  the working folder, `env` as its environment. Answers its PID, or null when it did not start. */
 export async function startApp(exe, args = [], env = explorerEnv()) {
