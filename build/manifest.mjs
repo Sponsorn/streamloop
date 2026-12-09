@@ -176,6 +176,16 @@ export function tokenServerVersion(cargoToml) {
 }
 
 /**
+ * The git arguments that exit 1 when tokenserver/ or vendor/tiny_http/ changed since `tag`. They compare the tag with
+ * the working tree, not with HEAD, so an edit not yet committed counts too.
+ * @param {string} tag
+ * @returns {string[]}
+ */
+export function tokenServerDiffArgs(tag) {
+  return ['diff', '--quiet', tag, '--', 'tokenserver', 'vendor/tiny_http'];
+}
+
+/**
  * Throws when tokenserver/ or vendor/tiny_http/ changed since the previous release while the token server's version
  * did not, since the build would then ship that release's token server again in place of the change.
  * @param {{ tag: string, changed: boolean, previousVersion: string | null, version: string }} since

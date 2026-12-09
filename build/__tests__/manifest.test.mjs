@@ -16,6 +16,7 @@ import {
   checkPreviousManifest,
   verifiedPreviousManifest,
   checkTokenServerVersion,
+  tokenServerDiffArgs,
   tokenServerVersion,
   RELEASE_DOWNLOAD_BASE,
 } from '../manifest.mjs';
@@ -409,6 +410,16 @@ describe('checkTokenServerVersion', () => {
   test('a token server with no version line at the previous release builds', () => {
     // Act + Assert
     expect(() => checkTokenServerVersion({ tag: 'v3.0.5', changed: true, previousVersion: null, version: '1.0.0' })).not.toThrow();
+  });
+});
+
+describe('tokenServerDiffArgs', () => {
+  test('compares the tag with the working tree, so a change to the token server counts whether it is committed or not', () => {
+    // Act
+    const args = tokenServerDiffArgs('v3.2.2');
+
+    // Assert
+    expect(args).toEqual(['diff', '--quiet', 'v3.2.2', '--', 'tokenserver', 'vendor/tiny_http']);
   });
 });
 

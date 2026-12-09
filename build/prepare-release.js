@@ -19,7 +19,8 @@
  * are already hosted; with none readable every part is new. Its signature is checked against the release key once
  * the exe is built, and a manifest that is not signed by it, or that lists a url installs refuse, stops the build.
  * When the token server's version did not move, that release's token server ships again in place of the fresh build,
- * so a change to tokenserver/ or vendor/tiny_http/ since that release's tag with no version bump stops the build.
+ * so a change to tokenserver/ or vendor/tiny_http/ since that release's tag, committed or not, with no version bump
+ * stops the build.
  *
  * Before anything is built, every release file of any version (streamloop-v*), parts\, work\ and the build's marks
  * go from dist\; anything else there stays.
@@ -37,7 +38,7 @@ import { pipeline } from 'stream/promises';
 import { BRIDGE_ZIP_LAYOUT } from './release-layout.js';
 import {
   buildManifest, checkPreviousManifest, makeTestKeyPair, partAssetName, publicKeyB64FromPem, releaseOutputs, reusedTokenServer, sameKey,
-  signManifest, staleOutputs, uploadLines, verifiedPreviousManifest, checkTokenServerVersion, tokenServerVersion,
+  signManifest, staleOutputs, uploadLines, verifiedPreviousManifest, checkTokenServerVersion, tokenServerDiffArgs, tokenServerVersion,
 } from './manifest.mjs';
 
 // Every part's bytes change only on purpose: each download is checked against its SHA-256 and a mismatch fails the build.
@@ -101,7 +102,7 @@ function fetchPreviousRelease() {
   }
 }
 
-/** Whether tokenserver/ or vendor/tiny_http/ changed between `tag` and HEAD, and the token server's version at `tag`. */
+/** Whether tokenserver/ or vendor/tiny_http/ changed between `tag` and the working tree, and the token server's version at `tag`. */
 function tokenServerSince(tag) {
   const git = (args) => execFileSync('git', args, { cwd: ROOT, encoding: 'utf-8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   try {
@@ -111,7 +112,7 @@ function tokenServerSince(tag) {
   }
   let changed = false;
   try {
-    git(['diff', '--quiet', tag, 'HEAD', '--', 'tokenserver', 'vendor/tiny_http']);
+    git(tokenServerDiffArgs(tag));
   } catch (err) {
     if (err?.status !== 1) throw err;
     changed = true;
