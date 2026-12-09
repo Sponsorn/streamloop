@@ -227,7 +227,8 @@ function plantConfig(overrides = {}) {
 async function install(r, { env = {}, label, updates = false, plant = true, fresh = true, autostart = true, before = null, wizard: runWizard = true }) {
   const shown = await gate(r, `${label}: the install opens the app's window`);
   if (!shown) throw new Skip(`${label}: the install opens the app's window, and a full-screen app stayed in front`);
-  runEnv = { PATH: pathNoFfmpeg(), STREAMLOOP_TEST_RELEASES: writeReleases(label, []), ...env };
+  // A run that lists its own releases passes the list; one named after the run would be written over here.
+  runEnv = { PATH: pathNoFfmpeg(), ...env, STREAMLOOP_TEST_RELEASES: env.STREAMLOOP_TEST_RELEASES ?? writeReleases(label, []) };
   if (fresh) rmSync(ROOT, { recursive: true, force: true, maxRetries: 5, retryDelay: 1000 });
   if (plant) plantConfig({ autoUpdateCheck: updates });
   if (before) await before();
@@ -482,8 +483,11 @@ async function partsLanded(w, id, to, L, keeperBefore, slateBefore) {
   const tOk = when(w, 'state', L.tStart, (v) => v?.to === to && v.result === 'ok');
   const goneWait = await waitFor(`the .old files gone after ${to}`, async () => (!existsSync(EXE_OLD) && !existsSync(SLATE_OLD) ? true : null), OLD_GONE_WITHIN_MS + 20_000, 500);
   const tGone = tOk === null ? null : when(w, 'files', tOk, (v) => v && !v.old && !v.slateOld);
-  const tAnswer = tOk === null ? null : when(w, 'control', tOk, (v) => v?.current === to);
-  const controlAtAnswer = tAnswer === null ? null : valueAt(w, 'keeper', tAnswer)?.controlPid ?? null;
+  // The control process the old keeper started after the landing's exited, as its record names it: the watch's loops
+  // see the record and the API a few hundred ms apart, so the record is read for the first other PID.
+  const landingControl = valueAt(w, 'keeper', L.tStart)?.controlPid ?? null;
+  const tRecorded = when(w, 'keeper', L.tStart, (v) => v?.controlPid != null && v.controlPid !== landingControl);
+  const controlAtAnswer = tRecorded === null ? null : valueAt(w, 'keeper', tRecorded).controlPid;
   const handed = await waitFor(`the keeper of ${to}`, async () => {
     const k = readJson(KEEPER_RECORD);
     return k && k.keeperPid !== keeperBefore && k.version === to && k.holdsControl ? k : null;
@@ -495,7 +499,7 @@ async function partsLanded(w, id, to, L, keeperBefore, slateBefore) {
   const saved = readText(SAVED_MANIFEST);
   const x = {
     confirmedMs: rel(tOk, L.tStart), oldGoneAfterConfirmMs: rel(tGone, tOk), handoverAfterConfirmMs: rel(tHandover, tOk),
-    keeperBefore, keeper, controlAtTheFirstAnswer: controlAtAnswer, controlsNow: controls, record: handed.value,
+    keeperBefore, keeper, controlAfterTheLanding: controlAtAnswer, controlsNow: controls, record: handed.value,
     slateSha256: shaOrNull(SLATE), slateListed: slate.sha256, slateBefore,
   };
   x.checks = {
@@ -705,9 +709,22 @@ async function theInstallsApp(r, label, { keepWindow }) {
   await endWindowGuard(r.guard);
   const aw = startAppWatch();
   const seen = await waitFor(`the app of ${label}`, async () => (aliveApps(aw).length === 1 ? aliveApps(aw)[0] : null), 20_000, 500);
-  const shown = keepWindow && r.install.shown;
-  const guard = shown ? startWindowGuard(aw) : null;
+  let shown = keepWindow && r.install.shown;
   if (!shown && seen.value !== null) r.windowToTray = await closeAppWindow([seen.value]);
+  // The harness finished the first-run setup through the API, so the window still shows the wizard, which reads the
+  // control process's version once and never follows an update. A user who finished it has the dashboard: a fresh
+  // window opens on it.
+  if (shown && r.install.firstRun && seen.value !== null) {
+    const toTray = await closeAppWindow([seen.value]);
+    shown = toTray.ok && await gate(r, `${label}: the dashboard's window`);
+    if (shown) {
+      await openApp(`${label}: the dashboard's window`);
+      const back = await waitFor(`the dashboard's window (${label})`, async () => (windowsOf(await windowCensus(), [seen.value]).length > 0 ? true : null), 20_000, 500);
+      shown = back.value === true;
+    }
+    r.dashboardWindow = { toTray, shown };
+  }
+  const guard = shown ? startWindowGuard(aw) : null;
   r.appWatch = aw;
   r.guard = guard;
   r.appStart = { pid: seen.value, shown, seenMs: seen.ms };
@@ -1389,7 +1406,7 @@ async function runUpdate(r) {
     stoppedLandingToConfirmedS: (r.held.landing.resultMs ?? NaN) / 1000, waitingLandingToConfirmedS: (r.waiting.landing.resultMs ?? NaN) / 1000,
     oldGoneAfterConfirmS: Object.fromEntries(Object.entries(landings).map(([k, x]) => [k, (x.parts?.oldGoneAfterConfirmMs ?? NaN) / 1000])),
     handoverAfterConfirmS: Object.fromEntries(Object.entries(landings).map(([k, x]) => [k, (x.parts?.handoverAfterConfirmMs ?? NaN) / 1000])),
-    keepers: Object.fromEntries(Object.entries(landings).map(([k, x]) => [k, `${x.parts?.keeperBefore} -> ${x.parts?.keeper?.pid}, control ${x.parts?.controlAtTheFirstAnswer}`])),
+    keepers: Object.fromEntries(Object.entries(landings).map(([k, x]) => [k, `${x.parts?.keeperBefore} -> ${x.parts?.keeper?.pid}, control ${x.parts?.controlAfterTheLanding}`])),
     probes409: { break: r.break.probe.duringByVersion, updateNow: r.updateNow.probe.duringByVersion, stopped: r.held.probe.duringByVersion, waiting: r.waiting.probe.duringByVersion },
     appFollowS: { break: r.break.app.readyMs / 1000, updateNow: r.updateNow.app.readyMs / 1000, stopped: r.held.app.readyMs / 1000, waiting: r.waiting.app.readyMs / 1000 },
   };
