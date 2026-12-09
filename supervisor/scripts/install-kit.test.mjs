@@ -143,7 +143,9 @@ describe('writeReleaseList', () => {
   test('lists the ZIP and both checksums beside a bridge\'s exe, and none beside the release after it', async () => {
     // Arrange
     const ids = ['next-minor', 'next-minor-1'];
-    const { serve, base, builds } = fixture(ids);
+    const fx = fixture(ids);
+    const { serve, builds } = fx;
+    const base = { ...fx.base, version: '3.2.2' };
     const slates = await slatesFor(ids, serve);
     const v = VARIANTS['next-minor'].version;
     mkdirSync(join(serve, 'next-minor'), { recursive: true });

@@ -35,7 +35,7 @@ YouTube ──yt-dlp──> download cache ──> feeder ffmpeg ──> encoder
 
 ## Quick start
 
-1. Download `streamloop-vX.Y.Z.exe` from [Releases](https://github.com/Sponsorn/streamloop/releases) and open it. 3.x versions are marked as pre-releases. Windows may say it protected your PC, since StreamLoop is not signed by a paid certificate: press More info, then Run anyway.
+1. Download `streamloop-vX.Y.Z.exe` from [Releases](https://github.com/Sponsorn/streamloop/releases) and open it. 3.x versions are marked as pre-releases. StreamLoop is not signed by a paid certificate, so Edge may hold the download because it "isn't commonly downloaded": in the download's ... menu choose Keep, then Keep anyway under the arrow beside Delete. If Windows says it protected your PC when you open the file, press More info, then Run anyway.
 2. StreamLoop shows where it will install and whether it starts when you sign in to Windows. Press Install.
 
 StreamLoop downloads what it needs (ffmpeg, yt-dlp, deno and the YouTube token server), adds itself to the Start menu and to Settings, Apps, and opens. Its window walks you through the playlist, your Twitch stream key (stored encrypted for your Windows user), Discord, and a system check that picks the encoder and the cache size.
