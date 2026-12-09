@@ -72,8 +72,7 @@ const WORK = join(DIST, 'work');
 
 /**
  * The newest non-draft release's manifest, or null with the reason printed when none can be read: the build then
- * treats every part as new. Throws when that manifest lists a url installs refuse, since it was read unverified and
- * its urls are carried over into this release.
+ * treats every part as new. Throws when that manifest lists a url installs refuse.
  * @returns {object | null}
  */
 function previousManifest() {

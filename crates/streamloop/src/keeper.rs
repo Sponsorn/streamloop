@@ -501,9 +501,8 @@ fn roll_back_after_crash(k: &Keeper<'_>) -> bool {
     }
 }
 
-/// The new version's supervisor may still run and hold a part open (a feeder airing the slate), and Windows refuses to
-/// rename a file held open. It is asked to shut down and gets 20 s to let go of its port; one still up is left, since a
-/// rename it refuses is undone and the next crash tries again.
+/// The new version's supervisor may hold a part open (a feeder airing the slate), which Windows will not rename. It
+/// gets 20 s after its shutdown to let go of its port; one still up is left to the undo and the next crash.
 fn stop_supervisor(k: &Keeper<'_>) {
     if !k.supervisor.answers() {
         return;

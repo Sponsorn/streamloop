@@ -125,9 +125,8 @@ export function checkPreviousManifest(previous, where) {
 }
 
 /**
- * The previous release's token server, to ship again in place of a fresh build of the same version with other bytes,
- * or null when the fresh build ships. MSVC does not link the same bytes twice, so without this a release whose token
- * server code did not change would still send every install a new 48 MB part.
+ * The previous release's token server, to ship again in place of a fresh build of the same version with other bytes
+ * (MSVC never links the same bytes twice), or null when the fresh build ships.
  * @param {object | null} previous the previous release's manifest
  * @param {{ version: string, sha256: string }} built the token server this build made
  * @returns {{ tag: string, asset: string, url: string, sha256: string, size: number } | null}
