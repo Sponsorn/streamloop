@@ -175,7 +175,7 @@ async function main() {
     console.log('No earlier release could be read, so the token server ships fresh and is not compared with one.');
   }
 
-  // An earlier build's manifest left in dist would be the one verify-release checks, whatever its version.
+  // verify-release refuses a dist that holds an earlier build's manifest beside this one's.
   mkdirSync(DIST, { recursive: true });
   for (const name of staleOutputs(readdirSync(DIST))) rmSync(join(DIST, name), { recursive: true, force: true });
   mkdirSync(WORK, { recursive: true });
