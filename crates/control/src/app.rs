@@ -663,11 +663,11 @@ impl App {
         tracing::info!(port, "Server listening");
 
         let stale = layout.clone();
-        let held_bad = match tokio::task::spawn_blocking(move || remove_stale_update_files(&stale)).await {
+        let held = match tokio::task::spawn_blocking(move || remove_stale_update_files(&stale)).await {
             Ok(held) => held,
             Err(err) => {
                 tracing::error!(%err, "Removing what earlier updates left stopped");
-                Vec::new()
+                Default::default()
             }
         };
         if vars.keeper {
@@ -708,7 +708,8 @@ impl App {
         let timeline = Arc::new(EventLog::new(EventStore::new(&layout.app_logs, clock.clone())));
         // One gate for the landing, the read-back and the playlist fetches.
         let gate = LandingGate::default();
-        landing::retry_set_aside(Arc::new(RealFs), gate.clone(), layout.landed.clone(), held_bad);
+        landing::retry_set_aside(Arc::new(RealFs), gate.clone(), layout.landed.clone(), held.bad);
+        landing::retry_replaced(Arc::new(RealFs), gate.clone(), layout.landed.clone(), held.old);
         let playlists = Arc::new(PlaylistCache::new(runner.clone(), layout.ytdlp.clone(), config.ytdl_cookies_from_browser.clone(), clock.clone(), gate.clone()));
 
         let discord_parts = DiscordParts { uptime_ms: uptime_ms.clone(), http: http.clone(), clock: clock.clone(), held: HeldBack::default() };
