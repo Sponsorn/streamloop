@@ -1688,6 +1688,24 @@ async fn settle_marks_a_check_that_start_bat_cut_off_as_rolled_back() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn settle_reads_a_new_version_that_stopped_after_its_stream_started_as_failing_its_check() {
+    // Arrange: the keeper put OLD back after the new control process crashed; the landing had left the progress at
+    // the start of the stream, which did start
+    let r = confirming_rig(record(true, false), false);
+    std::fs::remove_file(&r.layout.landed).unwrap();
+    std::fs::write(&r.layout.update_state, STATE_AT_START).unwrap();
+    // Act
+    let text = settle_unfinished_update(&r.layout, r.deps.clock.as_ref(), OLD);
+    // Assert
+    let s = r.update_state();
+    assert_eq!((s["step"].as_str(), s["result"].as_str()), (Some("check"), Some("rolled-back")));
+    assert_eq!(
+        text.as_deref(),
+        Some("The update to 3.1.1 failed at checking the new version: The updated StreamLoop stopped before it was confirmed. Still on 3.1.0.")
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn settle_marks_a_landing_cut_off_before_the_swap_as_failed() {
     // Arrange
     let r = confirming_rig(record(true, false), false);

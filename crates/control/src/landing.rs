@@ -813,7 +813,9 @@ pub fn settle_unfinished_update(layout: &Layout, clock: &dyn Clock, running_vers
         (UpdateResult::RolledBack, Some(STOPPED_UNCONFIRMED.to_string()))
     };
     tracing::warn!(to = %state.to, ?result, "Recording how an earlier update ended");
-    let step = state.step;
+    // A rollback after the swap means the new version never confirmed itself, even when the landing had already
+    // started its stream: the check is the step that failed.
+    let step = if result == UpdateResult::RolledBack { UpdateStep::Check } else { state.step };
     let mut progress = Progress { path: &layout.update_state, clock, state };
     progress.finish(step, result, reason);
     (result != UpdateResult::Ok).then(|| failure_text(&progress.state))

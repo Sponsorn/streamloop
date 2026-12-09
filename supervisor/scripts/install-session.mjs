@@ -1711,8 +1711,9 @@ async function runRollbackKeeper(r) {
   // The keeper stopped N+1's supervisor before its rollback, so N's version rule has nothing to replace.
   const replaceText = `Restarting the supervisor: it runs ${V1}, this is ${VERSION}.`;
   const [iStopping, iStopped, iRecover] = [KEEPER_STOPPING, KEEPER_STOPPED, RECOVER].map((line) => kLog.lastIndexOf(line));
-  // N settles the progress the keeper's rollback left at the landing's start step, and reports it.
-  const whyText = `The update to ${V1} failed at starting the stream: The updated StreamLoop stopped before it was confirmed. Still on ${VERSION}.`;
+  // N settles the progress the keeper's rollback left at the landing's start step, and reports it as the check that
+  // failed: N+1's stream did start, but N+1 never confirmed itself.
+  const whyText = `The update to ${V1} failed at checking the new version: The updated StreamLoop stopped before it was confirmed. Still on ${VERSION}.`;
   const st = readJson(STATE_FILE);
   const keeper = await keeperNow();
   r.rollbackKeeper = {
