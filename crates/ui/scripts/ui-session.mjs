@@ -17,7 +17,7 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
-import { PLAYLIST, SECOND_PLAYLIST, autostartSandbox } from '../../../supervisor/scripts/lib.mjs';
+import { PLAYLIST, SECOND_PLAYLIST, installSandbox } from '../../../supervisor/scripts/lib.mjs';
 import {
   spawn, run, KEY, INGEST, sleep, iso, useOut, note, extract, writeQuietConfig, startBat, nodeUp, portOpen,
   allProcesses, sweepLeftovers, quickStop, tempFolders, onInterrupt,
@@ -34,7 +34,7 @@ const START_APP = !process.argv.includes('--no-app');
 
 const REPO = fileURLToPath(new URL('../../..', import.meta.url));
 // Autostart goes to a test key and a temp Startup folder, never the user's own entries.
-const sandbox = autostartSandbox();
+const sandbox = installSandbox();
 // A worktree has no spikes\tools: those are ignored files of the main checkout.
 const common = await run('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: REPO, encoding: 'utf8' });
 const MAIN = common.status === 0 ? dirname(common.stdout.trim()) : REPO;

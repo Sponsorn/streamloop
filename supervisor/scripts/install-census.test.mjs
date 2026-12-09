@@ -63,6 +63,25 @@ describe('parseProcessCensus', () => {
   });
 });
 
+describe('the census of a keeper', () => {
+  test('the census names a keeper, an install and an uninstall as modes of their own', () => {
+    // Arrange
+    const procs = parseProcessCensus(json([
+      row(40, 99, 'streamloop.exe', `"${EXE}" keeper --root "${ROOT}"`, 100),
+      row(41, 40, 'streamloop.exe', `"${EXE}" control`, 200),
+      row(42, 99, 'streamloop.exe', `"${EXE}" install --dir "${ROOT}"`, 300),
+      row(43, 99, 'streamloop.exe', `"${EXE}" uninstall --quiet`, 400),
+    ]));
+    // Act
+    const modes = procs.map((p) => p.mode);
+    const c = installCensus(procs);
+    // Assert
+    expect(modes).toEqual(['keeper', 'control', 'install', 'uninstall']);
+    expect(c.keepers.map((p) => p.ProcessId)).toEqual([40]);
+    expect(c.controls.map((p) => p.ProcessId)).toEqual([41]);
+  });
+});
+
 describe('installCensus', () => {
   test('sorts the install processes into the app, START.bat, the control process, the supervisor and the intermediates', () => {
     // Arrange
@@ -72,7 +91,7 @@ describe('installCensus', () => {
       row(32, 31, 'streamloop.exe', `"${EXE}"`, 300),
       row(33, 98, 'streamloop.exe', `"${EXE}" supervisor --root "${ROOT}"`, 400),
       row(34, 32, 'streamloop.exe', `"${EXE}" launch --root "${ROOT}"`, 410),
-      row(35, 30, 'streamloop.exe', `"${EXE}" detach start-bat --root "${ROOT}"`, 150),
+      row(35, 30, 'streamloop.exe', `"${EXE}" detach keeper --root "${ROOT}"`, 150),
       row(36, 33, 'ffmpeg.exe', `"${ROOT}\\ffmpeg\\ffmpeg.exe" -i pipe:0`, 500, `${ROOT}\\ffmpeg\\ffmpeg.exe`),
       row(37, 31, 'cmd.exe', 'cmd.exe /c echo', 600),
     ]));

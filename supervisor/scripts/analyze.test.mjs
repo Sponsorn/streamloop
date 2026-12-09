@@ -266,7 +266,7 @@ describe('exeMode', () => {
     // Act + Assert
     expect(exeMode('"C:\\Temp\\devroot\\streamloop.exe" control --root C:\\Temp\\devroot')).toBe('control');
     expect(exeMode('"C:\\sl3\\streamloop\\streamloop.exe" ui --tray', bat)).toBe('ui');
-    expect(exeMode('"C:\\sl3\\streamloop\\streamloop.exe" detach start-bat')).toBe('detach');
+    expect(exeMode('"C:\\sl3\\streamloop\\streamloop.exe" detach keeper')).toBe('detach');
   });
 
   it('takes a command line with no mode word under START.bat or launch.bat for the control process', () => {

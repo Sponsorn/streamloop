@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { makeTestKeyPair } from '../../build/manifest.mjs';
 
 export const API = 'http://127.0.0.1:4417';
 /** The real ffmpeg: the one on PATH is a Chocolatey shim, which a kill or suspend does not reach. */
@@ -149,12 +150,12 @@ export function leaks(processes, root = null) {
   });
 }
 
-const EXE_MODES = ['control', 'ui', 'detach', 'supervisor', 'launch', 'protect', 'check', '--version'];
+const EXE_MODES = ['control', 'ui', 'detach', 'keeper', 'supervisor', 'launch', 'protect', 'check', 'install', 'uninstall', '--version'];
 // START.bat, and node-session's launch.bat that stands in for it
 const LAUNCHER = /\bcmd(\.exe)?\b.*\b(start|launch)\.bat\b/i;
 
 /** The mode of a streamloop.exe from its command line: the word after the exe (`control`, `ui`,
- *  `detach`, `supervisor` for the core, `launch` for its intermediate, `check`, `protect`, `--version`).
+ *  `detach`, `keeper`, `install`, `uninstall`, `supervisor` for the core, `launch` for its intermediate, `check`, `protect`, `--version`).
  *  With no word (nothing, a flag, an unknown word) the exe picks its mode from STREAMLOOP_START, which a
  *  census cannot read, so it counts as the control process when its parent is a cmd.exe running a
  *  START.bat or launch.bat (both set the variable), and as the app (`ui`) otherwise. */
@@ -254,14 +255,17 @@ export function uninstallKeyOf(key) {
 /** Points every StreamLoop process the script starts at a random test key (STREAMLOOP_TEST_AUTOSTART_KEY) and, so
  *  an installed control process never registers in the user's Settings, Apps or Start menu, at a subkey of it for
  *  the Uninstall entry (STREAMLOOP_TEST_UNINSTALL_KEY) and a temp folder for the Start menu link
- *  (STREAMLOOP_TEST_START_MENU_DIR). The key and the folder go when the script exits. Call it before the first
- *  child process starts. */
-export function autostartSandbox() {
+ *  (STREAMLOOP_TEST_START_MENU_DIR). STREAMLOOP_TEST_RELEASE_KEY gets `releaseKey` (a public key as base64) or,
+ *  without one, a throwaway pair's; the one set is returned as `releaseKey`. The key and the folder go when the
+ *  script exits. Call it before the first child process starts. */
+export function installSandbox({ releaseKey } = {}) {
   const key = testKeyName();
   const startMenuDir = mkdtempSync(join(tmpdir(), 'sl-start-menu-'));
   process.env.STREAMLOOP_TEST_AUTOSTART_KEY = key;
   process.env.STREAMLOOP_TEST_UNINSTALL_KEY = uninstallKeyOf(key);
   process.env.STREAMLOOP_TEST_START_MENU_DIR = startMenuDir;
+  const publicKey = releaseKey ?? makeTestKeyPair().publicKeyB64;
+  process.env.STREAMLOOP_TEST_RELEASE_KEY = publicKey;
   let done = false;
   const cleanup = () => {
     if (done) return;
@@ -271,5 +275,5 @@ export function autostartSandbox() {
     rmSync(startMenuDir, { recursive: true, force: true });
   };
   process.on('exit', cleanup);
-  return { key, uninstallKey: uninstallKeyOf(key), startMenuDir, cleanup };
+  return { key, uninstallKey: uninstallKeyOf(key), startMenuDir, releaseKey: publicKey, cleanup };
 }

@@ -1,17 +1,18 @@
-// Helpers shared by install-session.mjs and R3's ui-session.mjs: an install started
-// from its own START.bat, its control process's API (Node's in a 3.0 install), the RTMP reader, file
-// hashes, the interrupt teardown and the sweep of what a killed harness left. Every child is spawned hidden,
+// Helpers shared by install-session.mjs and R3's ui-session.mjs: the test releases (signed manifests, parts,
+// the release host), an install made by `streamloop.exe install`, one started from a START.bat (startBat, for
+// 3.2.2's ZIP), its control process's API, the RTMP reader, file hashes, the interrupt teardown and the sweep of what a killed harness left. Every child is spawned hidden,
 // except the app, which startApp() starts as Explorer does. The process and window censuses, the foreground
 // gate and the autostart reads serve the app's runs.
 // useOut() names the results folder that note(), the console logs and requests.jsonl go to.
 import * as cp from 'node:child_process';
-import { mkdirSync, rmSync, readFileSync, writeFileSync, appendFileSync, readdirSync, openSync, closeSync, existsSync, statSync, copyFileSync, createReadStream } from 'node:fs';
+import { mkdirSync, rmSync, readFileSync, writeFileSync, appendFileSync, readdirSync, openSync, closeSync, existsSync, statSync, copyFileSync, renameSync, createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, relative, basename, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import net from 'node:net';
 import http from 'node:http';
-import { FFPROBE, redact, exeMode, withModes } from './lib.mjs';
+import { FFMPEG, FFPROBE, redact, exeMode, withModes } from './lib.mjs';
+import { buildManifest, makeTestKeyPair, partAssetName, signManifest } from '../../build/manifest.mjs';
 
 export const spawn = (cmd, args, opts = {}) => cp.spawn(cmd, args, { windowsHide: true, ...opts });
 export const run = (cmd, args, opts = {}) => new Promise((resolve) => {
@@ -281,12 +282,13 @@ export function parseProcessCensus(text) {
   return withModes((Array.isArray(v) ? v : [v]).map((p) => ({ ...p, created: Number(/\d+/.exec(String(p.CreationDate))?.[0] ?? 0) })));
 }
 
-/** An install's processes by role. `counts` holds the four a running StreamLoop has one each of. */
+/** An install's processes by role. `counts` holds the four a running StreamLoop has one each of (a 3.2 one with its
+ *  START.bat); `keepers` lists the keepers. */
 export function installCensus(procs) {
   const exe = (mode) => procs.filter((p) => String(p.Name ?? '').toLowerCase() === 'streamloop.exe' && (p.mode ?? exeMode(p.CommandLine)) === mode);
   const startBats = procs.filter((p) => String(p.Name ?? '').toLowerCase() === 'cmd.exe' && /\bstart\.bat\b/i.test(p.CommandLine ?? ''));
   const c = {
-    apps: exe('ui'), detaches: exe('detach'), startBats, controls: exe('control'), supervisors: exe('supervisor'), launches: exe('launch'), checks: exe('check'),
+    apps: exe('ui'), detaches: exe('detach'), keepers: exe('keeper'), startBats, controls: exe('control'), supervisors: exe('supervisor'), launches: exe('launch'), checks: exe('check'),
   };
   return { ...c, counts: { apps: c.apps.length, startBats: c.startBats.length, controls: c.controls.length, supervisors: c.supervisors.length } };
 }
@@ -442,10 +444,10 @@ export function endsOnTheQuitLine(lines, quitLine, exitReport) {
 }
 
 /** The environment Explorer would give the app: no STREAMLOOP_START (which would make it the control process) and
- *  no STREAMLOOP_FROM_APP. */
+ *  no STREAMLOOP_KEEPER. */
 export function explorerEnv(extra = {}) {
   const env = { ...process.env, PATH: pathNoFfmpeg(), ...extra };
-  for (const k of Object.keys(env)) if (/^STREAMLOOP_(START|FROM_APP)$/i.test(k)) delete env[k];
+  for (const k of Object.keys(env)) if (/^STREAMLOOP_(START|KEEPER)$/i.test(k)) delete env[k];
   return env;
 }
 /** Starts `exe` as Explorer does, through PowerShell's Start-Process (ShellExecute): no console, its own folder as
@@ -522,16 +524,17 @@ export function under(procs, dirs, ascii = null) {
 }
 export const runningFrom = async (dirs, ascii = null) => under(await allProcesses(), dirs, ascii);
 
-// The app first, so it cannot start START.bat again; START.bat next, so it cannot restart the control
-// process (Node in a 3.0 install); that before the supervisor, so its launcher cannot relaunch it.
+// The app first, so it cannot start a keeper; the keeper next, so it cannot restart the control process; then a
+// START.bat (a 3.2 install's); the control process before the supervisor, so its launcher cannot relaunch it.
 // streamloop.exe ranks by its mode (the census's `mode`, else its command line alone).
-const KILL_ORDER = ['streamloop.exe detach', 'streamloop.exe ui', 'cmd.exe', 'node.exe', 'streamloop.exe control', 'streamloop.exe launch', 'streamloop.exe supervisor', 'streamloop-supervisor.exe', 'streamloop-pot.exe'];
-export async function killAll(procs) {
+const KILL_ORDER = ['streamloop.exe detach', 'streamloop.exe ui', 'streamloop.exe keeper', 'cmd.exe', 'node.exe', 'streamloop.exe control', 'streamloop.exe launch', 'streamloop.exe supervisor', 'streamloop-supervisor.exe', 'streamloop-pot.exe'];
+const taskkill = (pid) => run('taskkill', ['/F', '/T', '/PID', String(pid)]);
+export async function killAll(procs, { kill = taskkill } = {}) {
   const key = (p) => { const name = String(p.Name).toLowerCase(); return name === 'streamloop.exe' ? `${name} ${p.mode ?? exeMode(p.CommandLine)}` : name; };
   const rank = (p) => { const i = KILL_ORDER.indexOf(key(p)); return i < 0 ? KILL_ORDER.length : i; };
   const killed = [];
   for (const p of [...procs].sort((a, b) => rank(a) - rank(b))) {
-    await run('taskkill', ['/F', '/T', '/PID', String(p.ProcessId)]);
+    await kill(p.ProcessId);
     killed.push(`${p.Name} ${p.ProcessId}`);
   }
   return killed;
@@ -577,12 +580,12 @@ export async function listenerPath(port) {
   return r.stdout.trim() || null;
 }
 
-/** First in a teardown, since a tool that interrupts can end this process within seconds. START.bat goes with
- *  its Node; /shutdown goes only to a listener whose exe lies under `installDirs`, as other sessions use 4417. */
-export async function quickStop(bats, installDirs, { port = 4417, findListener = listenerPath } = {}) {
-  const started = bats.filter(Boolean);
-  for (const b of started) if (b.exitCode === null) await run('taskkill', ['/F', '/T', '/PID', String(b.pid)]);
-  if (started.length === 0) return { shutdown: false, why: 'this harness started no START.bat' };
+/** First in a teardown, since a tool that interrupts can end this process within seconds. The keepers running from
+ *  `installDirs` and any START.bat go first, so nothing starts the control process again; /shutdown goes only to a
+ *  listener whose exe lies under `installDirs`, as other sessions use 4417. */
+export async function quickStop(bats, installDirs, { port = 4417, findListener = listenerPath, list = allProcesses, kill = taskkill } = {}) {
+  for (const b of bats.filter(Boolean)) if (b.exitCode === null) await kill(b.pid);
+  for (const k of under(await list(), installDirs).filter((p) => (p.mode ?? exeMode(p.CommandLine)) === 'keeper')) await kill(k.ProcessId);
   const path = await findListener(port);
   const ours = path !== null && installDirs.some((d) => path.toLowerCase().startsWith(`${d.toLowerCase()}\\`));
   if (!ours) return { shutdown: false, why: path === null ? `nothing listens on ${port}` : `the ${port} listener runs from outside this harness's installs` };
@@ -622,18 +625,20 @@ for (const s of ['SIGINT', 'SIGTERM', 'SIGBREAK']) process.on(s, () => void inte
 
 // The test releases, shared by install-session.mjs and crates/ui/scripts/ui-session.mjs
 
-/** The test builds after release `version`: N+1 to N+4 and the two broken N+1s, and the next minor version's
- *  .0 and .1, which a released install lands in the `from312` run. A dev version counts from its release number. */
+/** The test builds after release `version`: N+1 to N+4, the two broken N+1s, `partChange` (an N+1 whose manifest
+ *  lists another slate), and the next minor version's .0 and .1, which a released install lands in the `from312` run.
+ *  A build with `slate: true` lists a re-muxed slate of its own version. A dev version counts from its release number. */
 export function variantsAfter(version) {
   const [major, minor, patch] = version.split('-')[0].split('.').map(Number);
   const v = (k) => `${major}.${minor}.${patch + k}`;
   return {
     n1: { version: v(1) },
-    'n1-supervisor-fails': { version: v(1), feature: 'test-supervisor-fails' },
-    'n1-control-fails': { version: v(1), feature: 'test-control-fails' },
-    n2: { version: v(2) },
-    n3: { version: v(3) },
-    n4: { version: v(4) },
+    partChange: { version: v(1), slate: true },
+    'n1-supervisor-fails': { version: v(1), feature: 'test-supervisor-fails', slate: true },
+    'n1-control-fails': { version: v(1), feature: 'test-control-fails', slate: true },
+    n2: { version: v(2), slate: true },
+    n3: { version: v(3), slate: true },
+    n4: { version: v(4), slate: true },
     'next-minor': { version: `${major}.${minor + 1}.0` },
     'next-minor-1': { version: `${major}.${minor + 1}.1` },
   };
@@ -700,23 +705,97 @@ export async function buildVariants({ repo, serve, ids = Object.keys(VARIANTS) }
   return built;
 }
 
-/** The release list a control process reads (STREAMLOOP_TEST_RELEASES), written to `file`: GitHub's shape,
- *  each build's assets on 127.0.0.1:ASSET_PORT. */
-export function writeReleaseList(file, ids) {
+/** A signing key for the test releases: the public half as base64 (what STREAMLOOP_TEST_RELEASE_KEY takes) and a
+ *  `sign` that answers the base64 Ed25519 signature of some bytes. */
+export function makeTestKey() {
+  const { privatePem, publicKeyB64 } = makeTestKeyPair();
+  return { publicB64: publicKeyB64, sign: (bytes) => signManifest(bytes, privatePem) };
+}
+
+const SLATE = 'supervisor/slate.mp4';
+const ffmpegRunner = async (args) => (await run(FFMPEG, args, { cwd: tmpdir(), timeout: 120_000 })).status;
+
+/** One slate per version, re-muxed from `source` without re-encoding and with `comment=<version>` set, so its bytes
+ *  and SHA-256 differ from the source's. Each file is put in `serve`\parts\ under its asset name. `runner(args)`
+ *  runs ffmpeg and answers its exit code; it is ffmpeg itself unless a test hands in another. Answers
+ *  `{ [version]: { asset, sha256, size } }`. */
+export async function buildSlates({ source, serve, versions, runner = ffmpegRunner }) {
+  const dir = join(serve, 'parts');
+  mkdirSync(dir, { recursive: true });
+  const slates = {};
+  for (const version of versions) {
+    const temp = join(dir, `slate-${version}.tmp.mp4`);
+    const code = await runner(['-y', '-i', source, '-c', 'copy', '-metadata', `comment=${version}`, temp]);
+    if (code !== 0) throw new Stop(`the slate re-mux for ${version} failed (exit ${code})`);
+    const bytes = readFileSync(temp);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const asset = partAssetName(SLATE, version, sha256);
+    renameSync(temp, join(dir, asset));
+    slates[version] = { asset, sha256, size: bytes.length };
+  }
+  return slates;
+}
+
+/** dist's own build as the release list's base: its version from package.json, its exe copied to `serve`\base\ and
+ *  its exe and parts as dist's manifest lists them. The parts' files stay in `dist`\parts\, where assetHost looks. */
+export function prepareBase({ dist, serve }) {
+  const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
+  const manifest = JSON.parse(readFileSync(join(dist, `streamloop-v${version}.json`), 'utf8'));
+  mkdirSync(join(serve, 'base'), { recursive: true });
+  copyFileSync(join(dist, exeName(version)), join(serve, 'base', exeName(version)));
+  return {
+    version,
+    exe: { sha256: manifest.exe.sha256, size: manifest.exe.size },
+    parts: manifest.parts.map(({ path, version: v, sha256, size, update }) => ({ path, version: v, sha256, size, update })),
+  };
+}
+
+/** The release list a control process reads (STREAMLOOP_TEST_RELEASES), written to `file`: GitHub's shape. Each
+ *  build in `ids`, and the base (dist's own build, whose manifest `streamloop.exe install` and repair fetch), has
+ *  three assets: its exe, its manifest and the manifest's signature by `key`. The manifests are written to
+ *  `serve`\<id>\ beside the exe; their part urls are `http://127.0.0.1:ASSET_PORT/parts/<asset>`. A build with
+ *  `slate: true` lists the re-muxed slate of its version from `slates`; every other part, and the slate of a build
+ *  without the flag, is the base's. `builds` holds each id's `{ sha256, bytes }` as buildVariants answers. */
+export function writeReleaseList(file, ids, key, { serve, base, builds, slates = {} }) {
+  const entry = (id, version, exe, parts) => {
+    const { manifest } = buildManifest({ version, exe: { name: exeName(version), ...exe }, parts, previous: null });
+    for (const p of manifest.parts) p.url = `http://127.0.0.1:${ASSET_PORT}/parts/${partAssetName(p.path, p.version, p.sha256)}`;
+    const bytes = Buffer.from(JSON.stringify(manifest, null, 2));
+    const json = `streamloop-v${version}.json`;
+    mkdirSync(join(serve, id), { recursive: true });
+    writeFileSync(join(serve, id, json), bytes);
+    writeFileSync(join(serve, id, `${json}.sig`), key.sign(bytes));
+    const files = [exeName(version), json, `${json}.sig`];
+    return { tag_name: `v${version}`, draft: false, prerelease: true, html_url: '', assets: files.map((f) => ({ name: f, browser_download_url: `http://127.0.0.1:${ASSET_PORT}/${id}/${f}` })) };
+  };
   const list = ids.map((id) => {
-    const v = VARIANTS[id].version;
-    const files = [`streamloop-v${v}.zip`, exeName(v), `${exeName(v)}.sha256`];
-    return { tag_name: `v${v}`, draft: false, prerelease: true, html_url: '', assets: files.map((f) => ({ name: f, browser_download_url: `http://127.0.0.1:${ASSET_PORT}/${id}/${f}` })) };
+    const { version, slate } = VARIANTS[id];
+    const own = slate ? slates[version] : null;
+    if (slate && !own) throw new Stop(`no re-muxed slate for ${id} (${version})`);
+    const parts = base.parts.map((p) => (own && p.path === SLATE ? { ...p, version, sha256: own.sha256, size: own.size } : p));
+    return entry(id, version, { sha256: builds[id].sha256, size: builds[id].bytes }, parts);
   });
+  list.push(entry('base', base.version, base.exe, base.parts));
   writeFileSync(file, JSON.stringify(list, null, 2));
   return file;
 }
 
-/** The release host: serves `serve`\<id>\<file> for the test builds and pushes each request to `log`. */
-export function assetHost(serve, log) {
+/** Runs `exe install --dir DIR` as a user would, from the temp folder, with `env` added to this process's
+ *  environment (the test switches among them). Answers `{ status, stdout, stderr }`. */
+export async function installWithExe(exe, dir, env = {}, { runner = run } = {}) {
+  const r = await runner(exe, ['install', '--dir', dir], { cwd: tmpdir(), env: { ...process.env, ...env }, encoding: 'utf8', timeout: 600_000 });
+  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+}
+
+/** The release host: serves `serve`\<id>\<file> for the test builds and the base, and `/parts/<asset>` from the first
+ *  of `partsDirs` that holds it, and pushes each request to `log`. A path with `..` or an unknown id is a 404. */
+export function assetHost(serve, log, { partsDirs = [join(serve, 'parts')] } = {}) {
   return http.createServer((req, res) => {
     const parts = decodeURIComponent(new URL(req.url, 'http://127.0.0.1').pathname).split('/').filter(Boolean);
-    const file = parts.length === 2 && parts[0] in VARIANTS && !parts[1].includes('..') ? join(serve, parts[0], parts[1]) : null;
+    const clean = parts.length === 2 && !parts[1].includes('..') && !/[\\/]/.test(parts[1]);
+    let file = null;
+    if (clean && (parts[0] in VARIANTS || parts[0] === 'base')) file = join(serve, parts[0], parts[1]);
+    else if (clean && parts[0] === 'parts') file = partsDirs.map((d) => join(d, parts[1])).find((f) => existsSync(f)) ?? null;
     const row = { ms: Date.now(), at: iso(), method: req.method, path: req.url };
     if (!file || !existsSync(file)) {
       res.writeHead(404).end();

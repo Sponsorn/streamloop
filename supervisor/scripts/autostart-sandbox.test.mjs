@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
-import { autostartSandbox, testKeyDeleteArgs, testKeyName, testValueAddArgs, uninstallKeyOf } from './lib.mjs';
+import { installSandbox, testKeyDeleteArgs, testKeyName, testValueAddArgs, uninstallKeyOf } from './lib.mjs';
 
 const PREFIX = String.raw`Software\StreamLoopTest-`;
 
@@ -68,7 +68,7 @@ describe('the autostart test key', () => {
 
   test('is removed from the registry when the sandbox cleans up', () => {
     // Arrange
-    const box = autostartSandbox();
+    const box = installSandbox();
     const add = spawnSync('reg.exe', ['add', `HKCU\\${box.key}\\Run`, '/v', 'StreamLoop', '/d', 'x', '/f'], { windowsHide: true });
     const before = spawnSync('reg.exe', ['query', `HKCU\\${box.key}`], { windowsHide: true }).status;
     // Act
@@ -83,7 +83,7 @@ describe('the autostart test key', () => {
 
   test('keeps the Uninstall entry under the test key and the Start menu links in a temp folder', () => {
     // Arrange, act
-    const box = autostartSandbox();
+    const box = installSandbox();
     // Assert
     expect(process.env.STREAMLOOP_TEST_UNINSTALL_KEY).toBe(`${box.key}\\Uninstall\\StreamLoop`);
     expect(process.env.STREAMLOOP_TEST_UNINSTALL_KEY).toBe(uninstallKeyOf(box.key));
@@ -95,7 +95,7 @@ describe('the autostart test key', () => {
 
   test('removes the Uninstall entry and the Start menu folder when the sandbox cleans up', () => {
     // Arrange
-    const box = autostartSandbox();
+    const box = installSandbox();
     const add = spawnSync('reg.exe', ['add', `HKCU\\${box.uninstallKey}`, '/v', 'DisplayName', '/d', 'x', '/f'], { windowsHide: true });
     writeFileSync(join(box.startMenuDir, 'StreamLoop.lnk'), 'link');
     const before = spawnSync('reg.exe', ['query', `HKCU\\${box.uninstallKey}`], { windowsHide: true }).status;
@@ -106,6 +106,37 @@ describe('the autostart test key', () => {
     expect(add.status).toBe(0);
     expect(before).toBe(0);
     expect(after).not.toBe(0);
+    expect(existsSync(box.startMenuDir)).toBe(false);
+  });
+
+  test('sets the release key to the one it is given, or to a new public key, and returns it', () => {
+    // Arrange, act
+    const given = installSandbox({ releaseKey: 'AAAA' });
+    const keyGiven = process.env.STREAMLOOP_TEST_RELEASE_KEY;
+    given.cleanup();
+    const made = installSandbox();
+    const keyMade = process.env.STREAMLOOP_TEST_RELEASE_KEY;
+    made.cleanup();
+    // Assert
+    expect(keyGiven).toBe('AAAA');
+    expect(given.releaseKey).toBe('AAAA');
+    expect(keyMade).toBe(made.releaseKey);
+    expect(Buffer.from(made.releaseKey, 'base64')).toHaveLength(32);
+  });
+
+  test('installSandbox sets the three switches and removes the test keys', () => {
+    // Arrange
+    const box = installSandbox();
+    const env = { uninstall: process.env.STREAMLOOP_TEST_UNINSTALL_KEY, menu: process.env.STREAMLOOP_TEST_START_MENU_DIR, release: process.env.STREAMLOOP_TEST_RELEASE_KEY };
+    const add = spawnSync('reg.exe', ['add', `HKCU\\${box.key}\\Run`, '/v', 'StreamLoop', '/d', 'x', '/f'], { windowsHide: true });
+    // Act
+    box.cleanup();
+    // Assert
+    expect(env.uninstall).toBe(uninstallKeyOf(box.key));
+    expect(env.menu).toBe(box.startMenuDir);
+    expect(env.release).toBe(box.releaseKey);
+    expect(add.status).toBe(0);
+    expect(spawnSync('reg.exe', ['query', `HKCU\\${box.key}`], { windowsHide: true }).status).not.toBe(0);
     expect(existsSync(box.startMenuDir)).toBe(false);
   });
 });

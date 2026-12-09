@@ -24,7 +24,7 @@ import { join, relative, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import net from 'node:net';
-import { dailyFiles, EVENTS, TOKEN_PORT, TOKEN_PORT_TAKEN, FFMPEG, FFPROBE, PLAYLIST, redact, leaks, withModes, autostartSandbox } from './lib.mjs';
+import { dailyFiles, EVENTS, TOKEN_PORT, TOKEN_PORT_TAKEN, FFMPEG, FFPROBE, PLAYLIST, redact, leaks, withModes, installSandbox } from './lib.mjs';
 import { makeDevRoot } from './dev-root.mjs';
 
 // Every child hidden: nothing this script starts may show a window.
@@ -42,7 +42,7 @@ if (!['A', 'B', 'C', 'freeze', 'treekill', 'smoke'].includes(RUN) || !Number.isI
 }
 const REPO = fileURLToPath(new URL('../..', import.meta.url));
 // Autostart goes to a test key and a temp Startup folder, never the user's own entries.
-autostartSandbox();
+installSandbox();
 const TOOLS = join(REPO, 'spikes', 'tools');
 const KEY = 'live_DUMMYKEY_stage3';
 const API = `http://127.0.0.1:${PORT}/api`;
