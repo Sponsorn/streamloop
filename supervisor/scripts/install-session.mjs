@@ -1700,7 +1700,6 @@ async function runRollbackKeeper(r) {
   const tN1Sup = when(w, 'sup', tStart, (v) => v?.version === V1);
   const recovered = await waitFor('the keeper\'s [RECOVER] line', async () => (keeperLog().includes(RECOVER) ? true : null), 120_000, 250);
   const tRecover = Date.now();
-  const tSwapBack = when(w, 'files', tStart, (v) => v?.bad === true);
   // N+1's control process never answers, so the first after the old one went is N's again.
   const tOldGone = when(w, 'control', tStart, (v) => v === null);
   const tNControl = await waitFor(`${VERSION}'s control process`, async () => (tOldGone === null ? null : when(w, 'control', tOldGone, (v) => v?.current === VERSION)), 90_000, 250);
@@ -1712,6 +1711,8 @@ async function runRollbackKeeper(r) {
   const after = await snapshot();
   // N+1's control process never answered, so the app from before stays.
   const appStays = await appFollowed(w, ctx, { from: tNControl.value, version: VERSION, label: 'the keeper\'s rollback', follows: false, windowOpen: true });
+  // Read only now: the keeper logs [RECOVER] within a millisecond of its swap, before the watch's next look.
+  const tSwapBack = when(w, 'files', tStart, (v) => v?.bad === true);
   const files = await rolledBackFiles(w, id, tSwapBack, tNControl.value);
   const kLog = keeperLog();
   const tl = (await timeline()).map((e) => e.message);
