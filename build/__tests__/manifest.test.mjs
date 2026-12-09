@@ -16,7 +16,7 @@ import {
   checkPreviousManifest,
   verifiedPreviousManifest,
   checkTokenServerVersion,
-  tokenServerDiffArgs,
+  tokenServerChanged,
   tokenServerVersion,
   RELEASE_DOWNLOAD_BASE,
 } from '../manifest.mjs';
@@ -413,13 +413,62 @@ describe('checkTokenServerVersion', () => {
   });
 });
 
-describe('tokenServerDiffArgs', () => {
+/** A git that answers `diff` with `diffStatus` (0 for no change) and `ls-files` with `untracked`, recording each call. */
+function fakeGit({ diffStatus = 0, untracked = '' } = {}) {
+  const calls = [];
+  const git = (args) => {
+    calls.push(args);
+    if (args[0] === 'diff' && diffStatus !== 0) throw Object.assign(new Error(`git exited ${diffStatus}`), { status: diffStatus });
+    return args[0] === 'ls-files' ? untracked : '';
+  };
+  return { git, calls };
+}
+
+describe('tokenServerChanged', () => {
   test('compares the tag with the working tree, so a change to the token server counts whether it is committed or not', () => {
+    // Arrange
+    const { git, calls } = fakeGit({ diffStatus: 1 });
+
     // Act
-    const args = tokenServerDiffArgs('v3.2.2');
+    const changed = tokenServerChanged(git, 'v3.2.2');
 
     // Assert
-    expect(args).toEqual(['diff', '--quiet', 'v3.2.2', '--', 'tokenserver', 'vendor/tiny_http']);
+    expect(changed).toBe(true);
+    expect(calls[0]).toEqual(['diff', '--quiet', 'v3.2.2', '--', 'tokenserver', 'vendor/tiny_http']);
+  });
+
+  test('a new file git does not track yet counts as a change', () => {
+    // Arrange
+    const { git, calls } = fakeGit({ untracked: 'tokenserver/src/new.rs\n' });
+
+    // Act
+    const changed = tokenServerChanged(git, 'v3.2.2');
+
+    // Assert
+    expect(changed).toBe(true);
+    expect(calls).toContainEqual(['ls-files', '--others', '--exclude-standard', '--', 'tokenserver', 'vendor/tiny_http']);
+  });
+
+  test('no difference from the tag and no new file is no change', () => {
+    // Arrange
+    const { git } = fakeGit();
+
+    // Act
+    const changed = tokenServerChanged(git, 'v3.2.2');
+
+    // Assert
+    expect(changed).toBe(false);
+  });
+
+  test('a git that fails some other way stops the build', () => {
+    // Arrange
+    const { git } = fakeGit({ diffStatus: 128 });
+
+    // Act
+    const check = () => tokenServerChanged(git, 'v3.2.2');
+
+    // Assert
+    expect(check).toThrow('git exited 128');
   });
 });
 

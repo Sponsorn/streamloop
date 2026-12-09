@@ -175,14 +175,23 @@ export function tokenServerVersion(cargoToml) {
   return cargoToml.match(/^version = "(\d+\.\d+\.\d+)"/m)?.[1] ?? null;
 }
 
+const TOKEN_SERVER_SOURCES = ['tokenserver', 'vendor/tiny_http'];
+
 /**
- * The git arguments that exit 1 when tokenserver/ or vendor/tiny_http/ changed since `tag`. They compare the tag with
- * the working tree, not with HEAD, so an edit not yet committed counts too.
+ * Whether tokenserver/ or vendor/tiny_http/ changed since `tag`, committed or not: the diff runs against the working
+ * tree, and a new file the diff leaves out because git does not track it yet counts too.
+ * @param {(args: string[]) => string} git runs git with `args` and returns its output; throws with `status` on a non-zero exit
  * @param {string} tag
- * @returns {string[]}
+ * @returns {boolean}
  */
-export function tokenServerDiffArgs(tag) {
-  return ['diff', '--quiet', tag, '--', 'tokenserver', 'vendor/tiny_http'];
+export function tokenServerChanged(git, tag) {
+  try {
+    git(['diff', '--quiet', tag, '--', ...TOKEN_SERVER_SOURCES]);
+  } catch (err) {
+    if (err?.status !== 1) throw err;
+    return true;
+  }
+  return git(['ls-files', '--others', '--exclude-standard', '--', ...TOKEN_SERVER_SOURCES]).trim() !== '';
 }
 
 /**
