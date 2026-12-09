@@ -226,10 +226,10 @@ enum Folder {
     /// It holds `app\` and `streamloop.exe`, or only `streamloop.exe.old` when an update was cut off between the
     /// exe's two renames.
     Install,
-    /// It holds only what an uninstall that kept the settings leaves.
+    /// It holds only what an uninstall that kept the settings leaves, with a mark of StreamLoop's (`holds_a_mark`).
     Settings,
-    /// Everything at its top is StreamLoop's own, with no link anywhere: what a removal leaves when Windows still
-    /// held some of its files. It is installed over as an install is.
+    /// Everything at its top is StreamLoop's own, with no link anywhere and a mark of StreamLoop's: what a removal
+    /// leaves when Windows still held some of its files. It is installed over as an install is.
     Leftovers,
     Taken,
 }
@@ -248,10 +248,36 @@ fn folder_kind(layout: &Layout) -> io::Result<Folder> {
     if layout.app_dir.is_dir() && (layout.exe.is_file() || layout.exe_old.is_file()) {
         return Ok(Folder::Install);
     }
+    if !holds_a_mark(layout)? {
+        return Ok(Folder::Taken);
+    }
     if holds_only_settings(layout)? {
         return Ok(Folder::Settings);
     }
     Ok(if holds_only_own(layout)? { Folder::Leftovers } else { Folder::Taken })
+}
+
+/// Whether the root holds a file only StreamLoop writes, so a person's folder whose names merely match StreamLoop's
+/// (`ffmpeg\`, `data\`, `README.txt`) is never installed over and later removed by an uninstall.
+fn holds_a_mark(layout: &Layout) -> io::Result<bool> {
+    for entry in std::fs::read_dir(&layout.root)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if name.starts_with("streamloop.exe.") && uninstall::is_own(&name) && entry.file_type()?.is_file() {
+            return Ok(true);
+        }
+    }
+    if [&layout.saved_manifest, &layout.keeper_record, &layout.twitch_auth].into_iter().any(|p| p.is_file()) {
+        return Ok(true);
+    }
+    Ok(is_streamloops_config(&layout.config))
+}
+
+/// Every config StreamLoop writes holds the `supervisor` section, the default and each save alike.
+fn is_streamloops_config(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else { return false };
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|json| json.get("supervisor").is_some_and(serde_json::Value::is_object))
 }
 
 /// Whether every entry at the top of the root is one of StreamLoop's own (`uninstall::is_own`), with no link at the

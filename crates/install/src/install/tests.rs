@@ -1272,6 +1272,133 @@ fn check_folder_refuses_leftovers_with_a_link_inside() {
 }
 
 #[test]
+fn check_folder_refuses_a_folder_of_the_users_own_ffmpeg_and_yt_dlp() {
+    // Arrange: a streamer's own tools, in folders named as StreamLoop's are
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("tools");
+    write(&dir.join("ffmpeg").join("ffmpeg.exe"), b"the person's ffmpeg");
+    write(&dir.join("yt-dlp").join("yt-dlp.exe"), b"the person's yt-dlp");
+
+    // Act
+    let result = check_folder_with(&dir, &[]);
+
+    // Assert
+    assert_eq!(result, Err(InstallError::FolderNotEmpty));
+}
+
+#[test]
+fn check_folder_refuses_a_folder_holding_only_a_readme() {
+    // Arrange
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("readme");
+    write(&dir.join("README.txt"), b"the person's notes");
+
+    // Act
+    let result = check_folder_with(&dir, &[]);
+
+    // Assert
+    assert_eq!(result, Err(InstallError::FolderNotEmpty));
+}
+
+#[test]
+fn check_folder_refuses_a_data_folder_of_other_files() {
+    // Arrange
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("data-only");
+    write(&dir.join("data").join("notes.txt"), b"the person's notes");
+    write(&dir.join("data").join("cache").join("video.mp4"), b"the person's video");
+
+    // Act
+    let result = check_folder_with(&dir, &[]);
+
+    // Assert
+    assert_eq!(result, Err(InstallError::FolderNotEmpty));
+}
+
+#[test]
+fn check_folder_refuses_a_config_of_another_program_under_app() {
+    // Arrange: another program's app\config.json, alone and beside a tools folder
+    let temp = tempfile::tempdir().unwrap();
+    let alone = temp.path().join("alone");
+    write(&Layout::new(&alone).config, br#"{ "theme": "dark" }"#);
+    let beside = temp.path().join("beside");
+    write(&Layout::new(&beside).config, br#"{ "theme": "dark" }"#);
+    write(&Layout::new(&beside).ffmpeg, b"the person's ffmpeg");
+
+    // Act
+    let results = (check_folder_with(&alone, &[]), check_folder_with(&beside, &[]));
+
+    // Assert
+    assert_eq!(results, (Err(InstallError::FolderNotEmpty), Err(InstallError::FolderNotEmpty)));
+}
+
+#[test]
+fn check_folder_reuses_leftovers_that_hold_any_file_only_streamloop_writes() {
+    // Arrange: a held ffmpeg beside each mark in turn
+    let temp = tempfile::tempdir().unwrap();
+    let marks: [(&str, &[u8]); 8] = [
+        ("streamloop.exe.old", b"exe"),
+        ("streamloop.exe.bad", b"exe"),
+        ("streamloop.exe.old-2", b"exe"),
+        ("streamloop.exe.part", b"exe"),
+        ("data/manifest.json", b"{}"),
+        ("data/keeper.json", b"{}"),
+        ("data/twitch-auth.json", b"{}"),
+        ("app/config.json", DEFAULT_CONFIG.as_bytes()),
+    ];
+    let dirs: Vec<PathBuf> = marks
+        .iter()
+        .enumerate()
+        .map(|(i, (mark, bytes))| {
+            let dir = temp.path().join(format!("left-{i}"));
+            write(&Layout::new(&dir).ffmpeg, b"a held ffmpeg");
+            write(&mark.split('/').fold(dir.clone(), |p, part| p.join(part)), bytes);
+            dir
+        })
+        .collect();
+
+    // Act
+    let results: Vec<_> = dirs.iter().map(|dir| check_folder_with(dir, &[])).collect();
+
+    // Assert
+    assert_eq!(results, vec![Ok(true); marks.len()], "{marks:?}");
+}
+
+#[test]
+fn check_folder_reuses_what_a_removal_left_with_only_streamloops_config_in_it() {
+    // Arrange
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("left");
+    let l = Layout::new(&dir);
+    write(&l.config, DEFAULT_CONFIG.as_bytes());
+    write(&l.ffmpeg, b"a held ffmpeg");
+    write(&dir.join("yt-dlp").join("yt-dlp-2026.12.01.exe"), b"a held yt-dlp copy");
+
+    // Act
+    let result = check_folder_with(&dir, &[]);
+
+    // Assert
+    assert_eq!(result, Ok(true));
+}
+
+#[test]
+fn an_install_whose_exe_was_cut_off_between_its_renames_is_still_an_install_with_no_config() {
+    // Arrange: streamloop.exe.old and an empty app\
+    let f = Fixture::new();
+    let l = f.layout();
+    write(&l.exe_old, b"old exe");
+    std::fs::create_dir_all(&l.app_dir).unwrap();
+
+    // Act
+    let (checked, installed) = (check_folder_with(&f.dir, &[]), f.install());
+
+    // Assert
+    assert_eq!(checked, Ok(true));
+    assert!(installed.is_ok(), "{installed:?}");
+    assert!(f.log().contains("a StreamLoop install"), "{}", f.log());
+}
+
+#[test]
 fn install_into_what_a_cut_off_removal_left_keeps_the_settings_and_replaces_the_rest() {
     // Arrange
     let f = Fixture::new();
