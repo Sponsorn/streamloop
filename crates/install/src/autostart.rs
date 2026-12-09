@@ -68,6 +68,13 @@ impl Registry {
             None => Registry { run: RUN_KEY.to_string(), approved: APPROVED_KEY.to_string() },
         }
     }
+
+    /// `real` with `STREAMLOOP_TEST_AUTOSTART_KEY` when it is set; a value that is empty once its spaces and
+    /// backslashes are trimmed counts as unset.
+    pub fn from_env() -> Registry {
+        let test_key = std::env::var("STREAMLOOP_TEST_AUTOSTART_KEY").ok().filter(|k| !k.trim_matches(|c: char| c == '\\' || c.is_whitespace()).is_empty());
+        Registry::real(test_key.as_deref())
+    }
 }
 
 impl AutostartStore for Registry {

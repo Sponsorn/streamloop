@@ -33,8 +33,7 @@ pub struct RealEnv {
 
 impl RealEnv {
     pub fn new() -> io::Result<RealEnv> {
-        let test_key = std::env::var("STREAMLOOP_TEST_AUTOSTART_KEY").ok().filter(|k| !k.trim_matches(|c: char| c == '\\' || c.is_whitespace()).is_empty());
-        Ok(RealEnv { targets: Targets::from_env()?, autostart: Registry::real(test_key.as_deref()) })
+        Ok(RealEnv { targets: Targets::from_env()?, autostart: Registry::from_env() })
     }
 }
 
@@ -56,7 +55,7 @@ impl InstallEnv for RealEnv {
     }
 
     fn quit(&self, root: &Path) -> Result<(), QuitError> {
-        quit_install(root, STOP_WAIT, APP_EXIT_WAIT)
+        quit_and_wait(root)
     }
 
     fn app_runs(&self, root: &Path) -> bool {
@@ -106,6 +105,11 @@ pub(super) fn status_answers(port: u16) -> bool {
 fn port_held_elsewhere(root: &Path, port: u16) -> bool {
     let Some(image) = procs::pid_on_port(port).and_then(image_path) else { return false };
     image.parent().is_some_and(|dir| !same_path(dir, root))
+}
+
+/// Quits the install at `root` as the app's Quit does, with a minute for its keeper and 10 s for its app to let go.
+pub fn quit_and_wait(root: &Path) -> Result<(), QuitError> {
+    quit_install(root, STOP_WAIT, APP_EXIT_WAIT)
 }
 
 /// Quits the control process until the keeper lets go of its mutex (a keeper's restart is quit in turn), then gives

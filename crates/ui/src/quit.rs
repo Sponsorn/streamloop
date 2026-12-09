@@ -171,7 +171,7 @@ pub fn wait_for_the_port_to_close(shell: &Shell, cx: &mut App) {
 }
 
 /// Ends the app. The window state is saved and the tray icon dropped before GPUI quits.
-fn quit_app(shell: &Shell, cx: &mut App) {
+pub(crate) fn quit_app(shell: &Shell, cx: &mut App) {
     save_window_state(cx);
     end_app(shell, cx);
 }

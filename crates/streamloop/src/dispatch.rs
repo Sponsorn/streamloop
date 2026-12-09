@@ -8,6 +8,7 @@ pub enum Mode {
     Detach,
     Keeper,
     Install,
+    Uninstall,
     Supervisor,
     Launch,
     Check,
@@ -17,11 +18,15 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// Whether this mode attaches to the console of the process that started it (`console::attach_parent`).
-    /// `launch` and `supervisor` never do, so the supervisor cannot be on START.bat's console and closing
-    /// that window cannot end it.
-    pub fn attaches_to_console(self) -> bool {
-        matches!(self, Mode::Control | Mode::Install | Mode::Check | Mode::Protect | Mode::Version | Mode::ReleaseKey)
+    /// Whether this mode, with the arguments after its word, attaches to the console of the process that
+    /// started it (`console::attach_parent`). `launch` and `supervisor` never do, so the supervisor cannot be
+    /// on START.bat's console and closing that window cannot end it. `uninstall` does only with `--quiet`: its
+    /// dialog and its temp copy have no console.
+    pub fn attaches_to_console(self, rest: &[String]) -> bool {
+        match self {
+            Mode::Uninstall => rest.iter().any(|a| a == "--quiet"),
+            _ => matches!(self, Mode::Control | Mode::Install | Mode::Check | Mode::Protect | Mode::Version | Mode::ReleaseKey),
+        }
     }
 }
 
@@ -34,6 +39,7 @@ pub fn pick(args: &[String], start_set: bool) -> (Mode, Vec<String>) {
         Some("detach") => Mode::Detach,
         Some("keeper") => Mode::Keeper,
         Some("install") => Mode::Install,
+        Some("uninstall") => Mode::Uninstall,
         Some("supervisor") => Mode::Supervisor,
         Some("launch") => Mode::Launch,
         Some("check") => Mode::Check,
@@ -120,6 +126,7 @@ mod tests {
             ("detach", Mode::Detach),
             ("keeper", Mode::Keeper),
             ("install", Mode::Install),
+            ("uninstall", Mode::Uninstall),
             ("supervisor", Mode::Supervisor),
             ("launch", Mode::Launch),
             ("check", Mode::Check),
@@ -162,10 +169,26 @@ mod tests {
             (Mode::Keeper, false),
             (Mode::Launch, false),
             (Mode::Supervisor, false),
+            (Mode::Uninstall, false),
         ] {
             // Act + Assert
-            assert_eq!(mode.attaches_to_console(), attaches, "{mode:?}");
+            assert_eq!(mode.attaches_to_console(&[]), attaches, "{mode:?}");
         }
+    }
+
+    #[test]
+    fn uninstall_attaches_to_a_console_only_with_quiet() {
+        // Arrange
+        let quiet = args(&["uninstall", "--quiet", "--remove-settings"]);
+        let dialog = args(&["uninstall"]);
+        let finish = args(&["uninstall", "--finish", r"C:\SL", "--wait", "4200"]);
+
+        // Act
+        let picked = [pick(&quiet, false), pick(&dialog, false), pick(&finish, true)];
+
+        // Assert
+        let attaches: Vec<(Mode, bool)> = picked.iter().map(|(mode, rest)| (*mode, mode.attaches_to_console(rest))).collect();
+        assert_eq!(attaches, [(Mode::Uninstall, true), (Mode::Uninstall, false), (Mode::Uninstall, false)]);
     }
 
     #[test]
@@ -180,7 +203,7 @@ mod tests {
         for (mode, rest) in picked {
             assert_eq!(mode, Mode::Keeper);
             assert_eq!(rest, args(&["--root", "D"]));
-            assert!(!mode.attaches_to_console());
+            assert!(!mode.attaches_to_console(&rest));
         }
     }
 }

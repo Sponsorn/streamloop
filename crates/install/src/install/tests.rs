@@ -1126,3 +1126,61 @@ fn check_folder_tells_a_new_folder_an_install_and_a_folder_with_other_files() {
     // Assert
     assert_eq!(results, (Ok(false), Ok(true), Err(InstallError::FolderNotEmpty)));
 }
+
+/// What an uninstall that kept the settings leaves: the settings, the sign-in and an empty logs folder.
+fn kept_settings(dir: &Path) {
+    let l = Layout::new(dir);
+    write(&l.config, OLD_CONFIG.as_bytes());
+    write(&l.twitch_auth, br#"{"channel":{"login":"kept"}}"#);
+    std::fs::create_dir_all(&l.app_logs).unwrap();
+}
+
+#[test]
+fn check_folder_reuses_a_folder_holding_only_kept_settings_and_refuses_one_with_more() {
+    // Arrange
+    let temp = tempfile::tempdir().unwrap();
+    let kept = temp.path().join("kept");
+    kept_settings(&kept);
+    let only_auth = temp.path().join("only-auth");
+    write(&Layout::new(&only_auth).twitch_auth, b"{}");
+    let more = temp.path().join("more");
+    kept_settings(&more);
+    write(&more.join("data").join("notes.txt"), b"mine");
+    let linked = temp.path().join("linked");
+    kept_settings(&linked);
+    let status = procs::command(std::env::var_os("ComSpec").unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into()))
+        .arg("/d")
+        .arg("/c")
+        .arg("mklink")
+        .arg("/J")
+        .arg(linked.join("data").join("elsewhere"))
+        .arg(temp.path())
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    // Act
+    let results = (check_folder(&kept), check_folder(&only_auth), check_folder(&more), check_folder(&linked));
+
+    // Assert
+    assert_eq!(results, (Ok(true), Ok(true), Err(InstallError::FolderNotEmpty), Err(InstallError::FolderNotEmpty)));
+}
+
+#[test]
+fn install_into_a_folder_holding_only_kept_settings_keeps_both_files() {
+    // Arrange
+    let f = Fixture::new();
+    kept_settings(&f.dir);
+
+    // Act
+    let installed = f.install();
+
+    // Assert
+    assert!(installed.is_ok(), "{installed:?}");
+    let l = f.layout();
+    assert_eq!(read(&l.config), OLD_CONFIG.as_bytes());
+    assert_eq!(read(&l.twitch_auth), br#"{"channel":{"login":"kept"}}"#);
+    assert_eq!(read(&l.exe), NEW_EXE);
+    assert!(f.log().contains("settings of an earlier install"), "{}", f.log());
+}

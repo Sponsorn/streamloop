@@ -26,6 +26,7 @@ pub mod theme;
 pub mod tray;
 pub mod twitch_signin;
 pub mod ui_log;
+pub mod uninstall_window;
 pub mod update;
 pub mod videos;
 pub mod webhooks;
@@ -34,6 +35,7 @@ pub mod window_state;
 pub mod wizard;
 
 pub use install_window::{InstallerOptions, run as run_installer};
+pub use uninstall_window::{UninstallerOptions, run as run_uninstaller};
 
 use std::{
     path::{Path, PathBuf},
@@ -173,10 +175,14 @@ pub fn run(opts: UiOptions) {
             root,
             at_ms: chrono::Utc::now().timestamp_millis(),
         });
-    // The show signal arrives on a thread of its own; GPUI's main thread takes it from this channel.
+    // The show and quit signals arrive on threads of their own; GPUI's main thread takes them from these channels.
     let (show_tx, show_rx) = async_channel::unbounded::<()>();
     instance.on_show(move || {
         let _ = show_tx.send_blocking(());
+    });
+    let (quit_tx, quit_rx) = async_channel::unbounded::<()>();
+    instance.on_quit(move || {
+        let _ = quit_tx.send_blocking(());
     });
     let shell = Shell::new(Client(api), &opts);
     let tray_only = opts.tray;
@@ -192,6 +198,7 @@ pub fn run(opts: UiOptions) {
             let tray = Tray::new(cx, move |event, cx| on_tray_event(event, cx, &events));
             attach_tray(&shell, tray, log_dir.as_deref());
             begin(cx, &shell, tray_only);
+            serve_quit_signal(cx, shell.clone(), quit_rx);
             serve_show_signal(cx, shell, show_rx);
             cx.activate(true);
         });
@@ -317,6 +324,17 @@ pub(crate) fn serve_show_signal(cx: &mut App, shell: Shell, show: async_channel:
     cx.spawn(async move |cx| {
         while show.recv().await.is_ok() {
             cx.update(|cx| show_main_window(cx, &shell));
+        }
+    })
+    .detach();
+}
+
+/// Ends the app at the install's quit signal, as its own Quit ends: the window state saved, the tray icon dropped.
+/// Whoever signalled has quit StreamLoop already, so nothing is sent to it.
+pub(crate) fn serve_quit_signal(cx: &mut App, shell: Shell, quit: async_channel::Receiver<()>) {
+    cx.spawn(async move |cx| {
+        if quit.recv().await.is_ok() {
+            cx.update(|cx| quit::quit_app(&shell, cx));
         }
     })
     .detach();
@@ -1331,6 +1349,53 @@ On air for 1h 2m")
         assert!(lock.is_none(), "the second start exits");
         assert_eq!(show.recv_timeout(Duration::from_secs(5)), Ok(()));
         drop(first);
+    }
+
+    #[gpui::test]
+    fn the_app_quits_on_the_quit_event(cx: &mut TestAppContext) {
+        // Arrange: the window is open and resized since it opened
+        let fake = FakeApi::new();
+        answer_polls(&fake);
+        let dir = StateDir::new("quit-event");
+        let path = dir.file();
+        let shell = saving_to(fake.clone(), &path);
+        let tray = record_tray(&shell);
+        let (_, window) = open_shell(cx, &shell, None);
+        let (quit, signals) = async_channel::unbounded();
+        cx.update(|cx| serve_quit_signal(cx, shell.clone(), signals));
+        cx.executor().advance_clock(SETTLED);
+        cx.simulate_window_resize(window, size(px(900.), px(700.)));
+
+        // Act
+        quit.try_send(()).unwrap();
+        cx.run_until_parked();
+
+        // Assert
+        assert!(tray.borrow().dropped, "the app ends as its own Quit ends");
+        let saved = window_state::load(&path);
+        assert_eq!((saved.width, saved.height), (Some(900.), Some(700.)), "the window state was saved");
+        assert!(fake.posts().is_empty(), "whoever signalled has quit StreamLoop already");
+    }
+
+    #[gpui::test]
+    fn the_quit_event_ends_an_app_with_no_window_open(cx: &mut TestAppContext) {
+        // Arrange: a tray start
+        let fake = FakeApi::new();
+        answer_polls(&fake);
+        let shell = test_support::shell(fake.clone());
+        let tray = record_tray(&shell);
+        cx.update(|cx| begin(cx, &shell, true));
+        let (quit, signals) = async_channel::unbounded();
+        cx.update(|cx| serve_quit_signal(cx, shell.clone(), signals));
+
+        // Act
+        quit.try_send(()).unwrap();
+        cx.run_until_parked();
+
+        // Assert
+        assert!(tray.borrow().dropped);
+        assert!(cx.windows().is_empty(), "no window opened for it");
+        assert!(fake.posts().is_empty());
     }
 
     #[gpui::test]

@@ -1,7 +1,7 @@
 //! One exe. The first argument names the mode (`dispatch::pick`): `supervisor`, `launch`, `protect` and
 //! `check` run the supervisor crate, `control` the control process, `ui` the app, `keeper` the keeper that
-//! restarts the control process, `install` the install without a window. Without a mode word it is the control
-//! process under START.bat and the app otherwise.
+//! restarts the control process, `install` the install without a window, `uninstall` the removal Settings, Apps
+//! runs. Without a mode word it is the control process under START.bat and the app otherwise.
 //!
 //! A Windows GUI program, so a double-click opens no console; the console modes attach to their parent's.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
@@ -20,7 +20,7 @@ fn main() {
     let (mode, rest) = dispatch::pick(&argv, dispatch::start_set());
     // First, so the control process's Ctrl+C and console-close listeners and the handles it keeps from
     // its children are the attached console's.
-    if mode.attaches_to_console() {
+    if mode.attaches_to_console(&rest) {
         streamloop_common::console::attach_parent();
     }
     let code = match mode {
@@ -33,6 +33,7 @@ fn main() {
         Mode::Detach => detach::detach_main(rest),
         Mode::Keeper => keeper::keeper_main(rest),
         Mode::Install => streamloop_install::cli::install_main(rest),
+        Mode::Uninstall => streamloop_install::uninstall::uninstall_main(rest, &uninstall_dialog),
         Mode::Version => {
             println!("{VERSION}");
             0
@@ -45,6 +46,14 @@ fn main() {
         Mode::Control => streamloop_control::app::run(rest),
     };
     std::process::exit(code);
+}
+
+/// The dialog of `streamloop.exe uninstall`, for the install in `root`.
+fn uninstall_dialog(root: std::path::PathBuf) {
+    streamloop_ui::run_uninstaller(streamloop_ui::UninstallerOptions {
+        root,
+        uninstaller: std::sync::Arc::new(streamloop_ui::uninstall_window::RealUninstaller),
+    });
 }
 
 /// A test build's mode that exits at start, so the harness can prove a rollback.

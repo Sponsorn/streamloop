@@ -242,3 +242,60 @@ fn streamloop_exe_install_with_a_bad_argument_exits_64() {
     assert!(stderr.contains("streamloop.exe install [--dir DIR] [--no-autostart]"), "{stderr}");
     assert_eq!(out.status.code(), Some(64));
 }
+
+#[test]
+fn streamloop_exe_uninstall_quiet_without_an_install_exits_1() {
+    // Arrange: this exe copied into a folder of files with no app folder, so its folder is no install, and every
+    // place an uninstall writes kept to test keys and the sandbox
+    let sandbox = std::env::temp_dir().join(format!("sl-cli-uninstall-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&sandbox);
+    let dir = sandbox.join("Åsa Öberg").join("Not StreamLoop");
+    let temp = sandbox.join("temp");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::write(dir.join("notes.txt"), "mine").unwrap();
+    let copy = dir.join("streamloop.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_streamloop"), &copy).unwrap();
+    let tag = format!("{}-uninstall", std::process::id());
+
+    // Act
+    let out = Command::new(&copy)
+        .args(["uninstall", "--quiet"])
+        .env_remove("STREAMLOOP_START")
+        .env("STREAMLOOP_TEST_UNINSTALL_KEY", format!(r"Software\StreamLoopTest-cli-{tag}\Uninstall\StreamLoop"))
+        .env("STREAMLOOP_TEST_START_MENU_DIR", sandbox.join("start-menu"))
+        .env("STREAMLOOP_TEST_AUTOSTART_KEY", format!(r"Software\StreamLoopTest-cli-{tag}"))
+        .env("TEMP", &temp)
+        .env("TMP", &temp)
+        .output()
+        .unwrap();
+
+    // Assert
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    files.sort();
+    let copies: Vec<_> = std::fs::read_dir(&temp)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("streamloop-uninstall-"))
+        .collect();
+    let log = std::fs::read_to_string(temp.join("streamloop-uninstall.log")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&sandbox);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert_eq!(stderr.trim_end(), format!("StreamLoop could not be removed: {} does not hold a StreamLoop install. Nothing was changed.", dir.display()));
+    assert_eq!(files, ["notes.txt", "streamloop.exe"], "nothing was removed");
+    assert!(copies.is_empty(), "no copy was made: {copies:?}");
+    assert!(log.contains("does not hold a StreamLoop install"), "{log}");
+}
+
+#[test]
+fn streamloop_exe_uninstall_with_a_bad_argument_exits_64() {
+    // Act
+    let out = exe().args(["uninstall", "--bogus"]).output().unwrap();
+
+    // Assert
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("streamloop.exe uninstall [--quiet] [--remove-settings]"), "{stderr}");
+    assert_eq!(out.status.code(), Some(64));
+}

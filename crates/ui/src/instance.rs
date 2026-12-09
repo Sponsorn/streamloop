@@ -1,5 +1,6 @@
-//! One app per install: a named mutex that exists while an app of the install runs, and a named
-//! auto-reset event through which a second start asks that app to show its window.
+//! One app per install: a named mutex that exists while an app of the install runs, a named auto-reset
+//! event through which a second start asks that app to show its window, and another through which an
+//! install or an uninstall that has quit StreamLoop asks the app to end.
 
 use std::{
     path::Path,
@@ -24,6 +25,9 @@ pub struct Instance {
     /// Held from the claim on, so a show signal sent before `on_show` waits in the event.
     show: sys::Handle,
     show_name: String,
+    /// `Local\StreamLoop-quit-H`, made at the claim: an install or an uninstall sets it only when it exists.
+    quit: sys::Handle,
+    quit_name: String,
 }
 
 pub enum Claim {
@@ -35,6 +39,7 @@ pub enum Claim {
 /// until the other app lets go or the wait ends.
 pub fn claim(root: Option<&Path>, wait: Duration) -> Claim {
     let (mutex_name, show_name) = instance_names(root);
+    let quit_name = streamloop_common::instance::names(root).quit;
     let until = Instant::now() + wait;
     loop {
         let mutex = match NamedMutex::create(&mutex_name) {
@@ -44,10 +49,13 @@ pub fn claim(root: Option<&Path>, wait: Duration) -> Claim {
         };
         if let Some(mutex) = mutex {
             let show = sys::event(&show_name);
+            let quit = sys::event(&quit_name);
             return Claim::Ours(Instance {
                 _mutex: mutex,
                 show,
                 show_name,
+                quit,
+                quit_name,
             });
         }
         let now = Instant::now();
@@ -66,23 +74,35 @@ pub fn signal_show(root: Option<&Path>) {
 impl Instance {
     /// Calls `f` on a thread of its own each time a second start asks for the window.
     pub fn on_show(&self, f: impl Fn() + Send + 'static) {
-        // The thread waits on a handle of its own, so dropping the Instance never closes one under it.
-        let Some(event) = sys::open_event(&self.show_name) else {
-            return;
-        };
-        let _ = std::thread::Builder::new()
-            .name("show-signal".into())
-            .spawn(move || {
-                while sys::wait(&event) {
-                    f();
-                }
-            });
+        listen(&self.show_name, "show-signal", f);
     }
+
+    /// Calls `f` on a thread of its own when an install or an uninstall that has quit StreamLoop asks the
+    /// app to end.
+    pub fn on_quit(&self, f: impl Fn() + Send + 'static) {
+        listen(&self.quit_name, "quit-signal", f);
+    }
+}
+
+/// Calls `f` for each signal of the event `name`. The thread waits on a handle of its own, so dropping the
+/// Instance never closes one under it.
+fn listen(name: &str, thread: &str, f: impl Fn() + Send + 'static) {
+    let Some(event) = sys::open_event(name) else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name(thread.into())
+        .spawn(move || {
+            while sys::wait(&event) {
+                f();
+            }
+        });
 }
 
 impl Drop for Instance {
     fn drop(&mut self) {
         sys::close(&self.show);
+        sys::close(&self.quit);
     }
 }
 
@@ -273,5 +293,43 @@ mod tests {
         // Assert
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(()));
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "one signal, one show");
+    }
+
+    #[test]
+    fn the_quit_signal_of_an_install_or_an_uninstall_reaches_the_app() {
+        // Arrange: the app of an install, listening for its quit event
+        let root = root("quit");
+        let Claim::Ours(first) = claim(Some(&root), Duration::ZERO) else {
+            panic!("the first claim is ours");
+        };
+        let (tx, rx) = mpsc::channel();
+        first.on_quit(move || {
+            let _ = tx.send(());
+        });
+
+        // Act: what the install and the uninstall do once StreamLoop has quit
+        streamloop_install::quit::signal_quit(&root);
+
+        // Assert
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+    }
+
+    #[test]
+    fn a_quit_signal_sent_before_the_app_listens_waits_for_it() {
+        // Arrange: the lock is taken, and nothing listens yet
+        let root = root("quit-early");
+        let Claim::Ours(first) = claim(Some(&root), Duration::ZERO) else {
+            panic!("the first claim is ours");
+        };
+        streamloop_install::quit::signal_quit(&root);
+        let (tx, rx) = mpsc::channel();
+
+        // Act
+        first.on_quit(move || {
+            let _ = tx.send(());
+        });
+
+        // Assert
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(()));
     }
 }

@@ -12,3 +12,4 @@ pub mod source;
 #[cfg(test)]
 mod test_server;
 pub mod testing;
+pub mod uninstall;

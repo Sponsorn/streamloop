@@ -23,7 +23,7 @@ use crate::source::{self, ReleaseSource, SourceError, TEST_RELEASE_KEY_VAR};
 
 mod real;
 
-pub use real::{free_bytes, running, RealEnv};
+pub use real::{free_bytes, quit_and_wait, running, RealEnv};
 
 pub const MB: u64 = 1024 * 1024;
 /// Room for the videos StreamLoop keeps ready, asked for beside what its files take.
@@ -166,7 +166,7 @@ pub fn log_before_install(text: &str) {
 }
 
 /// `dir` as a full path with no separator at its end, the form the install's own processes name their root by.
-fn full_path(dir: &Path) -> PathBuf {
+pub(crate) fn full_path(dir: &Path) -> PathBuf {
     std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()).components().collect()
 }
 
@@ -189,6 +189,8 @@ enum Folder {
     Empty,
     /// It holds `streamloop.exe` and `app\`.
     Install,
+    /// It holds only what an uninstall that kept the settings leaves.
+    Settings,
     Taken,
 }
 
@@ -203,15 +205,45 @@ fn folder_kind(layout: &Layout) -> io::Result<Folder> {
     if std::fs::read_dir(&layout.root)?.flatten().all(|entry| entry.file_name() == leftover) {
         return Ok(Folder::Empty);
     }
-    Ok(if layout.exe.is_file() && layout.app_dir.is_dir() { Folder::Install } else { Folder::Taken })
+    if layout.exe.is_file() && layout.app_dir.is_dir() {
+        return Ok(Folder::Install);
+    }
+    Ok(if holds_only_settings(layout)? { Folder::Settings } else { Folder::Taken })
 }
 
-/// What an install does with `dir`, before anything is written: `Ok(true)` for a StreamLoop install, which keeps
-/// its settings, `Ok(false)` for a new or empty folder, `FolderNotEmpty` for a folder of other files.
+/// Whether every file under the root, apart from a cut-off run's `_install\`, is `app\config.json` or
+/// `data\twitch-auth.json`, with any folders around them. A link inside counts as something else.
+fn holds_only_settings(layout: &Layout) -> io::Result<bool> {
+    fn only_kept(dir: &Path, kept: &[&Path], skip: &Path) -> io::Result<bool> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path == skip {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(&path)?;
+            let fine = if meta.file_type().is_symlink() {
+                false
+            } else if meta.is_dir() {
+                only_kept(&path, kept, skip)?
+            } else {
+                kept.iter().any(|k| k.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+            };
+            if !fine {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    only_kept(&layout.root, &[&layout.config, &layout.twitch_auth], &layout.install_tmp)
+}
+
+/// What an install does with `dir`, before anything is written: `Ok(true)` for a StreamLoop install, or the
+/// settings an uninstall kept, which stay; `Ok(false)` for a new or empty folder; `FolderNotEmpty` for a folder of
+/// other files.
 pub fn check_folder(dir: &Path) -> Result<bool, InstallError> {
     match folder_kind(&Layout::new(&full_path(dir))) {
         Ok(Folder::Taken) => Err(InstallError::FolderNotEmpty),
-        Ok(Folder::Install) => Ok(true),
+        Ok(Folder::Install | Folder::Settings) => Ok(true),
         Ok(Folder::Missing | Folder::Empty) => Ok(false),
         Err(_) => Err(InstallError::CannotWrite),
     }
@@ -301,6 +333,7 @@ impl Run<'_> {
         self.log.line(&format!("The folder is {}.", match folder {
             Folder::Missing => "new",
             Folder::Empty => "empty",
+            Folder::Settings => "what an uninstall left: the settings of an earlier install, which are kept",
             _ => "a StreamLoop install, which keeps its settings",
         }));
         let (bytes, manifest) = self.fetch_manifest()?;
@@ -652,15 +685,20 @@ fn remove_dir(path: &Path, log: &Log) {
     }
 }
 
-/// The install log. A line that cannot be written is dropped: the install goes on without its log.
-struct Log(Option<File>);
+/// The install's and the uninstall's log. A line that cannot be written is dropped: the work goes on without its log.
+pub(crate) struct Log(Option<File>);
 
 impl Log {
-    fn create(path: &Path) -> Log {
+    pub(crate) fn create(path: &Path) -> Log {
         Log(File::create(path).ok())
     }
 
-    fn line(&self, text: &str) {
+    /// Lines after the ones already there, as the uninstall's copy adds them to the uninstall's own.
+    pub(crate) fn append(path: &Path) -> Log {
+        Log(std::fs::OpenOptions::new().create(true).append(true).open(path).ok())
+    }
+
+    pub(crate) fn line(&self, text: &str) {
         if let Some(mut file) = self.0.as_ref() {
             let (y, mo, d, h, mi, s) = time::local_parts(SystemTime::now());
             let _ = writeln!(file, "{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} {text}");
