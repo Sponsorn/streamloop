@@ -566,6 +566,52 @@ if ([System.Threading.EventWaitHandle]::TryOpenExisting(${q}, [ref]$e)) { [void]
   return String(r.stdout ?? '').trim() === 'set';
 }
 
+const SPAWN_TYPES = String.raw`using System;
+using System.Runtime.InteropServices;
+public static class SlSpawn {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct SI { public int cb; public string r, d, t; public int x, y, xs, ys, xc, yc, fill, flags; public short show, r2; public IntPtr r3, i, o, e; }
+  [StructLayout(LayoutKind.Sequential)] struct PI { public IntPtr hp, ht; public int pid, tid; }
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessW(string app, string cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string dir, ref SI si, out PI pi);
+  [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+  [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  // CREATE_NO_WINDOW, plus CREATE_BREAKAWAY_FROM_JOB when asked. Answers the Windows error (0 once started) and the
+  // child's exit code.
+  public static int[] Run(string cmd, bool breakaway) {
+    var si = new SI(); si.cb = Marshal.SizeOf(si); PI pi;
+    if (!CreateProcessW(null, cmd, IntPtr.Zero, IntPtr.Zero, false, 0x08000000u | (breakaway ? 0x01000000u : 0u), IntPtr.Zero, null, ref si, out pi)) return new[] { Marshal.GetLastWin32Error(), -1 };
+    WaitForSingleObject(pi.hp, 60000); uint code; GetExitCodeProcess(pi.hp, out code); CloseHandle(pi.hp); CloseHandle(pi.ht);
+    return new[] { 0, (int)code };
+  }
+}`;
+
+/** `first=E1 second=E2` from `breakawayProbe`'s script: E1 the Windows error of a start with breakaway from this
+ *  process's jobs, E2 that of one more start with breakaway from the process the first one started. */
+export function parseBreakaway(text) {
+  const m = /first=(\d+) second=(\d+)/.exec(String(text ?? ''));
+  if (!m) return { first: null, second: null, secondHopBreaksAway: null };
+  const [first, second] = [Number(m[1]), Number(m[2])];
+  return { first, second, secondHopBreaksAway: second === 0 };
+}
+
+/** Whether a start with breakaway works one hop out, as `launch`'s does after the app's and the keeper's `detach`
+ *  already broke away from the harness's jobs. Inside nested jobs whose outer one refuses breakaway (a terminal run by
+ *  another app), the first hop leaves only the inner job and the second is refused with error 5, so `launch` starts
+ *  the supervisor in the outer job and reports `breakaway: false`. A refused first hop starts the second without
+ *  breakaway, as `detach` does. */
+export async function breakawayProbe() {
+  const ps = (script) => `powershell.exe -NoProfile -NonInteractive -EncodedCommand ${encoded(script)}`;
+  const addType = `Add-Type -TypeDefinition @'\n${SPAWN_TYPES}\n'@`;
+  const inner = `${addType}\n$r = [SlSpawn]::Run('cmd.exe /d /c exit 0', $true)\nexit $r[0]`;
+  const outer = `${addType}
+$r = [SlSpawn]::Run('${ps(inner)}', $true)
+$first = $r[0]
+if ($first -eq 5) { $r = [SlSpawn]::Run('${ps(inner)}', $false) }
+[Console]::Out.Write("first=$first second=$($r[1])")`;
+  const r = await run('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded(outer)], { encoding: 'utf8', timeout: 120_000 });
+  return parseBreakaway(r.stdout);
+}
+
 /** One HTTP request through node:http, which sends the Host and Origin it is given (fetch replaces a Host header
  *  with the URL's). `noHost` sends none. Answers the status and the body, status 0 when nothing answered. */
 export function rawRequest({ port, method = 'GET', path, headers = {}, body = null, noHost = false, timeoutMs = 5000 }) {

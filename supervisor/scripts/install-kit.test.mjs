@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
 import {
   variantsAfter, grepTree, checksumOf, discordMessages, makeTestKey, writeReleaseList, buildSlates, assetHost, installWithExe,
-  killAll, quickStop, VARIANTS, ASSET_PORT, exeName, prepareBase, defaultPartsDirs, buildVariants, instanceNames,
+  killAll, quickStop, VARIANTS, ASSET_PORT, exeName, prepareBase, defaultPartsDirs, buildVariants, instanceNames, parseBreakaway,
 } from './install-kit.mjs';
 import { partAssetName } from '../../build/manifest.mjs';
 import { PART_PATHS } from '../../build/release-layout.js';
@@ -216,6 +216,24 @@ describe('instanceNames', () => {
     // Assert
     expect(names).toEqual({ app: `Local\\StreamLoop-app-${h}`, show: `Local\\StreamLoop-show-${h}`, keeper: `Local\\StreamLoop-keeper-${h}`, quit: `Local\\StreamLoop-quit-${h}` });
     expect(other).toEqual(names);
+  });
+});
+
+describe('parseBreakaway', () => {
+  test('reads the Windows error of each hop, 0 for a start that broke away', () => {
+    // Arrange
+    const outer = 'first=0 second=5';
+    const none = 'first=0 second=0';
+
+    // Act
+    const nested = parseBreakaway(outer);
+    const free = parseBreakaway(none);
+    const garbled = parseBreakaway('Add-Type failed');
+
+    // Assert
+    expect(nested).toEqual({ first: 0, second: 5, secondHopBreaksAway: false });
+    expect(free).toEqual({ first: 0, second: 0, secondHopBreaksAway: true });
+    expect(garbled).toEqual({ first: null, second: null, secondHopBreaksAway: null });
   });
 });
 
