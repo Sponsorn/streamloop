@@ -1,6 +1,9 @@
 // Pure helpers for the release manifest: no network, no files, so tests call them directly.
-import { createPrivateKey, createPublicKey, generateKeyPairSync, sign } from 'node:crypto';
+import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
 import { PART_PATHS } from './release-layout.js';
+
+/** The DER header of an Ed25519 public key in SPKI form, before its 32 raw bytes. */
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 
 export const BRIDGE_VERSION = '3.3.0';
 export const RELEASE_DOWNLOAD_BASE = 'https://github.com/Sponsorn/streamloop/releases/download';
@@ -33,7 +36,7 @@ export function buildManifest({ version, exe, parts, previous }) {
     const part = parts.find((p) => p.path === path);
     if (!part) throw new Error(`the build made no part for ${path}`);
     const hosted = previous?.parts?.find((p) => p.path === part.path && p.sha256 === part.sha256);
-    // The previous manifest was downloaded unverified, so only a StreamLoop release asset url is carried over.
+    // Only a StreamLoop release asset url is carried over, whatever else the previous manifest lists.
     let url = isReleaseAsset(hosted?.url) ? hosted.url : undefined;
     if (!url) {
       const asset = partAssetName(part.path, part.version, part.sha256);
@@ -113,8 +116,8 @@ function isReleaseAsset(url) {
 }
 
 /**
- * Throws, naming the release and the url, when a part of the previous manifest has a url an install would refuse.
- * That manifest was downloaded unverified, and a url carried over from it would be signed into this release.
+ * Throws, naming the release and the url, when a part of the previous manifest has a url an install would refuse,
+ * since a url carried over from it is signed into this release.
  */
 export function checkPreviousManifest(previous, where) {
   for (const part of previous?.parts ?? []) {
@@ -122,6 +125,34 @@ export function checkPreviousManifest(previous, where) {
       throw new Error(`The previous release's manifest (${where}) lists ${JSON.stringify(part?.url ?? null)} for ${part?.path}, a url installs refuse. The build stops, because carrying it over would make this release one that no install takes. Fix or replace that release's manifest first.`);
     }
   }
+}
+
+/** Whether a base64 Ed25519 signature over the exact bytes matches a base64 public key of 32 raw bytes. */
+export function signatureMatches(bytes, signatureB64, publicKeyB64) {
+  if (typeof signatureB64 !== 'string') return false;
+  try {
+    const raw = Buffer.from(publicKeyB64.trim(), 'base64');
+    const signature = Buffer.from(signatureB64.trim(), 'base64');
+    if (raw.length !== 32 || signature.length !== 64) return false;
+    const key = createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, raw]), format: 'der', type: 'spki' });
+    return verify(null, bytes, key, signature);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The previous release's manifest, parsed only once its signature matches the release key, since its checksums and
+ * urls are signed into the new release. Throws, naming the release, when the signature is missing or does not match.
+ * @param {{ asset: string, tag: string, bytes: Buffer, signature: string | null, publicKeyB64: string }} found
+ * @returns {object}
+ */
+export function verifiedPreviousManifest({ asset, tag, bytes, signature, publicKeyB64 }) {
+  if (!signatureMatches(bytes, signature, publicKeyB64)) {
+    const why = signature === null ? `the release has no ${asset}.sig` : 'its signature does not match';
+    throw new Error(`The previous release's manifest (${asset} of ${tag}) is not signed by StreamLoop's release key: ${why}. The build stops and uses nothing from it. Check that release's manifest and signature on GitHub before building again.`);
+  }
+  return JSON.parse(bytes.toString('utf-8'));
 }
 
 /**

@@ -16,8 +16,9 @@
  * The manifest is signed with the PEM named by STREAMLOOP_SIGNING_KEY. Without it the build signs with a
  * throwaway key, writes its public half to test-release-key.txt and marks dist\ with TEST-SIGNED, which
  * `verify-release.mjs dist --release` refuses. The previous release's manifest, read with `gh`, tells which parts
- * are already hosted; with none readable every part is new. A url in it that installs refuse stops the build. When
- * the token server's version did not move, that release's token server ships again in place of the fresh build.
+ * are already hosted; with none readable every part is new. Its signature is checked against the release key once
+ * the exe is built, and a manifest that is not signed by it, or that lists a url installs refuse, stops the build.
+ * When the token server's version did not move, that release's token server ships again in place of the fresh build.
  *
  * Before anything is built, every release file of any version (streamloop-v*), parts\, work\ and the build's marks
  * go from dist\; anything else there stays.
@@ -35,7 +36,7 @@ import { pipeline } from 'stream/promises';
 import { BRIDGE_ZIP_LAYOUT } from './release-layout.js';
 import {
   buildManifest, checkPreviousManifest, makeTestKeyPair, partAssetName, publicKeyB64FromPem, releaseOutputs, reusedTokenServer, sameKey,
-  signManifest, staleOutputs, uploadLines,
+  signManifest, staleOutputs, uploadLines, verifiedPreviousManifest,
 } from './manifest.mjs';
 
 // Every part's bytes change only on purpose: each download is checked against its SHA-256 and a mismatch fails the build.
@@ -71,13 +72,12 @@ const PARTS = join(DIST, 'parts');
 const WORK = join(DIST, 'work');
 
 /**
- * The newest non-draft release's manifest, or null with the reason printed when none can be read: the build then
- * treats every part as new. Throws when that manifest lists a url installs refuse.
- * @returns {object | null}
+ * The newest non-draft release's manifest bytes and signature (null when it has none), not yet verified; null, with
+ * the reason printed, when no manifest can be read, and every part is then new.
+ * @returns {{ asset: string, tag: string, bytes: Buffer, signature: string | null } | null}
  */
-function previousManifest() {
-  const gh = (args) => execFileSync('gh', args, { encoding: 'utf-8', maxBuffer: 1 << 26, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-  let found = null;
+function fetchPreviousManifest() {
+  const gh = (args, encoding = 'utf-8') => execFileSync('gh', args, { encoding, maxBuffer: 1 << 26, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   try {
     const releases = JSON.parse(gh(['release', 'list', '--limit', '30', '--json', 'tagName,isDraft']));
     for (const { tagName, isDraft } of releases) {
@@ -86,20 +86,17 @@ function previousManifest() {
       const asset = assets.find((a) => /^streamloop-v.+\.json$/.test(a.name));
       if (!asset) continue;
       console.log(`Previous manifest: ${asset.name} of ${tagName}`);
-      found = { where: `${asset.name} of ${tagName}`, manifest: JSON.parse(gh(['release', 'download', tagName, '--pattern', asset.name, '--output', '-'])) };
-      break;
+      const download = (name, encoding) => gh(['release', 'download', tagName, '--pattern', name, '--output', '-'], encoding);
+      const hasSignature = assets.some((a) => a.name === `${asset.name}.sig`);
+      return { asset: asset.name, tag: tagName, bytes: download(asset.name, 'buffer'), signature: hasSignature ? download(`${asset.name}.sig`) : null };
     }
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     console.log(`Could not read the previous release's manifest (${reason.split('\n')[0]}): every part is new.`);
     return null;
   }
-  if (!found) {
-    console.log('No release has a manifest yet: every part is new.');
-    return null;
-  }
-  checkPreviousManifest(found.manifest, found.where);
-  return found.manifest;
+  console.log('No release has a manifest yet: every part is new.');
+  return null;
 }
 
 /** Downloads one asset of a GitHub release to `dest`, over a file already there. */
@@ -142,8 +139,7 @@ async function main() {
     console.log('STREAMLOOP_SIGNING_KEY is not set: signing with a throwaway key. This build cannot be released.\n');
   }
 
-  // Read first, so a url installs refuse stops the build before anything is built.
-  const previous = previousManifest();
+  const fetched = fetchPreviousManifest();
 
   // An earlier build's manifest left in dist would be the one verify-release checks, whatever its version.
   mkdirSync(DIST, { recursive: true });
@@ -155,11 +151,18 @@ async function main() {
   execSync('cargo build --release -p streamloop', { cwd: ROOT, stdio: 'inherit', windowsHide: true });
   const builtExe = join(ROOT, 'target', 'release', 'streamloop.exe');
   cpSync(builtExe, join(DIST, exeFilename));
-  if (!testKey) {
-    const builtIn = execFileSync(join(DIST, exeFilename), ['--release-key'], { encoding: 'utf-8', timeout: 10000, windowsHide: true }).trim();
-    if (!sameKey(publicKeyB64FromPem(privatePem), builtIn)) {
-      throw new Error('The key named by STREAMLOOP_SIGNING_KEY is not the release key built into streamloop.exe (RELEASE_PUBLIC_KEY), so installs would refuse this release. Nothing was signed.');
-    }
+  const builtIn = execFileSync(join(DIST, exeFilename), ['--release-key'], { encoding: 'utf-8', timeout: 10000, windowsHide: true }).trim();
+  if (!testKey && !sameKey(publicKeyB64FromPem(privatePem), builtIn)) {
+    throw new Error('The key named by STREAMLOOP_SIGNING_KEY is not the release key built into streamloop.exe (RELEASE_PUBLIC_KEY), so installs would refuse this release. Nothing was signed.');
+  }
+
+  // The previous manifest's checksums, sizes and urls go into this release's signed manifest, so it is verified
+  // against the release key, never a throwaway one, before any of it is used.
+  let previous = null;
+  if (fetched) {
+    previous = verifiedPreviousManifest({ ...fetched, publicKeyB64: testKey ? builtIn : publicKeyB64FromPem(privatePem) });
+    checkPreviousManifest(previous, `${fetched.asset} of ${fetched.tag}`);
+    console.log(`${fetched.asset} of ${fetched.tag} is signed by StreamLoop's release key.`);
   }
 
   // tokenserver/ is no workspace member: its .cargo/config.toml (static CRT) applies only from its own folder.

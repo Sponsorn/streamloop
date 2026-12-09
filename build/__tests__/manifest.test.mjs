@@ -14,6 +14,7 @@ import {
   reusedTokenServer,
   urlIsPlain,
   checkPreviousManifest,
+  verifiedPreviousManifest,
   RELEASE_DOWNLOAD_BASE,
 } from '../manifest.mjs';
 import { PART_PATHS } from '../release-layout.js';
@@ -321,5 +322,64 @@ describe('checkPreviousManifest', () => {
 
     // Act + Assert
     expect(() => checkPreviousManifest(previous, 'streamloop-v3.3.0.json of v3.3.0')).toThrow(previous.parts[2].path);
+  });
+});
+
+describe('verifiedPreviousManifest', () => {
+  const FOUND = { asset: 'streamloop-v3.3.0.json', tag: 'v3.3.0' };
+  const signed = () => {
+    const key = makeTestKeyPair();
+    const manifest = buildManifest({ version: '3.3.0', exe, parts: builtParts(), previous: null }).manifest;
+    const bytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
+    return { key, manifest, bytes, signature: signManifest(bytes, key.privatePem) };
+  };
+
+  test('a manifest signed by the release key is read', () => {
+    // Arrange
+    const { key, manifest, bytes, signature } = signed();
+
+    // Act
+    const read = verifiedPreviousManifest({ ...FOUND, bytes, signature: `${signature}\n`, publicKeyB64: key.publicKeyB64 });
+
+    // Assert
+    expect(read).toEqual(manifest);
+  });
+
+  test('a manifest signed by another key stops the build and names the release', () => {
+    // Arrange
+    const { bytes, signature } = signed();
+    const other = makeTestKeyPair();
+
+    // Act
+    const read = () => verifiedPreviousManifest({ ...FOUND, bytes, signature, publicKeyB64: other.publicKeyB64 });
+
+    // Assert
+    expect(read).toThrow('streamloop-v3.3.0.json of v3.3.0');
+    expect(read).toThrow("is not signed by StreamLoop's release key");
+  });
+
+  test('a manifest whose bytes changed after it was signed stops the build', () => {
+    // Arrange
+    const { key, manifest, signature } = signed();
+    const changed = { ...manifest, parts: manifest.parts.map((p) => (p.path === 'supervisor/streamloop-pot.exe' ? { ...p, sha256: SHA('0') } : p)) };
+    const bytes = Buffer.from(`${JSON.stringify(changed, null, 2)}\n`);
+
+    // Act
+    const read = () => verifiedPreviousManifest({ ...FOUND, bytes, signature, publicKeyB64: key.publicKeyB64 });
+
+    // Assert
+    expect(read).toThrow("is not signed by StreamLoop's release key");
+  });
+
+  test('a manifest with no signature beside it stops the build and names the missing file', () => {
+    // Arrange
+    const { key, bytes } = signed();
+
+    // Act
+    const read = () => verifiedPreviousManifest({ ...FOUND, bytes, signature: null, publicKeyB64: key.publicKeyB64 });
+
+    // Assert
+    expect(read).toThrow("is not signed by StreamLoop's release key");
+    expect(read).toThrow('streamloop-v3.3.0.json.sig');
   });
 });
