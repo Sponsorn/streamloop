@@ -1,3 +1,18 @@
+## v3.3.0
+
+A prerelease for trial, not marked latest. StreamLoop now installs like other Windows apps, from one download. A 3.2 install updates to it by itself, with nothing to do by hand.
+
+- **A new install starts from one file.** Download `streamloop-v3.3.0.exe` and open it. Windows may say it protected your PC, since StreamLoop is not signed by a paid certificate: press More info, then Run anyway. StreamLoop then shows where it will install and whether it starts when you sign in to Windows. Press Install: it downloads what it needs and opens. There is no ZIP to unpack.
+- **Your install moves over by itself at the next planned break.** At the break just before Twitch's 48-hour cut, or at once with Update Now, a 3.2 install updates to 3.3.0 in the folder it is in. Your settings, stream key, Twitch sign-in and videos stay. The stream goes off air briefly, as with any update, and you have nothing to do.
+- **After that, StreamLoop is in Settings, Apps and in the Start menu**, like other apps. To remove it: Settings, Apps, StreamLoop, Uninstall. Your settings and sign-ins stay unless you tick "Also remove my settings and sign-ins".
+- **`START.bat` is gone.** StreamLoop now starts itself again after a crash or an update without it, and removes `START.bat` and `README.txt` from its folder. Start StreamLoop from the Start menu. If it does not start, its window says so after 30 seconds, and Show what happened opens the log that says why.
+- **Updates now bring ffmpeg, deno and the token server too.** These are the tools StreamLoop uses to play and download videos. Before, an update replaced only StreamLoop itself, and a new version of a tool needed the full ZIP by hand. Now an update brings every tool that changed along with StreamLoop, and if the new version does not start, StreamLoop puts all of them back.
+- **Downloads are checked.** The install and every update use a file only when it matches the list StreamLoop signs for each release. Anything else is refused, and the update is tried again at the next check.
+- **A missing tool is downloaded again.** If one of the tools is deleted, for example by antivirus, StreamLoop downloads it again the next time it starts, before the stream goes on air.
+- **Going back to 3.2 takes the 3.2 ZIP.** If 3.3.0 does not come up after the update, StreamLoop goes back to 3.2 by itself. Once 3.3.0 runs, going back means unpacking the 3.2 ZIP by hand.
+
+---
+
 ## v3.2.2
 
 A prerelease for trial, not marked latest. 3.1.x and 3.2.x installs get it through the update in the app, at the next planned break or with Update Now. No full ZIP is needed: the update installs the new `streamloop.exe`. The token server fix from 3.2.0 still arrives only with the full ZIP. 3.0 installs move to it with the full ZIP by hand, as described for 3.1.0.

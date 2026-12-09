@@ -31,17 +31,20 @@ YouTube ──yt-dlp──> download cache ──> feeder ffmpeg ──> encoder
 - **Discord webhook alerts** with a template per event
 - **Twitch checks** that the channel is live and that its own stream shows a moving picture
 - **Windows autostart** for unattended operation: StreamLoop starts in the tray at logon
-- **Updates from the app**: a new version replaces `streamloop.exe` just before Twitch's 48-hour cut, or at once with Update Now, and the previous version comes back if the new one does not start
+- **Updates from the app**: a new version replaces `streamloop.exe` and the tools that changed just before Twitch's 48-hour cut, or at once with Update Now, and the previous version comes back if the new one does not start
 
 ## Quick start
 
-1. Download `streamloop-vX.Y.Z.zip` from [Releases](https://github.com/Sponsorn/streamloop/releases). 3.x versions are marked as pre-releases.
-2. Make a new, empty folder, for example `C:\StreamLoop3`, and extract the ZIP into it. The ZIP holds one folder, `streamloop`.
-3. Double-click `streamloop.exe` in `C:\StreamLoop3\streamloop`.
+1. Download `streamloop-vX.Y.Z.exe` from [Releases](https://github.com/Sponsorn/streamloop/releases) and open it. 3.x versions are marked as pre-releases. Windows may say it protected your PC, since StreamLoop is not signed by a paid certificate: press More info, then Run anyway.
+2. StreamLoop shows where it will install and whether it starts when you sign in to Windows. Press Install.
 
-Everything StreamLoop needs is in the folder: ffmpeg, yt-dlp and the YouTube token server. The StreamLoop window opens, starts StreamLoop in the background, and walks you through the playlist, your Twitch stream key (stored encrypted for your Windows user), Discord, and a system check that picks the encoder and the cache size.
+StreamLoop downloads what it needs (ffmpeg, yt-dlp, deno and the YouTube token server), adds itself to the Start menu and to Settings, Apps, and opens. Its window walks you through the playlist, your Twitch stream key (stored encrypted for your Windows user), Discord, and a system check that picks the encoder and the cache size.
 
-Closing the window does not stop the stream: StreamLoop stays in the tray, and a click on its icon opens the window again. Quit StreamLoop, in the tray icon's menu or under Settings, stops the stream and closes StreamLoop. When StreamLoop does not start, double-click `START.bat` in the same folder: its window shows why.
+Closing the window does not stop the stream: StreamLoop stays in the tray, and a click on its icon opens the window again. Quit StreamLoop, in the tray icon's menu or under Settings, stops the stream and closes StreamLoop. When StreamLoop does not start, its window says so after 30 seconds, and Show what happened opens the log that says why.
+
+Updates install themselves, and they bring ffmpeg, deno and the token server along with StreamLoop when those change. An install unpacked from a 3.2 ZIP moves over by itself at its next update: StreamLoop then shows in Settings, Apps and the Start menu, and `START.bat` is gone.
+
+Removing it: Settings, Apps, StreamLoop, Uninstall. Your settings and sign-ins stay unless you tick "Also remove my settings and sign-ins".
 
 StreamLoop 2.x (mpv and OBS) lives on the `2.x` branch, and 3.0 on the `3.0` branch.
 
@@ -61,7 +64,7 @@ npm test                # the repo guards and the test harness's tests (vitest)
 
 ## Configuration
 
-`app\config.json` is created from `app\config.example.json` on first start and edited in the app. Most settings apply live; a new ingest, key, encoder, or freeze or silence time needs a stream restart, and the app says so when you save. Key fields:
+`app\config.json` is created with the defaults on first start and edited in the app. Most settings apply live; a new ingest, key, encoder, or freeze or silence time needs a stream restart, and the app says so when you save. Key fields:
 
 | Field | Default | Description |
 |-------|---------|-------------|
@@ -86,7 +89,7 @@ npm test                # the repo guards and the test harness's tests (vitest)
 npm run build:release
 ```
 
-It builds `streamloop.exe` and, in `tokenserver\`, `streamloop-pot.exe` with cargo, and writes, in `dist\`, the full ZIP `streamloop-vX.Y.Z.zip` (the install), `streamloop-vX.Y.Z.exe` (what the updater downloads), and a `.sha256` for each, then checks the ZIP with `build/verify-release.mjs`. There is no separate update ZIP: an update replaces the exe, and a release that changes ffmpeg or the token server says in its notes that it needs the full ZIP.
+It builds `streamloop.exe` and, in `tokenserver\`, `streamloop-pot.exe` with cargo, and writes, in `dist\`, `streamloop-vX.Y.Z.exe` (the download, which installs itself, and what the updater fetches), the release's signed list of files (`streamloop-vX.Y.Z.json` and its `.sig`), each part no earlier release hosts under `parts\`, and `upload.txt`, then checks them with `build/verify-release.mjs`. [CLAUDE.md](CLAUDE.md)'s release checklist has the steps, the signing key among them.
 
 ## License
 
