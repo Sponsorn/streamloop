@@ -689,8 +689,10 @@ fn remove_dir(path: &Path, log: &Log) {
 pub(crate) struct Log(Option<File>);
 
 impl Log {
+    /// An empty log, written in append mode, so lines another process appends meanwhile are never written over.
     pub(crate) fn create(path: &Path) -> Log {
-        Log(File::create(path).ok())
+        let _ = File::create(path);
+        Log::append(path)
     }
 
     /// Lines after the ones already there, as the uninstall's copy adds them to the uninstall's own.

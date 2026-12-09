@@ -1,28 +1,32 @@
 //! Removing an install: `streamloop.exe uninstall`, which Settings, Apps runs. The uninstall quits StreamLoop,
 //! removes the Run value when it starts this install, takes the install out of Settings, Apps and the Start menu,
 //! then hands the files to a copy of itself in `%TEMP%`, since a running exe cannot delete itself. The copy waits for
-//! the uninstall to exit, removes the root (all but `app\config.json` and `data\twitch-auth.json` when the settings
-//! stay) and removes itself through a short `cmd.exe` command.
+//! the uninstall to exit, removes StreamLoop's own files and folders from the root (all but `app\config.json` and
+//! `data\twitch-auth.json` when the settings stay), the root itself only when nothing else is in it, and removes
+//! itself through a short `cmd.exe` command.
 //!
 //! A removal cannot be undone, so nothing is removed from a folder that does not look like an install, from a
-//! drive's top or a folder the user's own files live in (or one above it), from a folder that is itself a link, or
-//! by an exe that lies inside the folder. Links inside the folder go as links and are never followed.
+//! drive's top or a folder the user's own files live in (or one above it), however the path is spelled, from a
+//! network or share path, from a folder that is itself a link, or by an exe that lies inside the folder. Links
+//! inside the folder go as links and are never followed.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use streamloop_common::instance::{self, NamedMutex};
 use streamloop_common::paths::{same_path, Layout};
 use streamloop_common::procs;
 use streamloop_common::version::VERSION;
 
 use crate::autostart::{run_target, AutostartStore, Registry};
 use crate::install::{full_path, quit_and_wait, Log};
+use crate::quit::QuitError;
 use crate::registration::{self, Targets};
 
-pub const USAGE: &str = "Usage: streamloop.exe uninstall [--quiet] [--remove-settings]";
+pub const USAGE: &str = "Usage: streamloop.exe uninstall [--quiet [--remove-settings]]";
 const LOG_NAME: &str = "streamloop-uninstall.log";
 /// The temp copy is named this, the uninstall's PID and `.exe`.
 pub const COPY_PREFIX: &str = "streamloop-uninstall-";
@@ -49,7 +53,7 @@ pub enum UninstallArgs {
     Finish { root: PathBuf, wait: u32, keep_settings: bool },
 }
 
-/// `[--quiet] [--remove-settings]`, or the copy's `--finish ROOT --wait PID [--keep-settings]`, in any order;
+/// `[--quiet [--remove-settings]]`, or the copy's `--finish ROOT --wait PID [--keep-settings]`, in any order;
 /// anything else is the usage line.
 pub fn parse_uninstall(args: &[String]) -> Result<UninstallArgs, String> {
     let usage = || USAGE.to_string();
@@ -77,14 +81,16 @@ pub fn parse_uninstall(args: &[String]) -> Result<UninstallArgs, String> {
 /// Why a folder is not removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// It holds no `app\` beside a `streamloop.exe` or `streamloop.exe.old`.
+    /// It holds no `app\config.json` beside a `streamloop.exe` or `streamloop.exe.old`.
     NotAnInstall,
-    /// A drive's top, a folder the user's own files live in, or a folder above one.
+    /// A drive's top, a folder the user's own files live in, or a folder above one, however it is spelled.
     Protected,
     /// The exe that would remove it lies inside it.
     RunsInside,
     /// It is itself a link to another folder.
     Link,
+    /// A network or share path, even one of this PC's own drives.
+    NotLocal,
 }
 
 impl Refusal {
@@ -96,6 +102,7 @@ impl Refusal {
             Refusal::Protected => format!("it is in {root}, which holds more than StreamLoop. Remove its files by hand."),
             Refusal::RunsInside => format!("the temporary folder is inside {root}."),
             Refusal::Link => format!("{root} is a link to another folder."),
+            Refusal::NotLocal => format!("{root} is a network folder, and StreamLoop is only removed from a drive of this PC."),
         };
         format!("{NOT_REMOVED}{why} {NOTHING_CHANGED}")
     }
@@ -103,45 +110,91 @@ impl Refusal {
     fn log_line(&self, root: &Path) -> String {
         let root = root.display();
         match self {
-            Refusal::NotAnInstall => format!("{root} does not hold a StreamLoop install (an app folder beside streamloop.exe or streamloop.exe.old), so it is left alone."),
+            Refusal::NotAnInstall => format!("{root} does not hold a StreamLoop install (app\\config.json beside streamloop.exe or streamloop.exe.old), so it is left alone."),
             Refusal::Protected => format!("{root} is a drive's top, a folder of the user's own or a folder above one, so it is left alone."),
             Refusal::RunsInside => format!("The exe that would remove {root} lies inside it, so it is left alone."),
             Refusal::Link => format!("{root} is a link to another folder, so it is left alone."),
+            Refusal::NotLocal => format!("{root} is reached over the network or a share, not on a drive of this PC, so it is left alone."),
         }
     }
 }
 
 /// Whether `root` may be removed by `own_exe`; `protected` are the folders that are never removed, nor any folder
-/// above one. Only reads: the drive's top is refused before the disk is asked anything.
+/// above one. Only reads. Each check runs on the path as written and on the folder Windows resolves it to, so a
+/// drive's top or a protected folder is refused however it is spelled.
 pub fn check_root(root: &Path, own_exe: &Path, protected: &[PathBuf]) -> Result<(), Refusal> {
-    let root = full_path(root);
+    let given = root;
+    let root = full_path(given);
     if root.parent().is_none() {
         return Err(Refusal::Protected);
+    }
+    if over_a_share(given) || over_a_share(&root) {
+        return Err(Refusal::NotLocal);
+    }
+    // `full_path` drops a trailing separator, which turns `\\?\GLOBALROOT\Device\HarddiskVolumeN\`, a volume's top
+    // folder, into the volume itself; so the path as given is resolved too.
+    if let Ok(resolved) = given.canonicalize() {
+        if resolved.parent().is_none() {
+            return Err(Refusal::Protected);
+        }
+        if !on_a_drive(&resolved) {
+            return Err(Refusal::NotLocal);
+        }
     }
     match std::fs::symlink_metadata(&root) {
         Ok(meta) if meta.file_type().is_symlink() => return Err(Refusal::Link),
         Ok(meta) if meta.is_dir() => {}
         _ => return Err(Refusal::NotAnInstall),
     }
-    let folded_root = folded(&root);
-    if protected.iter().filter(|p| !p.as_os_str().is_empty()).any(|p| within(&folded(p), &folded_root)) {
+    let Ok(resolved) = root.canonicalize() else { return Err(Refusal::NotAnInstall) };
+    if resolved.parent().is_none() {
         return Err(Refusal::Protected);
     }
-    let l = Layout::new(&root);
-    if !(l.app_dir.is_dir() && (l.exe.is_file() || l.exe_old.is_file())) {
+    if !on_a_drive(&resolved) {
+        return Err(Refusal::NotLocal);
+    }
+    let roots = [folded(&root), folded(&resolved)];
+    let inside_root = |p: &Path| forms(p).iter().any(|form| roots.iter().any(|root| within(form, root)));
+    if protected.iter().filter(|p| !p.as_os_str().is_empty()).any(|p| inside_root(p)) {
+        return Err(Refusal::Protected);
+    }
+    let l = Layout::new(&resolved);
+    if !(l.app_dir.is_dir() && l.config.is_file() && (l.exe.is_file() || l.exe_old.is_file())) {
         return Err(Refusal::NotAnInstall);
     }
-    if within(&folded(own_exe), &folded_root) {
+    if inside_root(own_exe) {
         return Err(Refusal::RunsInside);
     }
     Ok(())
 }
 
-/// `p` as one string to compare: links and short names resolved where it exists, `\\?\` dropped, lowercased, with
-/// no separator at its end.
+/// A UNC path, `\\server\share\...` in any of its spellings, this PC's own admin shares included.
+fn over_a_share(p: &Path) -> bool {
+    match p.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+            Prefix::DeviceNS(name) | Prefix::Verbatim(name) => name.eq_ignore_ascii_case("UNC"),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A path on a drive letter, as a resolved local folder is.
+fn on_a_drive(p: &Path) -> bool {
+    matches!(p.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
+/// `p` as written and, where it or its folder exists, as Windows resolves it, each `folded`.
+fn forms(p: &Path) -> Vec<String> {
+    let full = full_path(p);
+    let resolved = full.canonicalize().ok().or_else(|| Some(full.parent()?.canonicalize().ok()?.join(full.file_name()?)));
+    std::iter::once(folded(&full)).chain(resolved.as_deref().map(folded)).collect()
+}
+
+/// `p` as one string to compare: `\\?\` dropped, lowercased, with no separator at its end.
 fn folded(p: &Path) -> String {
-    let full = p.canonicalize().unwrap_or_else(|_| full_path(p));
-    let text = full.to_string_lossy().replace('/', "\\");
+    let text = p.to_string_lossy().replace('/', "\\");
     let text = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
     } else if let Some(rest) = text.strip_prefix(r"\\?\") {
@@ -249,17 +302,22 @@ pub fn uninstall(root: &Path, keep_settings: bool, t: &Targets, quit: &dyn Fn(&P
 }
 
 pub fn uninstall_with(root: &Path, keep_settings: bool, env: &dyn UninstallEnv) -> Result<(), String> {
-    let temp = env.temp_dir();
+    let temp = resolved_dir(&env.temp_dir());
     let log = Log::create(&temp.join(LOG_NAME));
     let root = full_path(root);
     let keeping = if keep_settings { ", keeping its settings and sign-ins" } else { "" };
     log.line(&format!("Removing StreamLoop {VERSION} from {}{keeping}.", root.display()));
     let result = hand_off(&root, keep_settings, env, &temp, &log);
-    match &result {
-        Ok(()) => log.line("The copy runs, and removes the files once this uninstall has exited."),
-        Err(text) => log.line(text),
+    if let Err(text) = &result {
+        log.line(text);
     }
     result
+}
+
+/// `dir` with its links and short names resolved, so the copy's path names the folder the copy really lands in;
+/// `dir` as it is when it cannot be resolved.
+fn resolved_dir(dir: &Path) -> PathBuf {
+    dir.canonicalize().map(plain_path).unwrap_or_else(|_| dir.to_path_buf())
 }
 
 fn hand_off(root: &Path, keep_settings: bool, env: &dyn UninstallEnv, temp: &Path, log: &Log) -> Result<(), String> {
@@ -281,7 +339,7 @@ fn hand_off(root: &Path, keep_settings: bool, env: &dyn UninstallEnv, temp: &Pat
     log.line(&format!("This exe was copied to {}.", copy.display()));
     env.quit(root).map_err(|reason| fail(format!("StreamLoop did not stop: {reason}"), format!("{NOT_REMOVED}it did not stop. {reason}")))?;
     log.line("StreamLoop has stopped.");
-    let autostart = turn_off_autostart(env.autostart(), &Layout::new(root).exe)
+    let autostart = turn_off_autostart(env.autostart(), &Layout::new(root).exe, log)
         .map_err(|e| fail(format!("Start with Windows could not be turned off ({e})."), format!("{NOT_REMOVED}its start with Windows could not be turned off. Try again.")))?;
     if autostart.is_some() {
         log.line("StreamLoop no longer starts when the user signs in to Windows.");
@@ -292,6 +350,7 @@ fn hand_off(root: &Path, keep_settings: bool, env: &dyn UninstallEnv, temp: &Pat
         return Err(fail(format!("The install could not be taken out of Settings, Apps and the Start menu ({e})."), format!("{NOT_REMOVED}it could not be taken out of Settings, Apps and the Start menu. Try again.")));
     }
     log.line("The install is out of Settings, Apps and the Start menu.");
+    log.line("The copy starts, and removes the files once this uninstall has exited.");
     if let Err(e) = env.start_copy(&copy, &finish_args(root, pid, keep_settings)) {
         if let Some((entry, version)) = &registered {
             if let Err(e) = registration::register(env.targets(), entry, version, registration::install_size_kb(entry)) {
@@ -307,16 +366,21 @@ fn hand_off(root: &Path, keep_settings: bool, env: &dyn UninstallEnv, temp: &Pat
 /// The Run value and Task Manager's flag for it, before they were removed.
 type AutostartBefore = (String, Option<Vec<u8>>);
 
-/// Removes the Run value and Task Manager's flag when the value starts `exe`; another install's stay.
-fn turn_off_autostart(store: &dyn AutostartStore, exe: &Path) -> io::Result<Option<AutostartBefore>> {
+/// Removes the Run value and Task Manager's flag when the value starts `exe`; another install's stay. A flag that
+/// cannot be removed puts the value back, so a failure leaves autostart as it was.
+fn turn_off_autostart(store: &dyn AutostartStore, exe: &Path, log: &Log) -> io::Result<Option<AutostartBefore>> {
     let Some(run) = store.run_value()? else { return Ok(None) };
     if !run_target(&run).is_some_and(|target| same_path(&target, exe)) {
         return Ok(None);
     }
     let approved = store.approved()?;
     store.delete_run_value()?;
-    store.clear_approved()?;
-    Ok(Some((run, approved)))
+    let before = (run, approved);
+    if let Err(e) = store.clear_approved() {
+        put_back_autostart(store, Some(&before), log);
+        return Err(e);
+    }
+    Ok(Some(before))
 }
 
 fn put_back_autostart(store: &dyn AutostartStore, before: Option<&AutostartBefore>, log: &Log) {
@@ -446,14 +510,33 @@ fn wait_for_exit(pid: u32, exe: &Path, limit: Duration) -> Result<(), String> {
     }
 }
 
-/// Removes the root, or with `keep_settings` everything in it but the kept files, in passes a second apart while
-/// something is still held.
+/// Whether a name at the top of an install is StreamLoop's own: its exe and the exe's update leftovers, its folders,
+/// and the files a 3.x ZIP shipped. Anything else there is the user's and stays.
+fn is_own(name: &str) -> bool {
+    let name = name.to_lowercase();
+    let own_exe = |ext: &str| matches!(ext, "old" | "bad" | "part") || ext.strip_prefix("old-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    matches!(name.as_str(), "streamloop.exe" | "app" | "data" | "ffmpeg" | "yt-dlp" | "supervisor" | "_update" | "_install" | "start.bat" | "readme.txt")
+        || name.strip_prefix("streamloop.exe.").is_some_and(own_exe)
+}
+
+/// Removes StreamLoop's own entries from the root, or with `keep_settings` all of them but the kept files, in
+/// passes a second apart while something is still held. The root goes only when nothing is left in it.
 fn remove_root(root: &Path, keep_settings: bool, tries: u32, log: &Log) -> Result<(), String> {
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if !is_own(&entry.file_name().to_string_lossy()) {
+            log.line(&format!("{} is not StreamLoop's, so it stays.", entry.path().display()));
+        }
+    }
     let mut pass = 1;
     loop {
         let failed = removal_pass(root, keep_settings);
         if failed.is_empty() {
-            log.line(&format!("{} is removed{}.", root.display(), if keep_settings { ", apart from the settings and the sign-in" } else { "" }));
+            let line = match (root.exists(), keep_settings) {
+                (false, _) => format!("{} is removed.", root.display()),
+                (true, true) => format!("StreamLoop is removed from {}, apart from the settings and the sign-in.", root.display()),
+                (true, false) => format!("StreamLoop is removed from {}, and the folder stays for what is left in it.", root.display()),
+            };
+            log.line(&line);
             return Ok(());
         }
         if pass >= tries {
@@ -469,16 +552,36 @@ fn remove_root(root: &Path, keep_settings: bool, tries: u32, log: &Log) -> Resul
 
 fn removal_pass(root: &Path, keep_settings: bool) -> Vec<(PathBuf, io::Error)> {
     let mut failed = Vec::new();
-    if keep_settings {
-        clear(root, "", &mut failed);
-        // Goes only when nothing was kept.
-        let _ = std::fs::remove_dir(root);
-    } else {
-        match std::fs::remove_dir_all(root) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => failed.push((root.to_path_buf(), e)),
-            _ => {}
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return failed,
+        Err(e) => {
+            failed.push((root.to_path_buf(), e));
+            return failed;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if !is_own(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                failed.push((path, e));
+                continue;
+            }
+        };
+        if keep_settings && !meta.file_type().is_symlink() && meta.is_dir() && KEPT.iter().any(|k| k.starts_with(&format!("{name}/"))) {
+            clear(&path, &name, &mut failed);
+            let _ = std::fs::remove_dir(&path);
+        } else if let Err(e) = remove_entry(&path, &meta) {
+            failed.push((path, e));
         }
     }
+    // Goes only when nothing is left in it.
+    let _ = std::fs::remove_dir(root);
     failed
 }
 
@@ -559,7 +662,7 @@ pub fn is_temp_copy(exe: &Path, temp: &Path) -> bool {
 /// Whether this exe's copy may remove the install at `root`; the plain reason when not, which goes to the log too.
 pub fn check(root: &Path) -> Result<(), String> {
     let root = full_path(root);
-    let copy = std::env::temp_dir().join(format!("{COPY_PREFIX}{}.exe", std::process::id()));
+    let copy = resolved_dir(&std::env::temp_dir()).join(format!("{COPY_PREFIX}{}.exe", std::process::id()));
     check_root(&root, &copy, &protected_folders()).map_err(|refusal| {
         Log::create(&std::env::temp_dir().join(LOG_NAME)).line(&refusal.log_line(&root));
         refusal.user_text(&root)
@@ -569,15 +672,40 @@ pub fn check(root: &Path) -> Result<(), String> {
 /// Quits the install at `root` as the app's Quit does and waits for its keeper and its app: the `quit` that
 /// `uninstall` is given outside tests.
 pub fn quit_streamloop(root: &Path) -> Result<(), String> {
-    quit_and_wait(root).map_err(|e| e.reason().to_string())
+    quit_then_app_gone(root, &quit_and_wait)
 }
 
-/// The console's last line once the copy has the files.
-pub fn removed_line(root: &Path, keep_settings: bool) -> String {
+/// `quit`, then the app's lock: an app still running once the files are gone would start StreamLoop again, which
+/// writes a new config and registers the install anew.
+fn quit_then_app_gone(root: &Path, quit: &dyn Fn(&Path) -> Result<(), QuitError>) -> Result<(), String> {
+    quit(root).map_err(|e| e.reason().to_string())?;
+    if NamedMutex::exists(&instance::names(Some(root)).app) {
+        return Err(crate::quit::did_not_stop().reason().to_string());
+    }
+    Ok(())
+}
+
+/// `\\?\C:\x` as `C:\x`; any other path as it is.
+pub(crate) fn plain_path(p: PathBuf) -> PathBuf {
+    let mut parts = p.components();
+    match parts.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::VerbatimDisk(letter) => {
+                let rest: PathBuf = parts.filter(|c| matches!(c, Component::Normal(_))).collect();
+                PathBuf::from(format!("{}:\\", char::from(letter))).join(rest)
+            }
+            _ => p,
+        },
+        _ => p,
+    }
+}
+
+/// The console's last line once the copy has the files, which it removes a moment later.
+pub fn being_removed_line(root: &Path, keep_settings: bool) -> String {
     if keep_settings {
-        format!("StreamLoop is removed from this PC. Your settings and sign-ins stay in {} for when you install it again.", root.display())
+        format!("StreamLoop is being removed from this PC. Your settings and sign-ins stay in {} for when you install it again.", root.display())
     } else {
-        "StreamLoop is removed from this PC.".to_string()
+        "StreamLoop is being removed from this PC.".to_string()
     }
 }
 
@@ -639,7 +767,7 @@ fn quiet(root: &Path, keep_settings: bool) -> i32 {
     say("Removing StreamLoop...");
     match uninstall(root, keep_settings, &targets, &quit_streamloop) {
         Ok(()) => {
-            say(&removed_line(root, keep_settings));
+            say(&being_removed_line(root, keep_settings));
             0
         }
         Err(text) => {

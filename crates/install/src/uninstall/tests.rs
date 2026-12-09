@@ -3,6 +3,9 @@ use std::process::{Child, Stdio};
 use std::sync::Mutex;
 use std::time::Instant;
 
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+use streamloop_common::instance::{self, NamedMutex};
 use streamloop_common::paths::Layout;
 use streamloop_common::procs;
 
@@ -99,9 +102,14 @@ impl UninstallEnv for FakeMachine {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the start was refused"));
         }
         self.started.lock().unwrap().push((copy.to_path_buf(), args.to_vec()));
+        // The copy logs at once, while the uninstall still has the log open.
+        let mut log = std::fs::OpenOptions::new().append(true).open(self.temp.join("streamloop-uninstall.log")).unwrap();
+        writeln!(log, "{COPYS_LINE}").unwrap();
         Ok(())
     }
 }
+
+const COPYS_LINE: &str = "The copy's first line.";
 
 /// A registered install under a user name with a space and non-ASCII letters, its profile, `%LOCALAPPDATA%`,
 /// its Programs folder and `%TEMP%` all inside one temp folder.
@@ -118,7 +126,8 @@ struct Fixture {
 impl Fixture {
     fn new() -> Fixture {
         let tmp = tempfile::tempdir().unwrap();
-        let profile = tmp.path().join("Users").join("Åsa Öberg");
+        let base = plain_path(tmp.path().canonicalize().unwrap());
+        let profile = base.join("Users").join("Åsa Öberg");
         let local = profile.join("AppData").join("Local");
         let programs = local.join("Programs");
         let temp = local.join("Temp");
@@ -382,7 +391,7 @@ fn a_folder_left_with_the_settings_is_one_the_next_install_reuses() {
 
 #[test]
 fn finish_refuses_a_folder_that_is_no_install_and_removes_nothing() {
-    for missing in ["app", "streamloop.exe"] {
+    for missing in ["app", "app/config.json", "streamloop.exe"] {
         // Arrange
         let f = Fixture::new();
         let gone = f.root.join(missing);
@@ -507,7 +516,7 @@ fn a_junction_inside_the_root_is_removed_and_never_followed() {
         let outside = f.tmp.path().join("Videos");
         write(&outside.join("mine.mp4"), b"the user's own video");
         junction(&f.root.join("data").join("cache").join("linked"), &outside);
-        junction(&f.root.join("linked-top"), &outside);
+        junction(&f.root.join("yt-dlp"), &outside);
 
         // Act
         let result = f.finish(&f.root, keep_settings);
@@ -647,5 +656,255 @@ fn anything_else_is_the_usage_line() {
 
         // Assert
         assert_eq!(parsed, Err(USAGE.to_string()), "{bad:?}");
+    }
+}
+
+#[test]
+fn the_usage_line_shows_remove_settings_only_with_quiet() {
+    // Assert
+    assert_eq!(USAGE, "Usage: streamloop.exe uninstall [--quiet [--remove-settings]]");
+}
+
+#[test]
+fn the_console_says_streamloop_is_being_removed_once_the_copy_has_the_files() {
+    // Arrange
+    let root = Path::new(r"C:\Users\Åsa Öberg\AppData\Local\Programs\StreamLoop");
+
+    // Act
+    let lines = (being_removed_line(root, false), being_removed_line(root, true));
+
+    // Assert
+    let kept = format!("StreamLoop is being removed from this PC. Your settings and sign-ins stay in {} for when you install it again.", root.display());
+    assert_eq!(lines, ("StreamLoop is being removed from this PC.".to_string(), kept));
+}
+
+fn wide(text: &OsStr) -> Vec<u16> {
+    text.encode_wide().chain([0]).collect()
+}
+
+/// `\Device\HarddiskVolumeN` for a drive such as `C:`.
+fn device_of(drive: &str) -> String {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+    let name = wide(OsStr::new(drive));
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: `name` is NUL-terminated and `buf` holds the length passed.
+    let n = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    assert!(n > 0, "QueryDosDeviceW {drive}");
+    let end = buf.iter().position(|&c| c == 0).unwrap();
+    String::from_utf16(&buf[..end]).unwrap()
+}
+
+/// `p` by its 8.3 names, or `p` as it is where the volume makes none.
+fn short_name(p: &Path) -> PathBuf {
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let long = wide(p.as_os_str());
+    let mut buf = vec![0u16; 32_768];
+    // SAFETY: `long` is NUL-terminated and `buf` holds the length passed.
+    let n = unsafe { GetShortPathNameW(long.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    assert!(n > 0 && (n as usize) < buf.len(), "GetShortPathNameW {}", p.display());
+    PathBuf::from(OsString::from_wide(&buf[..n as usize]))
+}
+
+/// `C:\rest` by its volume's device name, after `prefix` (`\\?\` or `\\.\`): `PREFIXGLOBALROOT\Device\...\rest`.
+fn globalroot(prefix: &str, p: &Path) -> PathBuf {
+    let text = p.to_string_lossy();
+    let (drive, rest) = text.split_at(2);
+    PathBuf::from(format!(r"{prefix}GLOBALROOT{}{rest}", device_of(drive)))
+}
+
+#[test]
+fn check_root_refuses_a_volumes_top_by_its_globalroot_names() {
+    // Arrange: the top of the volume the test's temp folder lies on, by names that open it as a folder
+    let f = Fixture::new();
+    let top = PathBuf::from(&f.profile.to_string_lossy()[..3]);
+    let spellings = [globalroot(r"\\?\", &top), globalroot(r"\\.\", &top)];
+
+    // Act
+    let results: Vec<_> = spellings.iter().map(|root| check_root(root, &f.copy(), &[])).collect();
+
+    // Assert
+    assert_eq!(results, [Err(Refusal::Protected), Err(Refusal::Protected)], "{spellings:?}");
+}
+
+#[test]
+fn check_root_refuses_the_profile_however_it_is_spelled() {
+    // Arrange: the profile made to look like an install, so only the protected check can refuse it
+    let f = Fixture::new();
+    installed(&f.profile);
+    let text = f.profile.to_string_lossy().into_owned();
+    let short = short_name(&f.profile);
+    eprintln!("8.3 name of the profile: {}", short.display());
+    let mut spellings = vec![
+        f.profile.join("AppData").join(".."),
+        PathBuf::from(format!("{text}.")),
+        PathBuf::from(format!("{text} ")),
+        PathBuf::from(format!(r"\\?\{text}")),
+        PathBuf::from(text.to_uppercase()),
+        globalroot(r"\\?\", &f.profile),
+        globalroot(r"\\.\", &f.profile),
+    ];
+    if short != f.profile {
+        spellings.push(short.clone());
+    }
+    let listed_oddly = vec![short, PathBuf::from(text.to_uppercase())];
+
+    // Act
+    let results: Vec<_> = spellings.iter().map(|root| check_root(root, &f.copy(), &f.env.protected)).collect();
+    let against_an_odd_list = check_root(&f.profile, &f.copy(), &listed_oddly);
+
+    // Assert
+    for (root, result) in spellings.iter().zip(results) {
+        assert_eq!(result, Err(Refusal::Protected), "{}", root.display());
+    }
+    assert_eq!(against_an_odd_list, Err(Refusal::Protected));
+}
+
+#[test]
+fn check_root_refuses_a_network_or_admin_share_path() {
+    // Arrange: the install named through this PC's own admin share, and an install on another PC's share
+    let f = Fixture::new();
+    let text = f.root.to_string_lossy().into_owned();
+    let (letter, rest) = (&text[..1], &text[2..]);
+    let spellings = [
+        PathBuf::from(format!(r"\\localhost\{letter}${rest}")),
+        PathBuf::from(format!(r"\\?\UNC\localhost\{letter}${rest}")),
+        PathBuf::from(format!(r"\\.\UNC\localhost\{letter}${rest}")),
+        PathBuf::from(r"\\server\share\StreamLoop"),
+    ];
+
+    // Act
+    let results: Vec<_> = spellings.iter().map(|root| check_root(root, &f.copy(), &f.env.protected)).collect();
+
+    // Assert
+    for (root, result) in spellings.iter().zip(results) {
+        assert_eq!(result, Err(Refusal::NotLocal), "{}", root.display());
+    }
+}
+
+#[test]
+fn finish_removes_only_streamloops_own_entries_and_keeps_the_rest() {
+    for keep_settings in [false, true] {
+        // Arrange: a file, a folder and a junction at the top that are not StreamLoop's, beside its own leftovers
+        let f = Fixture::new();
+        write(&f.root.join("notes.txt"), b"mine");
+        write(&f.root.join("project").join("main.rs"), b"fn main() {}");
+        let outside = f.tmp.path().join("Videos");
+        write(&outside.join("mine.mp4"), b"the user's own video");
+        junction(&f.root.join("My Videos"), &outside);
+        for own in [
+            "streamloop.exe.old",
+            "streamloop.exe.bad",
+            "streamloop.exe.old-2",
+            "streamloop.exe.part",
+            "START.bat",
+            "README.txt",
+            "_update/streamloop.exe",
+            "_install/ffmpeg.exe.part",
+            "supervisor/slate.mp4",
+            "yt-dlp/yt-dlp.exe",
+        ] {
+            write(&f.root.join(own), b"StreamLoop's");
+        }
+
+        // Act
+        let result = f.finish(&f.root, keep_settings);
+
+        // Assert
+        assert_eq!(result, Ok(()), "keep_settings {keep_settings}");
+        let mut left = vec!["My Videos", "notes.txt", "project/main.rs"];
+        if keep_settings {
+            left.extend(["app/config.json", "data/twitch-auth.json"]);
+        }
+        left.sort();
+        assert_eq!(files_under(&f.root), left, "keep_settings {keep_settings}");
+        assert_eq!(files_under(&outside), ["mine.mp4"]);
+        let log = std::fs::read_to_string(f.log()).unwrap();
+        for kept in ["notes.txt", "project", "My Videos"] {
+            assert!(log.contains(&format!("{} is not StreamLoop's, so it stays.", f.root.join(kept).display())), "{log}");
+        }
+    }
+}
+
+#[test]
+fn a_quit_that_leaves_the_app_running_fails_the_uninstall() {
+    // Arrange: StreamLoop has stopped, but the install's app still holds its lock
+    let f = Fixture::new();
+    let app = NamedMutex::take(&instance::names(Some(&f.root)).app).expect("the app's lock");
+
+    // Act
+    let while_held = quit_then_app_gone(&f.root, &|_| Ok(()));
+    drop(app);
+    let after = quit_then_app_gone(&f.root, &|_| Ok(()));
+
+    // Assert
+    assert_eq!((while_held, after), (Err(DID_NOT_STOP.to_string()), Ok(())));
+}
+
+#[test]
+fn the_copys_first_log_line_stays_in_the_log() {
+    // Arrange
+    let f = Fixture::new();
+
+    // Act
+    let result = uninstall_with(&f.root, false, &f.env);
+
+    // Assert
+    assert_eq!(result, Ok(()));
+    let log = std::fs::read_to_string(f.log()).unwrap();
+    assert!(log.contains(COPYS_LINE), "{log}");
+}
+
+#[test]
+fn a_temp_folder_reached_through_a_junction_into_the_root_is_refused_before_anything_changes() {
+    // Arrange: %TEMP% is a junction to a folder inside the install
+    let mut f = Fixture::new();
+    let inside = f.root.join("data").join("temp");
+    std::fs::create_dir_all(&inside).unwrap();
+    let linked_temp = f.tmp.path().join("LinkedTemp");
+    junction(&linked_temp, &inside);
+    f.env.temp = linked_temp;
+
+    // Act
+    let result = uninstall_with(&f.root, false, &f.env);
+
+    // Assert
+    assert_eq!(result, Err(Refusal::RunsInside.user_text(&f.root)));
+    assert!(f.env.quits.lock().unwrap().is_empty(), "StreamLoop was not quit");
+    assert!(f.registered().is_some());
+    assert!(f.run_value().is_some());
+    assert!(f.env.started.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_run_value_removed_when_its_flag_could_not_be_is_put_back() {
+    // Arrange
+    let f = Fixture::new();
+    f.env.autostart.set_approved(&[3, 0, 0, 0]);
+    f.env.autostart.fail_clears();
+
+    // Act
+    let result = uninstall_with(&f.root, false, &f.env);
+
+    // Assert
+    assert_eq!(result, Err("StreamLoop could not be removed: its start with Windows could not be turned off. Try again.".to_string()));
+    assert_eq!(f.run_value(), Some(run_command(&Layout::new(&f.root))));
+    assert_eq!(f.env.autostart.approved().unwrap(), Some(vec![3, 0, 0, 0]));
+    assert!(f.registered().is_some());
+    assert!(f.env.started.lock().unwrap().is_empty());
+    assert!(!f.copy().exists());
+}
+
+#[test]
+fn the_real_protected_list_holds_the_profile_local_app_data_its_programs_and_temp() {
+    // Arrange
+    let var = |name: &str| PathBuf::from(std::env::var_os(name).unwrap());
+    let expected = [var("USERPROFILE"), var("LOCALAPPDATA"), var("LOCALAPPDATA").join("Programs"), std::env::temp_dir()];
+
+    // Act
+    let list = protected_folders();
+
+    // Assert
+    for folder in expected {
+        assert!(list.iter().any(|p| same_path(p, &folder)), "{} is not in {list:?}", folder.display());
     }
 }
