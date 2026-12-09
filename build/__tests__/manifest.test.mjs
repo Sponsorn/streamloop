@@ -10,6 +10,11 @@ import {
   uploadLines,
   publicKeyB64FromPem,
   sameKey,
+  staleOutputs,
+  reusedTokenServer,
+  urlIsPlain,
+  checkPreviousManifest,
+  RELEASE_DOWNLOAD_BASE,
 } from '../manifest.mjs';
 import { PART_PATHS } from '../release-layout.js';
 
@@ -164,5 +169,157 @@ describe('fix round 1', () => {
     expect(sameKey(publicKeyB64FromPem(a.privatePem), a.publicKeyB64)).toBe(true);
     expect(sameKey(publicKeyB64FromPem(a.privatePem), b.publicKeyB64)).toBe(false);
     expect(() => publicKeyB64FromPem('not a key')).toThrow();
+  });
+});
+
+describe('staleOutputs', () => {
+  test('a build clears every earlier release file, the bridge files and its own folders, and keeps what is not its own', () => {
+    // Arrange
+    const listing = [
+      'streamloop-v3.2.2.exe', 'streamloop-v3.2.2.json', 'streamloop-v3.2.2.json.sig',
+      'streamloop-v3.3.0.zip', 'streamloop-v3.3.0.sha256', 'streamloop-v3.3.0.exe.sha256',
+      'streamloop-v3.3.0-rc.1.json', 'streamloop', 'parts', 'work', 'upload.txt', 'TEST-SIGNED', 'test-release-key.txt',
+      'logs', 'pot-ts',
+    ];
+
+    // Act
+    const stale = staleOutputs(listing);
+
+    // Assert
+    expect(stale).toEqual(listing.filter((n) => n !== 'logs' && n !== 'pot-ts'));
+  });
+});
+
+describe('reusedTokenServer', () => {
+  const POT = 'supervisor/streamloop-pot.exe';
+  const previous = () => buildManifest({ version: '3.3.0', exe, parts: builtParts(), previous: null }).manifest;
+
+  test('a token server rebuilt at the same version with other bytes takes the earlier release asset', () => {
+    // Act
+    const reuse = reusedTokenServer(previous(), { version: '1.0.0', sha256: SHA('7') });
+
+    // Assert
+    expect(reuse).toEqual({
+      tag: 'v3.3.0',
+      asset: 'streamloop-pot-1.0.0.exe',
+      url: `${RELEASE_DOWNLOAD_BASE}/v3.3.0/streamloop-pot-1.0.0.exe`,
+      sha256: SHA('e'),
+      size: 500,
+    });
+  });
+
+  test('a token server whose version moved ships the fresh build', () => {
+    // Act
+    const reuse = reusedTokenServer(previous(), { version: '1.0.1', sha256: SHA('7') });
+
+    // Assert
+    expect(reuse).toBeNull();
+  });
+
+  test('a token server with the bytes the earlier release lists needs nothing fetched', () => {
+    // Act
+    const reuse = reusedTokenServer(previous(), { version: '1.0.0', sha256: SHA('e') });
+
+    // Assert
+    expect(reuse).toBeNull();
+  });
+
+  test('with no earlier manifest, or one without the token server, the fresh build ships', () => {
+    // Arrange
+    const withoutPot = { ...previous(), parts: previous().parts.filter((p) => p.path !== POT) };
+
+    // Act + Assert
+    expect(reusedTokenServer(null, { version: '1.0.0', sha256: SHA('7') })).toBeNull();
+    expect(reusedTokenServer(withoutPot, { version: '1.0.0', sha256: SHA('7') })).toBeNull();
+  });
+
+  test('an earlier token server url that is not a StreamLoop release asset is not reused', () => {
+    // Arrange
+    const other = previous();
+    other.parts.find((p) => p.path === POT).url = 'https://github.com/someone/else/releases/download/v1/streamloop-pot-1.0.0.exe';
+
+    // Act + Assert
+    expect(reusedTokenServer(other, { version: '1.0.0', sha256: SHA('7') })).toBeNull();
+  });
+
+  test('a manifest built with the reused bytes keeps the earlier url and uploads no token server', () => {
+    // Arrange
+    const first = previous();
+    const reuse = reusedTokenServer(first, { version: '1.0.0', sha256: SHA('7') });
+    const parts = builtParts().map((p) => (p.path === POT ? { ...p, sha256: reuse.sha256, size: reuse.size } : p));
+
+    // Act
+    const next = buildManifest({ version: '3.3.1', exe, parts, previous: first });
+
+    // Assert
+    expect(next.manifest.parts.find((p) => p.path === POT).url).toBe(reuse.url);
+    expect(next.upload).not.toContain('streamloop-pot-1.0.0.exe');
+  });
+});
+
+describe('urlIsPlain', () => {
+  test('a release asset on GitHub over https is plain', () => {
+    expect(urlIsPlain(`${RELEASE_DOWNLOAD_BASE}/v3.3.0/ffmpeg-8.0.exe`)).toBe(true);
+    expect(urlIsPlain('https://objects.githubusercontent.com/a/b')).toBe(true);
+    expect(urlIsPlain('https://GitHub.com:443/a')).toBe(true);
+  });
+
+  test('every url an install refuses is not plain', () => {
+    // Arrange
+    const refused = [
+      'http://github.com/a',
+      'https://example.com/a',
+      'https://github.com.evil.example/a',
+      'https://github.com@evil.example/a',
+      'https://evil.example\\@github.com/a',
+      'https://api.github.com/a',
+      'github.com/a',
+      'https://github.com:8443/a',
+      'https://github.com/a/b\\..\\c',
+      'https://github.com/a/../b',
+      'https://github.com/a/./b',
+      'https://github.com/a/%2e%2E/b',
+      'https://github.com/a/b c',
+      'https://[::1]/a',
+    ];
+
+    // Act + Assert
+    for (const url of refused) expect(urlIsPlain(url), url).toBe(false);
+  });
+
+  test('dots after the path do not count', () => {
+    expect(urlIsPlain('https://github.com/a/b.exe?x=../y')).toBe(true);
+  });
+});
+
+describe('checkPreviousManifest', () => {
+  const manifest = () => buildManifest({ version: '3.3.0', exe, parts: builtParts(), previous: null }).manifest;
+
+  test('a manifest whose part urls are all plain passes', () => {
+    // Act + Assert
+    expect(() => checkPreviousManifest(manifest(), 'streamloop-v3.3.0.json of v3.3.0')).not.toThrow();
+  });
+
+  test('a part url an install refuses stops the build and names the url and the release', () => {
+    // Arrange
+    const previous = manifest();
+    const bad = `${RELEASE_DOWNLOAD_BASE}/v3.3.0/../v3.2.2/ffmpeg-8.0.exe`;
+    previous.parts[0].url = bad;
+
+    // Act
+    const check = () => checkPreviousManifest(previous, 'streamloop-v3.3.0.json of v3.3.0');
+
+    // Assert
+    expect(check).toThrow(bad);
+    expect(check).toThrow('streamloop-v3.3.0.json of v3.3.0');
+  });
+
+  test('a part with no url stops the build', () => {
+    // Arrange
+    const previous = manifest();
+    delete previous.parts[2].url;
+
+    // Act + Assert
+    expect(() => checkPreviousManifest(previous, 'streamloop-v3.3.0.json of v3.3.0')).toThrow(previous.parts[2].path);
   });
 });

@@ -4,6 +4,8 @@ import { PART_PATHS } from './release-layout.js';
 
 export const BRIDGE_VERSION = '3.3.0';
 export const RELEASE_DOWNLOAD_BASE = 'https://github.com/Sponsorn/streamloop/releases/download';
+/** The hosts an install downloads from: `ALLOWED_DOWNLOAD_HOSTS` in crates/common/src/github.rs. */
+const ALLOWED_DOWNLOAD_HOSTS = ['github.com', 'objects.githubusercontent.com'];
 
 /** The asset a part is uploaded as, named after its version (the slate after the start of its SHA-256). */
 export function partAssetName(path, version, sha256) {
@@ -32,7 +34,7 @@ export function buildManifest({ version, exe, parts, previous }) {
     if (!part) throw new Error(`the build made no part for ${path}`);
     const hosted = previous?.parts?.find((p) => p.path === part.path && p.sha256 === part.sha256);
     // The previous manifest was downloaded unverified, so only a StreamLoop release asset url is carried over.
-    let url = typeof hosted?.url === 'string' && hosted.url.startsWith(`${RELEASE_DOWNLOAD_BASE}/v`) ? hosted.url : undefined;
+    let url = isReleaseAsset(hosted?.url) ? hosted.url : undefined;
     if (!url) {
       const asset = partAssetName(part.path, part.version, part.sha256);
       url = `${RELEASE_DOWNLOAD_BASE}/v${version}/${asset}`;
@@ -82,4 +84,65 @@ export function publicKeyB64FromPem(privatePem) {
 /** Whether two base64 public keys are the same 32 bytes. */
 export function sameKey(a, b) {
   return Buffer.from(a.trim(), 'base64').equals(Buffer.from(b.trim(), 'base64'));
+}
+
+/**
+ * Whether an install would download from this url: `url_is_plain` in crates/common/src/github.rs, without its
+ * test switch. https on github.com or objects.githubusercontent.com at the default port, no backslash anywhere, no
+ * `@`, bracket, space or control character, and no `.` or `..` path segment, percent-encoded or not.
+ */
+export function urlIsPlain(url) {
+  if (typeof url !== 'string' || url.includes('\\') || /[\s\p{Cc}]/u.test(url)) return false;
+  const split = url.indexOf('://');
+  if (split < 0) return false;
+  const scheme = url.slice(0, split).toLowerCase();
+  const rest = url.slice(split + 3);
+  const authority = rest.split(/[/?#]/)[0];
+  if (!authority || /[@[\]]/.test(authority)) return false;
+  const colon = authority.lastIndexOf(':');
+  const host = (colon < 0 ? authority : authority.slice(0, colon)).toLowerCase();
+  const port = colon < 0 ? null : authority.slice(colon + 1);
+  if (scheme !== 'https' || (port !== null && port !== '443') || !ALLOWED_DOWNLOAD_HOSTS.includes(host)) return false;
+  const path = rest.slice(authority.length).split(/[?#]/)[0];
+  return !path.split('/').some((segment) => ['.', '..', '%2e', '%2e.', '.%2e', '%2e%2e'].includes(segment.toLowerCase()));
+}
+
+/** Whether a url is a plain asset of a StreamLoop release, the only kind a build carries over. */
+function isReleaseAsset(url) {
+  return urlIsPlain(url) && url.startsWith(`${RELEASE_DOWNLOAD_BASE}/v`);
+}
+
+/**
+ * Throws, naming the release and the url, when a part of the previous manifest has a url an install would refuse.
+ * That manifest was downloaded unverified, and a url carried over from it would be signed into this release.
+ */
+export function checkPreviousManifest(previous, where) {
+  for (const part of previous?.parts ?? []) {
+    if (!urlIsPlain(part?.url)) {
+      throw new Error(`The previous release's manifest (${where}) lists ${JSON.stringify(part?.url ?? null)} for ${part?.path}, a url installs refuse. The build stops, because carrying it over would make this release one that no install takes. Fix or replace that release's manifest first.`);
+    }
+  }
+}
+
+/**
+ * The previous release's token server, to ship again in place of a fresh build of the same version with other bytes,
+ * or null when the fresh build ships. MSVC does not link the same bytes twice, so without this a release whose token
+ * server code did not change would still send every install a new 48 MB part.
+ * @param {object | null} previous the previous release's manifest
+ * @param {{ version: string, sha256: string }} built the token server this build made
+ * @returns {{ tag: string, asset: string, url: string, sha256: string, size: number } | null}
+ */
+export function reusedTokenServer(previous, built) {
+  const listed = previous?.parts?.find((p) => p.path === 'supervisor/streamloop-pot.exe');
+  if (!listed || listed.version !== built.version || listed.sha256 === built.sha256 || !isReleaseAsset(listed.url)) return null;
+  const match = listed.url.slice(RELEASE_DOWNLOAD_BASE.length).match(/^\/(v[^/]+)\/([^/?#]+)$/);
+  if (!match) return null;
+  return { tag: match[1], asset: decodeURIComponent(match[2]), url: listed.url, sha256: listed.sha256, size: listed.size };
+}
+
+/** What a build removes from dist before it starts: every release file (`streamloop-v*`, the bridge's ZIP and
+ *  checksums among them) whatever its version, its own folders and marks. Anything else in dist stays. */
+export function staleOutputs(names) {
+  const own = ['streamloop', 'parts', 'work', 'upload.txt', 'TEST-SIGNED', 'test-release-key.txt'];
+  return names.filter((n) => n.startsWith('streamloop-v') || own.includes(n));
 }

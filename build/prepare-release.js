@@ -16,7 +16,11 @@
  * The manifest is signed with the PEM named by STREAMLOOP_SIGNING_KEY. Without it the build signs with a
  * throwaway key, writes its public half to test-release-key.txt and marks dist\ with TEST-SIGNED, which
  * `verify-release.mjs dist --release` refuses. The previous release's manifest, read with `gh`, tells which parts
- * are already hosted; with none readable every part is new.
+ * are already hosted; with none readable every part is new. A url in it that installs refuse stops the build. When
+ * the token server's version did not move, that release's token server ships again in place of the fresh build.
+ *
+ * Before anything is built, every release file of any version (streamloop-v*), parts\, work\ and the build's marks
+ * go from dist\; anything else there stays.
  *
  * It then runs verify-release.mjs on dist\. The build needs cargo for both Cargo projects (the root workspace and
  * tokenserver/, which links V8 and has its own static-CRT config) and spikes/buffer/media/slate.mp4. ffmpeg, deno,
@@ -25,11 +29,14 @@
 
 import { execSync, execFileSync } from 'child_process';
 import { createHash } from 'crypto';
-import { mkdirSync, cpSync, existsSync, rmSync, writeFileSync, readFileSync, statSync, createReadStream, createWriteStream } from 'fs';
+import { mkdirSync, cpSync, existsSync, rmSync, writeFileSync, readFileSync, readdirSync, statSync, createReadStream, createWriteStream } from 'fs';
 import { join, resolve } from 'path';
 import { pipeline } from 'stream/promises';
 import { BRIDGE_ZIP_LAYOUT } from './release-layout.js';
-import { buildManifest, makeTestKeyPair, partAssetName, publicKeyB64FromPem, releaseOutputs, sameKey, signManifest, uploadLines } from './manifest.mjs';
+import {
+  buildManifest, checkPreviousManifest, makeTestKeyPair, partAssetName, publicKeyB64FromPem, releaseOutputs, reusedTokenServer, sameKey,
+  signManifest, staleOutputs, uploadLines,
+} from './manifest.mjs';
 
 // Every part's bytes change only on purpose: each download is checked against its SHA-256 and a mismatch fails the build.
 // The checksums come from the publishers' own files (deno's .sha256sum, yt-dlp's SHA2-256SUMS, gyan.dev's and the plugin's release).
@@ -63,24 +70,42 @@ const DIST = join(ROOT, 'dist');
 const PARTS = join(DIST, 'parts');
 const WORK = join(DIST, 'work');
 
-/** The newest non-draft release's manifest, or null with the reason printed. The build then treats every part as new. */
+/**
+ * The newest non-draft release's manifest, or null with the reason printed when none can be read: the build then
+ * treats every part as new. Throws when that manifest lists a url installs refuse, since it was read unverified and
+ * its urls are carried over into this release.
+ * @returns {object | null}
+ */
 function previousManifest() {
   const gh = (args) => execFileSync('gh', args, { encoding: 'utf-8', maxBuffer: 1 << 26, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let found = null;
   try {
     const releases = JSON.parse(gh(['release', 'list', '--limit', '30', '--json', 'tagName,isDraft']));
     for (const { tagName, isDraft } of releases) {
       if (isDraft) continue;
       const { assets } = JSON.parse(gh(['release', 'view', tagName, '--json', 'assets']));
-      const found = assets.find((a) => /^streamloop-v.+\.json$/.test(a.name));
-      if (!found) continue;
-      console.log(`Previous manifest: ${found.name} of ${tagName}`);
-      return JSON.parse(gh(['release', 'download', tagName, '--pattern', found.name, '--output', '-']));
+      const asset = assets.find((a) => /^streamloop-v.+\.json$/.test(a.name));
+      if (!asset) continue;
+      console.log(`Previous manifest: ${asset.name} of ${tagName}`);
+      found = { where: `${asset.name} of ${tagName}`, manifest: JSON.parse(gh(['release', 'download', tagName, '--pattern', asset.name, '--output', '-'])) };
+      break;
     }
-    console.log('No release has a manifest yet: every part is new.');
   } catch (err) {
-    console.log(`Could not read the previous release's manifest (${String(err.message).split('\n')[0]}): every part is new.`);
+    const reason = err instanceof Error ? err.message : String(err);
+    console.log(`Could not read the previous release's manifest (${reason.split('\n')[0]}): every part is new.`);
+    return null;
   }
-  return null;
+  if (!found) {
+    console.log('No release has a manifest yet: every part is new.');
+    return null;
+  }
+  checkPreviousManifest(found.manifest, found.where);
+  return found.manifest;
+}
+
+/** Downloads one asset of a GitHub release to `dest`, over a file already there. */
+function downloadReleaseAsset(tag, asset, dest) {
+  execFileSync('gh', ['release', 'download', tag, '--pattern', asset, '--output', dest, '--clobber'], { stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });
 }
 
 async function main() {
@@ -118,9 +143,12 @@ async function main() {
     console.log('STREAMLOOP_SIGNING_KEY is not set: signing with a throwaway key. This build cannot be released.\n');
   }
 
+  // Read first, so a url installs refuse stops the build before anything is built.
+  const previous = previousManifest();
+
+  // An earlier build's manifest left in dist would be the one verify-release checks, whatever its version.
   mkdirSync(DIST, { recursive: true });
-  const stale = [...outputs.always, ...outputs.bridge, 'upload.txt', 'TEST-SIGNED', 'test-release-key.txt'];
-  for (const p of [join(DIST, 'streamloop'), PARTS, WORK, ...stale.map((f) => join(DIST, f))]) rmSync(p, { recursive: true, force: true });
+  for (const name of staleOutputs(readdirSync(DIST))) rmSync(join(DIST, name), { recursive: true, force: true });
   mkdirSync(WORK, { recursive: true });
   mkdirSync(PARTS, { recursive: true });
 
@@ -148,6 +176,15 @@ async function main() {
   for (const dir of ['supervisor', 'ffmpeg', 'yt-dlp/plugins']) mkdirSync(join(files, ...dir.split('/')), { recursive: true });
   cpSync(join(ROOT, 'spikes', 'buffer', 'media', 'slate.mp4'), at('supervisor/slate.mp4'));
   cpSync(builtPot, at('supervisor/streamloop-pot.exe'));
+  const reuse = reusedTokenServer(previous, { version: potVersion, sha256: await sha256File(at('supervisor/streamloop-pot.exe')) });
+  if (reuse) {
+    console.log(`The token server is still ${potVersion}: ${reuse.asset} of ${reuse.tag} ships again in place of this build's.`);
+    downloadReleaseAsset(reuse.tag, reuse.asset, at('supervisor/streamloop-pot.exe'));
+    const got = { sha256: await sha256File(at('supervisor/streamloop-pot.exe')), size: statSync(at('supervisor/streamloop-pot.exe')).size };
+    if (got.sha256 !== reuse.sha256 || got.size !== reuse.size) {
+      throw new Error(`${reuse.asset} of ${reuse.tag} is not the file the previous manifest lists: SHA-256 ${got.sha256} and ${got.size} bytes, where it lists ${reuse.sha256} and ${reuse.size} bytes`);
+    }
+  }
 
   console.log('ffmpeg...');
   const ffmpegZip = join(WORK, 'ffmpeg.zip');
@@ -181,7 +218,7 @@ async function main() {
 
   const exePath = join(DIST, exeFilename);
   const exe = { name: exeFilename, sha256: await sha256File(exePath), size: statSync(exePath).size };
-  const { manifest, upload } = buildManifest({ version, exe, parts: partInputs, previous: previousManifest() });
+  const { manifest, upload } = buildManifest({ version, exe, parts: partInputs, previous });
   const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
   writeFileSync(join(DIST, `streamloop-v${version}.json`), manifestBytes);
   writeFileSync(join(DIST, `streamloop-v${version}.json.sig`), signManifest(manifestBytes, privatePem));
