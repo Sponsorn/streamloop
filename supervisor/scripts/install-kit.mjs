@@ -184,13 +184,30 @@ export function resetReader() {
   reconnects.length = 0;
 }
 /** What a viewer got in [fromMs, toMs]: packets, reader reconnects and the longest stretch with no packet,
- *  the window's edges included (a window with no packet is all gap). */
+ *  the window's edges included (a window with no packet is all gap), with when it began. Inside the window,
+ *  `maxGapDtsS` is how far the next packet's stream moved across it: about a frame when packets came late, about
+ *  the gap when they were lost. */
 export function gapStats(fromMs, toMs) {
   const win = packets.filter((p) => p.ms >= fromMs && p.ms <= toMs);
   const end = Math.min(toMs, Date.now());
-  let maxWallGapMs = win.length ? Math.max(win[0].ms - fromMs, end - win.at(-1).ms) : end - fromMs;
-  for (let i = 1; i < win.length; i += 1) maxWallGapMs = Math.max(maxWallGapMs, win[i].ms - win[i - 1].ms);
-  return { packets: win.length, readerReconnects: reconnects.filter((t) => t > fromMs && t <= toMs).length, maxWallGapMs };
+  let maxWallGapMs = end - fromMs;
+  let atMs = fromMs;
+  let after = -1;
+  if (win.length) {
+    maxWallGapMs = win[0].ms - fromMs;
+    if (end - win.at(-1).ms > maxWallGapMs) [maxWallGapMs, atMs] = [end - win.at(-1).ms, win.at(-1).ms];
+  }
+  for (let i = 1; i < win.length; i += 1) {
+    if (win[i].ms - win[i - 1].ms > maxWallGapMs) [maxWallGapMs, atMs, after] = [win[i].ms - win[i - 1].ms, win[i - 1].ms, i];
+  }
+  let maxGapDtsS = null;
+  for (let j = after - 1; after > 0 && j >= 0; j -= 1) {
+    if (win[j].s === win[after].s) { maxGapDtsS = Math.round((win[after].dts - win[j].dts) * 1000) / 1000; break; }
+  }
+  return {
+    packets: win.length, readerReconnects: reconnects.filter((t) => t > fromMs && t <= toMs).length, maxWallGapMs,
+    maxGapAt: new Date(atMs).toISOString(), maxGapDtsS,
+  };
 }
 /** No reader reconnect, packets throughout and no stretch of `limitMs` or more without one. */
 export const noDrop = (g, limitMs = 1000) => g != null && g.packets > 0 && g.readerReconnects === 0 && g.maxWallGapMs < limitMs;
@@ -594,11 +611,8 @@ export function parseBreakaway(text) {
   return { first, second, secondHopBreaksAway: second === 0 };
 }
 
-/** Whether a start with breakaway works one hop out, as `launch`'s does after the app's and the keeper's `detach`
- *  already broke away from the harness's jobs. Inside nested jobs whose outer one refuses breakaway (a terminal run by
- *  another app), the first hop leaves only the inner job and the second is refused with error 5, so `launch` starts
- *  the supervisor in the outer job and reports `breakaway: false`. A refused first hop starts the second without
- *  breakaway, as `detach` does. */
+/** Whether a start with breakaway works one hop out, as `launch`'s does after `detach` already broke away. Inside
+ *  nested jobs whose outer one refuses it, the second hop gets error 5 and `launch` reports `breakaway: false`. */
 export async function breakawayProbe() {
   const ps = (script) => `powershell.exe -NoProfile -NonInteractive -EncodedCommand ${encoded(script)}`;
   const addType = `Add-Type -TypeDefinition @'\n${SPAWN_TYPES}\n'@`;

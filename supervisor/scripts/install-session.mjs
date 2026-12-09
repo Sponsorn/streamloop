@@ -31,7 +31,7 @@
 //                    first-run setup; U3: uninstall --quiet --remove-settings removes the folder.
 //   faults           the stage 5 gate's fault checks through POST /debug/fault (STREAMLOOP_DEBUG_FAULTS=1).
 //   all              every run above in that order. build: only the test builds.
-// N is dist\'s build (package.json's version); `npm run build:release` first, and again after a change to the crates.
+// N is dist's build (package.json's version); `npm run build:release` first, and again after a change to the crates.
 // The release list carries dist's own build as the base, re-signed with the run's key, and the test builds: partChange
 // (N+1 with a re-muxed slate), N+2 to N+4 (each with its own slate) and the two broken N+1 builds (the
 // test-supervisor-fails or test-control-fails feature, with partChange's slate). cargo builds each into
@@ -410,21 +410,30 @@ function startProbe() {
   })();
   return p;
 }
+/** The routes refuse from the landing's first step, and update-state.json reads running a few ms later, after the
+ *  timeline line and the Discord notice: a 409 that close before the file's `startedAt` is the landing's. */
+const LEADING_EDGE_MS = 50;
+
 /** `by` names the version whose control process must have answered at least one probe while the update ran. */
 async function endProbe(p, { by = null } = {}) {
   if (!p) return null;
   p.stop = true;
   PROBES.delete(p);
   await p.done;
+  const startedAt = Date.parse(readJson(STATE_FILE)?.startedAt ?? '');
   const answered = p.rows.filter((x) => x.status !== 0);
   const during = answered.filter((x) => x.before === 'running' && x.after === 'running');
-  const outside = answered.filter((x) => x.before !== 'running' && x.after !== 'running');
+  const leading = answered.filter((x) => x.status === 409 && x.before !== 'running' && x.after !== 'running'
+    && x.t >= startedAt - LEADING_EDGE_MS && x.t <= startedAt + 5);
+  const outside = answered.filter((x) => x.before !== 'running' && x.after !== 'running' && !leading.includes(x));
   const count = (rows) => Object.fromEntries(PROBE_ROUTES.map((r) => [r.path, rows.filter((x) => x.route === r.path).length]));
   const byVersion = {};
   for (const x of during) byVersion[x.version] = (byVersion[x.version] ?? 0) + 1;
   return {
     probes: p.rows.length, during: during.length, during409: during.filter((x) => x.status === 409).length, duringByRoute: count(during), duringByVersion: byVersion,
+    leading: leading.map((x) => ({ route: x.route, version: x.version, msBeforeStartedAt: startedAt - x.t })),
     outside: outside.length, outside400: outside.filter((x) => x.status === 400).length,
+    outsideOther: outside.filter((x) => x.status !== 400).map((x) => ({ t: new Date(x.t).toISOString(), route: x.route, status: x.status, version: x.version, before: x.before, after: x.after })),
     statuses: [...new Set(answered.map((x) => `${x.route} ${x.status}`))],
     ok: during.length > 0 && during.every((x) => x.status === 409) && outside.every((x) => x.status === 400)
       && PROBE_ROUTES.every((r) => during.some((x) => x.route === r.path)) && (by === null || (byVersion[by] ?? 0) > 0),
@@ -711,9 +720,8 @@ async function theInstallsApp(r, label, { keepWindow }) {
   const seen = await waitFor(`the app of ${label}`, async () => (aliveApps(aw).length === 1 ? aliveApps(aw)[0] : null), 20_000, 500);
   let shown = keepWindow && r.install.shown;
   if (!shown && seen.value !== null) r.windowToTray = await closeAppWindow([seen.value]);
-  // The harness finished the first-run setup through the API, so the window still shows the wizard, which reads the
-  // control process's version once and never follows an update. A user who finished it has the dashboard: a fresh
-  // window opens on it.
+  // The API finished the first-run setup, so the window still shows the wizard, which never follows an update; a user
+  // who finished it sees the dashboard, so a fresh window opens on it.
   if (shown && r.install.firstRun && seen.value !== null) {
     const toTray = await closeAppWindow([seen.value]);
     shown = toTray.ok && await gate(r, `${label}: the dashboard's window`);
@@ -1085,9 +1093,8 @@ async function runApp(r) {
     'K5.streamStaysUp': samples5.every((x) => JSON.stringify(x.supervisors) === JSON.stringify(sups5)) && noDrop(k5.gap),
   });
 
-  // K2: another program holds the port and drops every connection, so the app hears no answer. The app, started
-  // again, starts a keeper, whose control process finds the port taken; the keeper ends and records it, and the app
-  // starts no keeper after that.
+  // K2: another program holds the port and drops every connection. The app's keeper finds the port taken, ends and
+  // records it, and the app starts no keeper after that.
   const k2 = a.K2 = {};
   const holder = net.createServer((socket) => socket.destroy());
   await new Promise((resolve, reject) => { holder.once('error', reject); holder.listen(API_PORT, '127.0.0.1', resolve); });
@@ -1358,9 +1365,8 @@ async function runUpdate(r) {
     stillStoppedAfter: h.after.stream === 'stopped' && h.after.reason === 'The stream was stopped from the dashboard. It stays stopped, even after a restart, until you press Start.',
   }));
 
-  // Waiting for Start (autoStartStream off and a fresh start with no supervisor): N+4 lands by Update Now. The fresh
-  // start is a user's: /api/shutdown ends the control process and the keeper, the supervisor is stopped, the app is
-  // ended by the quit event and started again, and it starts a keeper.
+  // Waiting for Start: autoStartStream off and a fresh start as a user makes one (everything ended, the app started
+  // again, which starts a keeper), then N+4 by Update Now.
   const wt = r.waiting = {};
   // Listed before the fresh start, whose first check runs 30 s after it.
   releases(['partChange', 'n2', 'n3', 'n4']);

@@ -9,6 +9,7 @@ import { describe, expect, test } from 'vitest';
 import {
   variantsAfter, grepTree, checksumOf, discordMessages, makeTestKey, writeReleaseList, buildSlates, assetHost, installWithExe,
   killAll, quickStop, VARIANTS, ASSET_PORT, exeName, prepareBase, defaultPartsDirs, buildVariants, instanceNames, parseBreakaway,
+  gapStats, packets, resetReader,
 } from './install-kit.mjs';
 import { partAssetName } from '../../build/manifest.mjs';
 import { PART_PATHS } from '../../build/release-layout.js';
@@ -234,6 +235,28 @@ describe('parseBreakaway', () => {
     expect(nested).toEqual({ first: 0, second: 5, secondHopBreaksAway: false });
     expect(free).toEqual({ first: 0, second: 0, secondHopBreaksAway: true });
     expect(garbled).toEqual({ first: null, second: null, secondHopBreaksAway: null });
+  });
+});
+
+describe('gapStats', () => {
+  test('says where the longest gap began and how far the stream after it moved across it', () => {
+    // Arrange: video (0) and audio (1) packets 100 ms apart, then 2 s with none, then video again 1 frame on
+    resetReader();
+    const t0 = Date.now() - 60_000;
+    packets.push(
+      { ms: t0, s: 0, dts: 10.0, seg: 0 }, { ms: t0 + 100, s: 1, dts: 10.05, seg: 0 },
+      { ms: t0 + 200, s: 0, dts: 10.033, seg: 0 }, { ms: t0 + 2200, s: 0, dts: 10.066, seg: 0 },
+      { ms: t0 + 2300, s: 1, dts: 10.1, seg: 0 },
+    );
+
+    // Act
+    const late = gapStats(t0, t0 + 2300);
+    const edge = gapStats(t0 - 1500, t0 + 300);
+
+    // Assert
+    expect(late).toEqual({ packets: 5, readerReconnects: 0, maxWallGapMs: 2000, maxGapAt: new Date(t0 + 200).toISOString(), maxGapDtsS: 0.033 });
+    expect(edge).toMatchObject({ maxWallGapMs: 1500, maxGapAt: new Date(t0 - 1500).toISOString(), maxGapDtsS: null });
+    resetReader();
   });
 });
 
