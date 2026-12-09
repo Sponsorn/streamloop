@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::durable;
 use crate::paths::Layout;
 
 const RENAME_RETRIES: u32 = 3;
@@ -44,12 +45,9 @@ impl LandedRecord {
         serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
     }
 
-    /// Through a temp file and a rename: a start drops a record it cannot read, and with it what it says to undo.
+    /// Through `durable::write`: a start drops a record it cannot read, and with it what it says to undo.
     pub fn write(&self, path: &Path) -> io::Result<()> {
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        std::fs::write(&tmp, serde_json::to_string(self).map_err(io::Error::other)?)?;
-        std::fs::rename(&tmp, path)
+        durable::write(path, serde_json::to_string(self).map_err(io::Error::other)?.as_bytes())
     }
 }
 
@@ -83,12 +81,9 @@ impl StagedRecord {
         serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
     }
 
-    /// Through a temp file and a rename, so a reader never sees half a record.
+    /// Through `durable::write`, so a reader never sees half a record.
     pub fn write(&self, path: &Path) -> io::Result<()> {
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        std::fs::write(&tmp, serde_json::to_string(self).map_err(io::Error::other)?)?;
-        std::fs::rename(&tmp, path)
+        durable::write(path, serde_json::to_string(self).map_err(io::Error::other)?.as_bytes())
     }
 }
 

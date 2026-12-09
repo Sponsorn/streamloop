@@ -46,12 +46,9 @@ impl KeeperRecord {
         serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
     }
 
-    /// Through a temp file and a rename, so a reader never sees half a record.
+    /// Through `durable::write`, so a reader never sees half a record.
     pub fn write(&self, path: &Path) -> io::Result<()> {
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        std::fs::write(&tmp, serde_json::to_string(self).map_err(io::Error::other)?)?;
-        std::fs::rename(&tmp, path)
+        crate::durable::write(path, serde_json::to_string(self).map_err(io::Error::other)?.as_bytes())
     }
 
     /// The control process ended on purpose (Quit, a shutdown, another StreamLoop on the port), or the keeper stood

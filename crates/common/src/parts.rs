@@ -95,7 +95,7 @@ pub fn missing_parts<'a>(m: &'a Manifest, root: &Path) -> Vec<&'a Part> {
     m.parts.iter().filter(|part| !layout.part(&part.path).is_file()).collect()
 }
 
-/// Writes the verified manifest bytes to `data\manifest.json` through a temp file and a rename.
+/// Writes the verified manifest bytes to `data\manifest.json` through `durable::write`.
 pub fn save_manifest(layout: &Layout, bytes: &[u8]) -> io::Result<()> {
     write_through_temp(&layout.saved_manifest, bytes)
 }
@@ -111,10 +111,7 @@ fn write_through_temp(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    crate::durable::write(path, bytes)
 }
 
 /// A writer that hashes and counts what passes through it to the writer it wraps.

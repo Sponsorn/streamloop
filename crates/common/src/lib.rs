@@ -1,6 +1,7 @@
 pub mod api;
 pub mod config;
 pub mod console;
+pub mod durable;
 pub mod encoder;
 pub mod events;
 pub mod github;
