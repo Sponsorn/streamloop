@@ -192,7 +192,7 @@ async function main() {
   writeFileSync(join(DIST, 'upload.txt'), `${uploadLines(version, upload).join('\r\n')}\r\n`);
   console.log(`Parts to upload: ${upload.length} of ${partInputs.length}`);
 
-  if (outputs.bridge.length) await writeBridge(version, exeFilename, files);
+  if (outputs.bridge.length) await writeBridge(DIST, version, exeFilename, files);
   rmSync(WORK, { recursive: true, force: true });
 
   execFileSync(process.execPath, [join(ROOT, 'build', 'verify-release.mjs'), DIST, ...(testKey ? [] : ['--release'])], { stdio: 'inherit', windowsHide: true });
@@ -201,33 +201,45 @@ async function main() {
   for (const f of [...outputs.always, ...outputs.bridge, 'upload.txt']) console.log(`  ${join(DIST, f)}`);
 }
 
-/** The bridge ZIP: the install layout under streamloop\, with empty app\ and data\, and the two checksum files 3.2.x's updater requires. */
-async function writeBridge(version, exeFilename, files) {
-  const top = join(DIST, 'streamloop');
-  cpSync(files, top, { recursive: true });
-  cpSync(join(DIST, exeFilename), join(top, 'streamloop.exe'));
-  mkdirSync(join(top, 'app'));
-  mkdirSync(join(top, 'data'));
-  for (const p of BRIDGE_ZIP_LAYOUT) if (!existsSync(join(top, ...p.split('/')))) throw new Error(`the bridge ZIP lacks ${p}`);
+const tarZip = (zipPath, dir, name) => execFileSync(TAR, ['-acf', zipPath, '-C', dir, name], { stdio: 'inherit', windowsHide: true });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // antivirus may still hold freshly written files, so the ZIP is retried
-  console.log('Creating ZIP...');
+/**
+ * The bridge ZIP in `outDir`: the install layout under streamloop\ (the parts in `files` at their install paths and
+ * `outDir`\`exeFilename` as streamloop.exe), with empty app\ and data\, and the two checksum files 3.2.x's updater
+ * requires. `zip(zipPath, dir, name)` packs `dir`\`name`; the harness's tests hand in another zip and wait.
+ */
+export async function writeBridge(outDir, version, exeFilename, files, { zip = tarZip, wait = sleep } = {}) {
+  const top = join(outDir, 'streamloop');
   const zipFilename = `streamloop-v${version}.zip`;
-  const zipPath = join(DIST, zipFilename);
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      await new Promise((r) => setTimeout(r, attempt === 1 ? 5000 : 10000));
-      execFileSync(TAR, ['-acf', zipPath, '-C', DIST, 'streamloop'], { stdio: 'inherit', windowsHide: true });
-      if (existsSync(zipPath)) break;
-    } catch (err) {
-      if (attempt === 3) throw err;
-      console.warn(`  ZIP attempt ${attempt} failed, retrying...`);
-      rmSync(zipPath, { force: true });
-    }
-  }
-  writeFileSync(join(DIST, `streamloop-v${version}.sha256`), `${await sha256File(zipPath)}  ${zipFilename}\n`);
-  writeFileSync(join(DIST, `${exeFilename}.sha256`), `${await sha256File(join(DIST, exeFilename))}  ${exeFilename}\n`);
+  const zipPath = join(outDir, zipFilename);
   rmSync(top, { recursive: true, force: true });
+  rmSync(zipPath, { force: true });
+  try {
+    cpSync(files, top, { recursive: true });
+    cpSync(join(outDir, exeFilename), join(top, 'streamloop.exe'));
+    mkdirSync(join(top, 'app'));
+    mkdirSync(join(top, 'data'));
+    for (const p of BRIDGE_ZIP_LAYOUT) if (!existsSync(join(top, ...p.split('/')))) throw new Error(`the bridge ZIP lacks ${p}`);
+
+    // antivirus may still hold freshly written files, so the ZIP is retried
+    console.log('Creating ZIP...');
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        await wait(attempt === 1 ? 5000 : 10000);
+        zip(zipPath, outDir, 'streamloop');
+        if (existsSync(zipPath)) break;
+      } catch (err) {
+        if (attempt === 3) throw err;
+        console.warn(`  ZIP attempt ${attempt} failed, retrying...`);
+        rmSync(zipPath, { force: true });
+      }
+    }
+    writeFileSync(join(outDir, `streamloop-v${version}.sha256`), `${await sha256File(zipPath)}  ${zipFilename}\n`);
+    writeFileSync(join(outDir, `${exeFilename}.sha256`), `${await sha256File(join(outDir, exeFilename))}  ${exeFilename}\n`);
+  } finally {
+    rmSync(top, { recursive: true, force: true });
+  }
 }
 
 async function downloadFile(url, dest) {

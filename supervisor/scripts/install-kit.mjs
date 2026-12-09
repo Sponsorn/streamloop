@@ -83,17 +83,20 @@ export function discordMessages(description) {
 export const pathNoFfmpeg = () => (process.env.PATH ?? '').split(';').filter((d) => !/chocolatey\\bin|ffmpeg/i.test(d)).join(';');
 
 // One START.bat in a hidden cmd. Its console output goes to a file; stdin is NUL, so its
-// `pause` lines return at once. STREAMLOOP_FROM_APP=1 says an app started it, so the control process opens no
-// window of its own at its first start; a run that tests that window passes `{ fromApp: false }`.
-export function startBat(root, label, extraEnv = {}, { fromApp = true } = {}) {
+// `pause` lines return at once. STREAMLOOP_FROM_APP=1 says an app started it, so a 3.2.x control process opens no
+// window of its own at its first start; a START.bat started as by hand passes `{ fromApp: false }`. With
+// `holdPause` its stdin is a pipe that stays open, so a `pause` waits as in a window nobody closed, until
+// `child.stdin.end()`. `child.exitedAt` is when it exited.
+export function startBat(root, label, extraEnv = {}, { fromApp = true, holdPause = false } = {}) {
   const log = openSync(join(OUT, `console-${label}.log`), 'a');
   const env = { ...process.env, PATH: pathNoFfmpeg(), ...extraEnv };
   if (fromApp) env.STREAMLOOP_FROM_APP ??= '1';
   else delete env.STREAMLOOP_FROM_APP;
   const child = spawn('cmd.exe', ['/d', '/s', '/c', `""${join(root, 'START.bat')}""`], {
-    windowsVerbatimArguments: true, stdio: ['ignore', log, log], cwd: root, env,
+    windowsVerbatimArguments: true, stdio: [holdPause ? 'pipe' : 'ignore', log, log], cwd: root, env,
   });
-  child.on('exit', (code) => { closeSync(log); note(`START.bat (${label}) exited`, { code }); });
+  child.exitedAt = null;
+  child.on('exit', (code) => { child.exitedAt = Date.now(); closeSync(log); note(`START.bat (${label}) exited`, { code }); });
   return child;
 }
 
@@ -211,6 +214,21 @@ export function gapStats(fromMs, toMs) {
 }
 /** No reader reconnect, packets throughout and no stretch of `limitMs` or more without one. */
 export const noDrop = (g, limitMs = 1000) => g != null && g.packets > 0 && g.readerReconnects === 0 && g.maxWallGapMs < limitMs;
+
+/** Which keys of two parsed configs differ, by name only, since the values hold the key: the top level and the
+ *  `supervisor` object's keys one by one, anything deeper as a whole. */
+export function configDiff(a, b) {
+  const flat = (c) => Object.fromEntries(Object.entries(c ?? {}).flatMap(([k, v]) => (k === 'supervisor' && v !== null && typeof v === 'object' && !Array.isArray(v)
+    ? Object.entries(v).map(([s, x]) => [`supervisor.${s}`, JSON.stringify(x)])
+    : [[k, JSON.stringify(v)]])));
+  const fa = flat(a);
+  const fb = flat(b);
+  return {
+    dropped: Object.keys(fa).filter((k) => !(k in fb)),
+    added: Object.keys(fb).filter((k) => !(k in fa)),
+    changed: Object.keys(fa).filter((k) => k in fb && fa[k] !== fb[k]),
+  };
+}
 
 /** The reader's packets and reconnects from `marginMs` before `g`'s longest gap began to `marginMs` after it ended,
  *  each packet with its arrival time: whether the stream stopped or the packets came late shows there. */
@@ -766,8 +784,9 @@ for (const s of ['SIGINT', 'SIGTERM', 'SIGBREAK']) process.on(s, () => void inte
 // The test releases, shared by install-session.mjs and crates/ui/scripts/ui-session.mjs
 
 /** The test builds after release `version`: N+1 to N+4, the two broken N+1s, `partChange` (an N+1 whose manifest
- *  lists another slate), and the next minor version's .0 and .1, for a released install's own updater to land.
- *  A build with `slate: true` lists a re-muxed slate of its own version. A dev version counts from its release number. */
+ *  lists another slate), and the next minor version's .0, the bridge a released install's own updater lands, and .1,
+ *  the part change that follows it. A build with `slate: true` lists a re-muxed slate of its own version. A dev
+ *  version counts from its release number. */
 export function variantsAfter(version) {
   const [major, minor, patch] = version.split('-')[0].split('.').map(Number);
   const v = (k) => `${major}.${minor}.${patch + k}`;
@@ -780,7 +799,7 @@ export function variantsAfter(version) {
     n3: { version: v(3), slate: true },
     n4: { version: v(4), slate: true },
     'next-minor': { version: `${major}.${minor + 1}.0` },
-    'next-minor-1': { version: `${major}.${minor + 1}.1` },
+    'next-minor-1': { version: `${major}.${minor + 1}.1`, slate: true },
   };
 }
 
@@ -894,17 +913,41 @@ export function prepareBase({ dist, serve }) {
   };
 }
 
+/** Copies each of `parts` from the first of `partsDirs` that holds its asset to `dest`\<its install path>, the
+ *  layout the release build packs into a ZIP. */
+export function layOutParts({ parts, partsDirs, dest }) {
+  rmSync(dest, { recursive: true, force: true });
+  for (const p of parts) {
+    const asset = partAssetName(p.path, p.version, p.sha256);
+    const from = partsDirs.map((d) => join(d, asset)).find((f) => existsSync(f));
+    if (!from) throw new Stop(`no file for the part ${p.path} (${asset}) in ${partsDirs.join(', ')}`);
+    const to = join(dest, ...p.path.split('/'));
+    mkdirSync(dirname(to), { recursive: true });
+    copyFileSync(from, to);
+  }
+  return dest;
+}
+
+/** The assets 3.2.x's updater requires of a release beside its exe, the full ZIP and the exe's checksum, with the
+ *  ZIP's checksum that the bridge build writes beside them. */
+export const bridgeAssets = (v) => [`streamloop-v${v}.zip`, `streamloop-v${v}.sha256`, `${exeName(v)}.sha256`];
+
 /** The release list a control process reads (STREAMLOOP_TEST_RELEASES), written to `file`: GitHub's shape. Each
  *  build in `ids`, and the base (dist's own build, whose manifest `streamloop.exe install` and repair fetch), has
  *  three assets: its exe, its manifest and the manifest's signature by `key`, or by `signers[id]` for a build named
- *  there. The manifests are written to `serve`\<id>\ beside the exe; their part urls are
- *  `http://127.0.0.1:ASSET_PORT/parts/<asset>`. A build with `slate: true` lists the re-muxed slate of its version
- *  from `slates`; every other part, and the slate of a build without the flag, is the base's. `builds` holds each
- *  id's `{ sha256, bytes }` as buildVariants answers. */
-export function writeReleaseList(file, ids, key, { serve, base, builds, slates = {}, signers = {} }) {
+ *  there. A build in `bridges` also lists `bridgeAssets`, which must already be in `serve`\<id>\. The manifests are
+ *  written to `serve`\<id>\ beside the exe; their part urls are `http://127.0.0.1:ASSET_PORT/parts/<asset>`. A build
+ *  with `slate: true` lists the re-muxed slate of its version from `slates`; every other part, and the slate of a
+ *  build without the flag, is the base's. `builds` holds each id's `{ sha256, bytes }` as buildVariants answers. */
+export function writeReleaseList(file, ids, key, { serve, base, builds, slates = {}, signers = {}, bridges = [] }) {
   for (const id of ids) {
     if (!(id in VARIANTS)) throw new Stop(`${id} is not a test build: ${Object.keys(VARIANTS).join(', ')}`);
     if (!builds?.[id]) throw new Stop(`${id} has no build: build it with buildVariants first`);
+  }
+  for (const id of bridges) {
+    if (!ids.includes(id)) throw new Stop(`${id} is a bridge but not on the list`);
+    const missing = bridgeAssets(VARIANTS[id].version).filter((f) => !existsSync(join(serve, id, f)));
+    if (missing.length) throw new Stop(`the bridge ${id} lacks ${missing.join(', ')} in ${join(serve, id)}`);
   }
   for (const [i, id] of ids.entries()) {
     const twin = ids.slice(0, i).find((other) => VARIANTS[other].version === VARIANTS[id].version);
@@ -918,7 +961,7 @@ export function writeReleaseList(file, ids, key, { serve, base, builds, slates =
     mkdirSync(join(serve, id), { recursive: true });
     writeFileSync(join(serve, id, json), bytes);
     writeFileSync(join(serve, id, `${json}.sig`), (signers[id] ?? key).sign(bytes));
-    const files = [exeName(version), json, `${json}.sig`];
+    const files = [exeName(version), json, `${json}.sig`, ...(bridges.includes(id) ? bridgeAssets(version) : [])];
     return { tag_name: `v${version}`, draft: false, prerelease: true, html_url: '', assets: files.map((f) => ({ name: f, browser_download_url: `http://127.0.0.1:${ASSET_PORT}/${id}/${f}` })) };
   };
   const list = ids.map((id) => {

@@ -9,7 +9,7 @@ import { describe, expect, test } from 'vitest';
 import {
   variantsAfter, grepTree, checksumOf, discordMessages, makeTestKey, writeReleaseList, buildSlates, assetHost, installWithExe,
   killAll, quickStop, VARIANTS, ASSET_PORT, exeName, prepareBase, defaultPartsDirs, buildVariants, instanceNames, parseBreakaway,
-  gapStats, packets, resetReader, packetsAround,
+  gapStats, packets, resetReader, packetsAround, layOutParts, bridgeAssets, configDiff,
 } from './install-kit.mjs';
 import { partAssetName } from '../../build/manifest.mjs';
 import { PART_PATHS } from '../../build/release-layout.js';
@@ -136,6 +136,72 @@ describe('writeReleaseList', () => {
     const baseBytes = readFileSync(join(serve, 'base', `streamloop-v${base.version}.json`));
     const baseSig = readFileSync(join(serve, 'base', `streamloop-v${base.version}.json.sig`), 'utf8');
     expect(verifies(key.publicB64, baseBytes, baseSig)).toBe(true);
+  });
+
+  test('lists the ZIP and both checksums beside a bridge\'s exe, and none beside the release after it', async () => {
+    // Arrange
+    const ids = ['next-minor', 'next-minor-1'];
+    const { serve, base, builds } = fixture(ids);
+    const slates = await slatesFor(ids, serve);
+    const v = VARIANTS['next-minor'].version;
+    mkdirSync(join(serve, 'next-minor'), { recursive: true });
+    for (const f of bridgeAssets(v)) writeFileSync(join(serve, 'next-minor', f), f);
+
+    // Act
+    writeReleaseList(join(serve, 'releases.json'), ids, makeTestKey(), { serve, base, builds, slates, bridges: ['next-minor'] });
+    const list = JSON.parse(readFileSync(join(serve, 'releases.json'), 'utf8'));
+
+    // Assert
+    const v1 = VARIANTS['next-minor-1'].version;
+    expect(list[0].assets.map((a) => a.name)).toEqual([exeName(v), `streamloop-v${v}.json`, `streamloop-v${v}.json.sig`,
+      `streamloop-v${v}.zip`, `streamloop-v${v}.sha256`, `${exeName(v)}.sha256`]);
+    expect(list[0].assets[3].browser_download_url).toBe(`http://127.0.0.1:${ASSET_PORT}/next-minor/streamloop-v${v}.zip`);
+    expect(list[1].assets.map((a) => a.name)).toEqual([exeName(v1), `streamloop-v${v1}.json`, `streamloop-v${v1}.json.sig`]);
+    expect(slateOf(manifestOf(serve, 'next-minor-1').manifest).sha256).not.toBe(slateOf(base).sha256);
+    expect(slateOf(manifestOf(serve, 'next-minor').manifest).sha256).toBe(slateOf(base).sha256);
+  });
+
+  test('refuses a bridge whose ZIP was not made, naming what it lacks', () => {
+    // Arrange
+    const { serve, base, builds } = fixture(['next-minor']);
+    const v = VARIANTS['next-minor'].version;
+    mkdirSync(join(serve, 'next-minor'), { recursive: true });
+    writeFileSync(join(serve, 'next-minor', `${exeName(v)}.sha256`), 'x');
+
+    // Act, assert
+    expect(() => writeReleaseList(join(serve, 'releases.json'), ['next-minor'], makeTestKey(), { serve, base, builds, bridges: ['next-minor'] }))
+      .toThrow(`the bridge next-minor lacks streamloop-v${v}.zip, streamloop-v${v}.sha256`);
+  });
+});
+
+describe('layOutParts', () => {
+  test('puts each part at its install path, taken from the first folder that holds its asset', () => {
+    // Arrange
+    const dir = mkdtempSync(join(tmpdir(), 'sl-kit-lay-'));
+    const [own, dist] = [join(dir, 'own'), join(dir, 'dist')];
+    mkdirSync(own);
+    mkdirSync(dist);
+    const parts = PART_PATHS.map((path, i) => ({ path, version: `1.${i}.0`, sha256: sha(`part ${path}`) }));
+    for (const p of parts) writeFileSync(join(dist, partAssetName(p.path, p.version, p.sha256)), `dist ${p.path}`);
+    const slate = parts.find((p) => p.path === 'supervisor/slate.mp4');
+    writeFileSync(join(own, partAssetName(slate.path, slate.version, slate.sha256)), 'own slate');
+
+    // Act
+    const dest = layOutParts({ parts, partsDirs: [own, dist], dest: join(dir, 'files') });
+
+    // Assert
+    for (const p of parts) expect(readFileSync(join(dest, ...p.path.split('/')), 'utf8')).toBe(p === slate ? 'own slate' : `dist ${p.path}`);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('stops on a part that no folder holds', () => {
+    // Arrange
+    const dir = mkdtempSync(join(tmpdir(), 'sl-kit-lay-'));
+    const parts = [{ path: 'ffmpeg/ffmpeg.exe', version: '8.0', sha256: sha('x') }];
+
+    // Act, assert
+    expect(() => layOutParts({ parts, partsDirs: [dir], dest: join(dir, 'files') })).toThrow(/no file for the part ffmpeg\/ffmpeg\.exe \(ffmpeg-8\.0\.exe\)/);
+    rmSync(dir, { recursive: true, force: true });
   });
 });
 
@@ -282,6 +348,33 @@ describe('packetsAround', () => {
       ...[12, 12.5, 13, 13.5, 14, 14.5, 15].map((s) => new Date(t0 + s * 1000).toISOString()),
     ]);
     expect(around.packets[0]).toEqual({ at: '2026-12-09T04:00:07.000Z', s: 0, dts: 7, seg: 0 });
+  });
+});
+
+describe('configDiff', () => {
+  test('names the keys a config lost, gained or changed, the supervisor object key by key, and no value', () => {
+    // Arrange
+    const before = { port: 7654, autoOpenAdmin: false, playlists: [{ id: 'PL1' }], supervisor: { encoder: 'h264_nvenc', streamKeyProtected: 'blob' } };
+    const after = { port: 7654, autoStartStream: true, playlists: [{ id: 'PL2' }], supervisor: { encoder: 'h264_nvenc', streamKeyProtected: 'other' } };
+
+    // Act
+    const d = configDiff(before, after);
+
+    // Assert
+    expect(d).toEqual({ dropped: ['autoOpenAdmin'], added: ['autoStartStream'], changed: ['playlists', 'supervisor.streamKeyProtected'] });
+    expect(JSON.stringify(d)).not.toContain('blob');
+  });
+
+  test('finds nothing between a config and the same settings written in another order', () => {
+    // Arrange
+    const a = { port: 7654, supervisor: { encoder: 'h264_nvenc', overlay: true } };
+    const b = { supervisor: { overlay: true, encoder: 'h264_nvenc' }, port: 7654 };
+
+    // Act
+    const d = configDiff(a, b);
+
+    // Assert
+    expect(d).toEqual({ dropped: [], added: [], changed: [] });
   });
 });
 
@@ -560,12 +653,12 @@ describe('variantsAfter', () => {
     expect(v.n1.version).toBe('3.1.1');
   });
 
-  test('numbers the builds that a released 3.1.x lands as the next minor version', () => {
+  test('numbers the bridge a released 3.2.x lands as the next minor version, and the part change after it with a slate of its own', () => {
     // Act
-    const v = variantsAfter('3.1.2');
+    const v = variantsAfter('3.2.2');
 
     // Assert
-    expect([v['next-minor'], v['next-minor-1']]).toEqual([{ version: '3.2.0' }, { version: '3.2.1' }]);
+    expect([v['next-minor'], v['next-minor-1']]).toEqual([{ version: '3.3.0' }, { version: '3.3.1', slate: true }]);
   });
 });
 
