@@ -123,7 +123,28 @@ impl Refusal {
 /// above one. Only reads. Each check runs on the path as written and on the folder Windows resolves it to, so a
 /// drive's top or a protected folder is refused however it is spelled.
 pub fn check_root(root: &Path, own_exe: &Path, protected: &[PathBuf]) -> Result<(), Refusal> {
-    let given = root;
+    check_place(root, protected)?;
+    let root = full_path(root);
+    match std::fs::symlink_metadata(&root) {
+        Ok(meta) if meta.is_dir() => {}
+        _ => return Err(Refusal::NotAnInstall),
+    }
+    let Ok(resolved) = root.canonicalize() else { return Err(Refusal::NotAnInstall) };
+    let l = Layout::new(&resolved);
+    if !(l.app_dir.is_dir() && l.config.is_file() && (l.exe.is_file() || l.exe_old.is_file())) {
+        return Err(Refusal::NotAnInstall);
+    }
+    let roots = [folded(&root), folded(&resolved)];
+    if forms(own_exe).iter().any(|form| roots.iter().any(|root| within(form, root))) {
+        return Err(Refusal::RunsInside);
+    }
+    Ok(())
+}
+
+/// The checks on where a folder is, which the install runs too: not a drive's top, not on the network or a share,
+/// not a link itself, and not one of `protected` nor a folder above one. A folder that does not exist yet is judged
+/// by the nearest folder above it that does, so a new folder on a mapped network drive is refused too. Only reads.
+pub fn check_place(given: &Path, protected: &[PathBuf]) -> Result<(), Refusal> {
     let root = full_path(given);
     if root.parent().is_none() {
         return Err(Refusal::Protected);
@@ -141,31 +162,38 @@ pub fn check_root(root: &Path, own_exe: &Path, protected: &[PathBuf]) -> Result<
             return Err(Refusal::NotLocal);
         }
     }
-    match std::fs::symlink_metadata(&root) {
-        Ok(meta) if meta.file_type().is_symlink() => return Err(Refusal::Link),
-        Ok(meta) if meta.is_dir() => {}
-        _ => return Err(Refusal::NotAnInstall),
+    if std::fs::symlink_metadata(&root).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(Refusal::Link);
     }
-    let Ok(resolved) = root.canonicalize() else { return Err(Refusal::NotAnInstall) };
-    if resolved.parent().is_none() {
-        return Err(Refusal::Protected);
+    let resolved = resolved_or_above(&root);
+    if let Some(resolved) = &resolved {
+        if resolved.parent().is_none() {
+            return Err(Refusal::Protected);
+        }
+        if !on_a_drive(resolved) {
+            return Err(Refusal::NotLocal);
+        }
     }
-    if !on_a_drive(&resolved) {
-        return Err(Refusal::NotLocal);
-    }
-    let roots = [folded(&root), folded(&resolved)];
+    let roots: Vec<String> = std::iter::once(folded(&root)).chain(resolved.as_deref().map(folded)).collect();
     let inside_root = |p: &Path| forms(p).iter().any(|form| roots.iter().any(|root| within(form, root)));
     if protected.iter().filter(|p| !p.as_os_str().is_empty()).any(|p| inside_root(p)) {
         return Err(Refusal::Protected);
     }
-    let l = Layout::new(&resolved);
-    if !(l.app_dir.is_dir() && l.config.is_file() && (l.exe.is_file() || l.exe_old.is_file())) {
-        return Err(Refusal::NotAnInstall);
-    }
-    if inside_root(own_exe) {
-        return Err(Refusal::RunsInside);
-    }
     Ok(())
+}
+
+/// `root` as Windows resolves it or, when it does not exist, the nearest folder above it resolved with the rest of
+/// the path added back; `None` when no folder of it exists.
+fn resolved_or_above(root: &Path) -> Option<PathBuf> {
+    let mut rest = Vec::new();
+    let mut at = root;
+    loop {
+        if let Ok(resolved) = at.canonicalize() {
+            return Some(rest.iter().rev().fold(resolved, |path, name| path.join(name)));
+        }
+        rest.push(at.file_name()?);
+        at = at.parent()?;
+    }
 }
 
 /// A UNC path, `\\server\share\...` in any of its spellings, this PC's own admin shares included.
@@ -385,7 +413,7 @@ fn turn_off_autostart(store: &dyn AutostartStore, exe: &Path, log: &Log) -> io::
 
 fn put_back_autostart(store: &dyn AutostartStore, before: Option<&AutostartBefore>, log: &Log) {
     let Some((run, approved)) = before else { return };
-    let put = store.set_run_value(run).and_then(|()| match approved {
+    let put = store.set_run_value(run.as_ref()).and_then(|()| match approved {
         Some(bytes) => store.write_approved(bytes),
         None => Ok(()),
     });
@@ -512,7 +540,7 @@ fn wait_for_exit(pid: u32, exe: &Path, limit: Duration) -> Result<(), String> {
 
 /// Whether a name at the top of an install is StreamLoop's own: its exe and the exe's update leftovers, its folders,
 /// and the files a 3.x ZIP shipped. Anything else there is the user's and stays.
-fn is_own(name: &str) -> bool {
+pub(crate) fn is_own(name: &str) -> bool {
     let name = name.to_lowercase();
     let own_exe = |ext: &str| matches!(ext, "old" | "bad" | "part") || ext.strip_prefix("old-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     matches!(name.as_str(), "streamloop.exe" | "app" | "data" | "ffmpeg" | "yt-dlp" | "supervisor" | "_update" | "_install" | "start.bat" | "readme.txt")
@@ -718,10 +746,10 @@ fn tell(line: &str) {
     let _ = writeln!(io::stderr(), "{line}");
 }
 
-/// `streamloop.exe uninstall`: the dialog (`dialog`, given the install's root), `--quiet` on the console, or the
-/// temp copy's `--finish`. The install is the folder of this exe. 0 once the copy runs, 1 when not, 64 for bad
-/// arguments.
-pub fn uninstall_main(args: Vec<String>, dialog: &dyn Fn(PathBuf)) -> i32 {
+/// `streamloop.exe uninstall`: the dialog (`dialog`, given the install's root, answers whether the copy runs),
+/// `--quiet` on the console, or the temp copy's `--finish`. The install is the folder of this exe. 0 once the copy
+/// runs, 1 when not (the dialog's Cancel included, as installers report a cancel), 64 for bad arguments.
+pub fn uninstall_main(args: Vec<String>, dialog: &dyn Fn(PathBuf) -> bool) -> i32 {
     // The copy outlives this process, so a caller reading this output to the end would otherwise wait for it.
     procs::keep_std_handles_from_children();
     let parsed = match parse_uninstall(&args) {
@@ -741,8 +769,7 @@ pub fn uninstall_main(args: Vec<String>, dialog: &dyn Fn(PathBuf)) -> i32 {
     match parsed {
         UninstallArgs::Quiet { remove_settings } => quiet(&root, !remove_settings),
         _ => {
-            dialog(root);
-            0
+            if dialog(root) { 0 } else { EXIT_FAILED }
         }
     }
 }

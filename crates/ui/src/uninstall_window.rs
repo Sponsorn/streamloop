@@ -4,7 +4,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use gpui::{
@@ -261,8 +264,37 @@ impl Render for UninstallView {
     }
 }
 
-/// The dialog, opened and run until it closes.
-pub fn run(opts: UninstallerOptions) {
+/// The uninstaller of `opts`, noting when an uninstall worked: the copy that removes the files then runs.
+struct Watched {
+    inner: Arc<dyn Uninstaller>,
+    ran: Arc<AtomicBool>,
+}
+
+impl Uninstaller for Watched {
+    fn check(&self, root: &Path) -> Result<(), String> {
+        self.inner.check(root)
+    }
+
+    fn uninstall(&self, root: &Path, keep_settings: bool) -> Result<(), String> {
+        let result = self.inner.uninstall(root, keep_settings);
+        if result.is_ok() {
+            self.ran.store(true, Ordering::SeqCst);
+        }
+        result
+    }
+}
+
+/// `opts` with its uninstaller watched, and the flag that turns true once the copy runs.
+fn watched(opts: &UninstallerOptions) -> (UninstallerOptions, Arc<AtomicBool>) {
+    let ran = Arc::new(AtomicBool::new(false));
+    let uninstaller = Arc::new(Watched { inner: opts.uninstaller.clone(), ran: ran.clone() });
+    (UninstallerOptions { root: opts.root.clone(), uninstaller }, ran)
+}
+
+/// The dialog, opened and run until it closes: whether the copy that removes the files runs, which is false after
+/// Cancel and after a failure.
+pub fn run(opts: UninstallerOptions) -> bool {
+    let (opts, ran) = watched(&opts);
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
@@ -271,6 +303,7 @@ pub fn run(opts: UninstallerOptions) {
             open(cx, &opts);
             cx.activate(true);
         });
+    ran.load(Ordering::SeqCst)
 }
 
 pub fn open(cx: &mut App, opts: &UninstallerOptions) -> gpui::AnyWindowHandle {
@@ -392,9 +425,15 @@ mod tests {
         cx: &mut TestAppContext,
         fake: &Arc<Fake>,
     ) -> (gpui::Entity<UninstallView>, AnyWindowHandle) {
+        open_with(cx, options(fake))
+    }
+
+    fn open_with(
+        cx: &mut TestAppContext,
+        opts: UninstallerOptions,
+    ) -> (gpui::Entity<UninstallView>, AnyWindowHandle) {
         cx.update(gpui_kit::init);
         cx.update(crate::theme::init);
-        let opts = options(fake);
         let (handle, view) = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
                 build_view(&opts, window, cx)
@@ -554,6 +593,26 @@ mod tests {
         assert!(shows(cx, window, &reason));
         assert_eq!(buttons(cx, window, &["remove-btn", "close-btn"]), [CLOSE]);
         assert!(fake.calls().is_empty());
+    }
+
+    #[gpui::test]
+    fn the_dialog_tells_that_the_copy_runs_only_after_remove_worked(cx: &mut TestAppContext) {
+        for (answer, button, copy_runs) in [
+            (Ok(()), "remove-btn", true),
+            (Err(DID_NOT_STOP.to_string()), "remove-btn", false),
+            (Ok(()), "cancel-btn", false),
+        ] {
+            // Arrange
+            let fake = Fake::new(Ok(()), answer.clone());
+            let (opts, ran) = watched(&options(&fake));
+            let (_, window) = open_with(cx, opts);
+
+            // Act
+            click(cx, window, button);
+
+            // Assert
+            assert_eq!(ran.load(Ordering::SeqCst), copy_runs, "{answer:?} after {button}");
+        }
     }
 
     #[gpui::test]

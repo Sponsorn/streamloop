@@ -2,6 +2,7 @@
 //! holding `"ROOT\streamloop.exe" ui --tray`. Task Manager's Startup tab records a disable under
 //! `...\Explorer\StartupApproved\Run`, which `GET /api/autostart` honours and a write clears.
 
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -19,7 +20,8 @@ const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\
 pub trait AutostartStore: Send + Sync {
     /// StreamLoop under the Run key; `None` when it is not there.
     fn run_value(&self) -> io::Result<Option<String>>;
-    fn set_run_value(&self, command: &str) -> io::Result<()>;
+    /// Writes the value from the UTF-16 of `command` as it is.
+    fn set_run_value(&self, command: &OsStr) -> io::Result<()>;
     /// A value that is not there counts as deleted.
     fn delete_run_value(&self) -> io::Result<()>;
     /// StreamLoop under StartupApproved\Run; `None` when it is not there.
@@ -30,9 +32,12 @@ pub trait AutostartStore: Send + Sync {
     fn write_approved(&self, bytes: &[u8]) -> io::Result<()>;
 }
 
-/// `"ROOT\streamloop.exe" ui --tray`.
-pub fn run_command(layout: &Layout) -> String {
-    format!("\"{}\" ui --tray", layout.exe.display())
+/// `"ROOT\streamloop.exe" ui --tray`, from the exe's path as Windows holds it, so no name is changed on the way.
+pub fn run_command(layout: &Layout) -> OsString {
+    let mut command = OsString::from("\"");
+    command.push(layout.exe.as_os_str());
+    command.push("\" ui --tray");
+    command
 }
 
 /// The exe path in a Run value: the quoted first token, or the first token when it is unquoted.
@@ -82,8 +87,8 @@ impl AutostartStore for Registry {
         reg::get_string(&self.run, VALUE)
     }
 
-    fn set_run_value(&self, command: &str) -> io::Result<()> {
-        reg::set_string(&self.run, VALUE, command)
+    fn set_run_value(&self, command: &OsStr) -> io::Result<()> {
+        reg::set_os_string(&self.run, VALUE, command)
     }
 
     fn delete_run_value(&self) -> io::Result<()> {
@@ -122,9 +127,9 @@ impl FakeAutostart {
         FakeAutostart::default()
     }
 
-    pub fn with_run(command: &str) -> FakeAutostart {
+    pub fn with_run(command: impl AsRef<OsStr>) -> FakeAutostart {
         let fake = FakeAutostart::new();
-        fake.state().run = Some(command.to_string());
+        fake.state().run = Some(command.as_ref().to_string_lossy().into_owned());
         fake
     }
 
@@ -153,12 +158,12 @@ impl AutostartStore for FakeAutostart {
         Ok(self.state().run.clone())
     }
 
-    fn set_run_value(&self, command: &str) -> io::Result<()> {
+    fn set_run_value(&self, command: &OsStr) -> io::Result<()> {
         let mut state = self.state();
         if state.fail_set {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the registry refused the write"));
         }
-        state.run = Some(command.to_string());
+        state.run = Some(command.to_string_lossy().into_owned());
         Ok(())
     }
 
@@ -183,5 +188,35 @@ impl AutostartStore for FakeAutostart {
     fn write_approved(&self, bytes: &[u8]) -> io::Result<()> {
         self.state().approved = Some(bytes.to_vec());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::Path;
+
+    use super::*;
+    use crate::testing::TestTargets;
+
+    #[test]
+    fn the_run_value_keeps_a_folder_name_with_an_unpaired_surrogate_as_windows_holds_it() {
+        // Arrange: a name Windows allows but Unicode does not, in a run key below the test key
+        let name = OsString::from_wide(&[u16::from(b'S'), 0xD800, u16::from(b'L')]);
+        let layout = Layout::new(&Path::new(r"C:\Users\Åsa Öberg").join(&name));
+        let mut expected = OsString::from("\"");
+        expected.push(layout.exe.as_os_str());
+        expected.push("\" ui --tray");
+        let sandbox = TestTargets::new();
+        let key = sandbox.subkey("Autostart");
+        let store = Registry::real(Some(&key));
+
+        // Act
+        let command = run_command(&layout);
+        store.set_run_value(&command).unwrap();
+
+        // Assert
+        assert_eq!(command, expected);
+        assert_eq!(reg::get_os_string(&format!(r"{key}\Run"), VALUE).unwrap(), Some(expected));
     }
 }

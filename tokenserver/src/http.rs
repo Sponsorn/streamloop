@@ -424,7 +424,9 @@ mod tests {
     fn ping_names_the_token_servers_own_version() {
         let (_, b) = handle("GET", "/ping", None, b"", &Fake { fail: false }, 1.0);
         let v: Value = serde_json::from_str(&b).unwrap();
-        assert_eq!(v["implementation"], "streamloop-pot 1.0.0");
+        let own = env!("CARGO_PKG_VERSION");
+        assert_eq!(v["implementation"], format!("streamloop-pot {own}"));
+        assert!(own.split('.').count() == 3 && own.split('.').all(|n| n.parse::<u32>().is_ok()), "tokenserver/Cargo.toml's own X.Y.Z: {own}");
     }
 
     #[test]

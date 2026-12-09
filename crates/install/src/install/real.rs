@@ -12,7 +12,7 @@ use streamloop_common::instance::{self, NamedMutex};
 use streamloop_common::paths::{same_path, Layout};
 use streamloop_common::procs;
 
-use super::{full_path, InstallEnv};
+use super::{full_path, InstallEnv, InstallError};
 use crate::autostart::{AutostartStore, Registry};
 use crate::quit::{self, QuitError};
 use crate::registration::Targets;
@@ -34,6 +34,15 @@ pub struct RealEnv {
 impl RealEnv {
     pub fn new() -> io::Result<RealEnv> {
         Ok(RealEnv { targets: Targets::from_env()?, autostart: Registry::from_env() })
+    }
+
+    /// `new` for an install: only the Start menu's folder can be missing there, which fails the install as
+    /// `NoStartMenu`, with the full reason in the install's log.
+    pub fn for_install() -> Result<RealEnv, InstallError> {
+        RealEnv::new().map_err(|e| {
+            super::log_before_install(&format!("The Start menu folder could not be found ({e})."));
+            InstallError::NoStartMenu
+        })
     }
 }
 
@@ -123,10 +132,8 @@ pub(super) fn quit_install(root: &Path, stop_wait: Duration, app_wait: Duration)
         if port_held_elsewhere(root, port) {
             quit::signal_quit(root);
         } else {
-            match quit::quit_within(root, port, stop_wait) {
-                Ok(()) => {}
-                Err(QuitError::Refused(why)) if taken => return Err(QuitError::Slow(why)),
-                Err(e) => return Err(e),
+            if let Err(e) = quit::quit_within(root, port, stop_wait) {
+                return Err(failed_quit(e, taken));
             }
         }
         taken = true;
@@ -143,6 +150,12 @@ pub(super) fn quit_install(root: &Path, stop_wait: Duration, app_wait: Duration)
         std::thread::sleep(APP_CHECK_EVERY);
     }
     Ok(())
+}
+
+/// A quit that fails once an earlier one in the same wait was taken: the install did not stop in time, whatever the
+/// later refusal says, such as the 409 of the control process its keeper started again.
+pub(super) fn failed_quit(e: QuitError, taken: bool) -> QuitError {
+    if taken { quit::did_not_stop() } else { e }
 }
 
 /// Free space for this user on the drive of `dir`, read at the nearest folder above it that exists.

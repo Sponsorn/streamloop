@@ -237,7 +237,7 @@ fn the_registry_sets_reads_disables_and_clears_the_run_value_under_a_test_key() 
     let twice = (registry.delete_run_value().is_ok(), registry.clear_approved().is_ok());
     // Assert
     assert_eq!(missing, (None, None));
-    assert_eq!(set.as_deref(), Some(command.as_str()));
+    assert_eq!(set.as_deref(), command.to_str());
     assert!(disabled(off.as_deref()));
     assert_eq!(gone, (None, None));
     assert_eq!(twice, (true, true));

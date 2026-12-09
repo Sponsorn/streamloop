@@ -20,6 +20,7 @@ use crate::autostart::{run_command, AutostartStore};
 use crate::quit::QuitError;
 use crate::registration::{self, Targets};
 use crate::source::{self, ReleaseSource, SourceError, TEST_RELEASE_KEY_VAR};
+use crate::uninstall::{self, Refusal};
 
 mod real;
 
@@ -65,6 +66,12 @@ pub struct Installed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallError {
     FolderNotEmpty,
+    /// The folder is on the network or a share, a mapped drive included.
+    NetworkFolder,
+    /// A drive's top, one of the user's own folders (the profile, Desktop, Documents, ...) or a folder above one.
+    UsersOwnFolder,
+    /// The folder is itself a link to another folder.
+    LinkedFolder,
     /// Found before anything was written: less free space than the files plus `VIDEO_ROOM`.
     NoSpace { drive: String, needed_mb: u64 },
     DownloadStopped,
@@ -74,6 +81,14 @@ pub enum InstallError {
     DiskFull { drive: String },
     /// The StreamLoop in the folder runs and did not stop; the text is a plain reason that says what to do.
     NotStopped(String),
+    /// The entry in Settings, Apps could not be written.
+    NotInApps,
+    /// The Start menu shortcut could not be written.
+    NoStartMenuLink,
+    /// The Run value that starts StreamLoop with Windows could not be written.
+    NoAutostart,
+    /// Windows did not give the Start menu's folder, so the install could not begin.
+    NoStartMenu,
 }
 
 const NOT_INSTALLED: &str = "StreamLoop could not be installed: ";
@@ -82,6 +97,11 @@ impl InstallError {
     pub fn user_text(&self) -> String {
         match self {
             InstallError::FolderNotEmpty => "That folder already has files in it. Pick an empty folder or a new one.".into(),
+            InstallError::NetworkFolder => "That folder is on the network. Pick a folder on this PC.".into(),
+            InstallError::UsersOwnFolder => {
+                "StreamLoop needs a folder of its own, not a whole drive or one of your own folders such as Documents. Pick a new folder inside it.".into()
+            }
+            InstallError::LinkedFolder => "That folder is a link to another folder. Pick a new folder instead.".into(),
             InstallError::NoSpace { drive, needed_mb } => {
                 format!("There is not enough free space on {drive}. StreamLoop needs about {needed_mb} MB, plus room for the videos it keeps ready.")
             }
@@ -90,7 +110,19 @@ impl InstallError {
             InstallError::CannotWrite => format!("{NOT_INSTALLED}the folder can't be written to."),
             InstallError::DiskFull { drive } => format!("{NOT_INSTALLED}there is not enough free space on {drive}."),
             InstallError::NotStopped(reason) => format!("{NOT_INSTALLED}the StreamLoop already in that folder did not stop. {reason}"),
+            InstallError::NotInApps => format!("{NOT_INSTALLED}it could not be added to Settings, Apps. Try again."),
+            InstallError::NoStartMenuLink => format!("{NOT_INSTALLED}its Start menu shortcut could not be made. Try again."),
+            InstallError::NoAutostart => format!("{NOT_INSTALLED}it could not be set to start with Windows. Try again."),
+            InstallError::NoStartMenu => format!("{NOT_INSTALLED}the Start menu folder could not be found."),
         }
+    }
+
+    /// Whether the person fixes this by picking another folder, so the install window shows it beside the folder.
+    pub fn is_about_the_folder(&self) -> bool {
+        matches!(
+            self,
+            InstallError::FolderNotEmpty | InstallError::NetworkFolder | InstallError::UsersOwnFolder | InstallError::LinkedFolder | InstallError::NoSpace { .. }
+        )
     }
 }
 
@@ -101,6 +133,10 @@ pub trait InstallEnv {
     fn targets(&self) -> Targets;
     /// Where the autostart Run value and Task Manager's flag for it live.
     fn autostart(&self) -> &dyn AutostartStore;
+    /// The user's own folders, which no install goes into or above: those the uninstall never removes.
+    fn protected(&self) -> Vec<PathBuf> {
+        uninstall::protected_folders()
+    }
     /// Whether the install at `root` runs: its port answers, or its keeper holds its mutex.
     fn running(&self, root: &Path) -> bool;
     /// Quits the install at `root` as the app's Quit does.
@@ -187,10 +223,14 @@ enum Folder {
     Missing,
     /// Empty, or holding only the `_install\` a cut-off run left.
     Empty,
-    /// It holds `streamloop.exe` and `app\`.
+    /// It holds `app\` and `streamloop.exe`, or only `streamloop.exe.old` when an update was cut off between the
+    /// exe's two renames.
     Install,
     /// It holds only what an uninstall that kept the settings leaves.
     Settings,
+    /// Everything at its top is StreamLoop's own, with no link anywhere: what a removal leaves when Windows still
+    /// held some of its files. It is installed over as an install is.
+    Leftovers,
     Taken,
 }
 
@@ -205,10 +245,35 @@ fn folder_kind(layout: &Layout) -> io::Result<Folder> {
     if std::fs::read_dir(&layout.root)?.flatten().all(|entry| entry.file_name() == leftover) {
         return Ok(Folder::Empty);
     }
-    if layout.exe.is_file() && layout.app_dir.is_dir() {
+    if layout.app_dir.is_dir() && (layout.exe.is_file() || layout.exe_old.is_file()) {
         return Ok(Folder::Install);
     }
-    Ok(if holds_only_settings(layout)? { Folder::Settings } else { Folder::Taken })
+    if holds_only_settings(layout)? {
+        return Ok(Folder::Settings);
+    }
+    Ok(if holds_only_own(layout)? { Folder::Leftovers } else { Folder::Taken })
+}
+
+/// Whether every entry at the top of the root is one of StreamLoop's own (`uninstall::is_own`), with no link at the
+/// top or anywhere below it.
+fn holds_only_own(layout: &Layout) -> io::Result<bool> {
+    fn no_link(dir: &Path) -> io::Result<bool> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() || (meta.is_dir() && !no_link(&path)?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    for entry in std::fs::read_dir(&layout.root)? {
+        let entry = entry?;
+        if !entry.file_name().to_str().is_some_and(uninstall::is_own) {
+            return Ok(false);
+        }
+    }
+    no_link(&layout.root)
 }
 
 /// Whether every file under the root, apart from a cut-off run's `_install\`, is `app\config.json` or
@@ -237,16 +302,42 @@ fn holds_only_settings(layout: &Layout) -> io::Result<bool> {
     only_kept(&layout.root, &[&layout.config, &layout.twitch_auth], &layout.install_tmp)
 }
 
-/// What an install does with `dir`, before anything is written: `Ok(true)` for a StreamLoop install, or the
-/// settings an uninstall kept, which stay; `Ok(false)` for a new or empty folder; `FolderNotEmpty` for a folder of
-/// other files.
+/// What an install does with `dir`, before anything is written: `Ok(true)` for a StreamLoop install, what one left,
+/// or the settings an uninstall kept, which stay; `Ok(false)` for a new or empty folder; `FolderNotEmpty` for a
+/// folder of other files; and the place's own error for a folder the uninstall would refuse to remove (see
+/// `uninstall::check_place`).
 pub fn check_folder(dir: &Path) -> Result<bool, InstallError> {
+    check_folder_with(dir, &uninstall::protected_folders())
+}
+
+/// `check_folder` with `protected` as the user's own folders.
+pub fn check_folder_with(dir: &Path, protected: &[PathBuf]) -> Result<bool, InstallError> {
+    uninstall::check_place(dir, protected).map_err(place_error)?;
     match folder_kind(&Layout::new(&full_path(dir))) {
         Ok(Folder::Taken) => Err(InstallError::FolderNotEmpty),
-        Ok(Folder::Install | Folder::Settings) => Ok(true),
+        Ok(Folder::Install | Folder::Settings | Folder::Leftovers) => Ok(true),
         Ok(Folder::Missing | Folder::Empty) => Ok(false),
         Err(_) => Err(InstallError::CannotWrite),
     }
+}
+
+fn place_error(refusal: Refusal) -> InstallError {
+    match refusal {
+        Refusal::NotLocal => InstallError::NetworkFolder,
+        Refusal::Link => InstallError::LinkedFolder,
+        // `check_place` refuses nothing else; a drive's top and the user's own folders are `Protected`.
+        Refusal::Protected | Refusal::NotAnInstall | Refusal::RunsInside => InstallError::UsersOwnFolder,
+    }
+}
+
+/// The log's line for a folder `check_place` refused.
+fn place_log_line(refusal: &Refusal, root: &Path) -> String {
+    let why = match refusal {
+        Refusal::NotLocal => "is on the network or a share, not on a drive of this PC",
+        Refusal::Link => "is a link to another folder",
+        _ => "is a drive's top, a folder of the user's own or a folder above one",
+    };
+    format!("{} {why}, so nothing is installed there.", root.display())
 }
 
 fn disk_full(e: &io::Error) -> bool {
@@ -285,7 +376,7 @@ struct AutostartBefore {
 
 fn restore_autostart(store: &dyn AutostartStore, before: &AutostartBefore) -> io::Result<()> {
     match &before.run {
-        Some(command) => store.set_run_value(command)?,
+        Some(command) => store.set_run_value(command.as_ref())?,
         None => store.delete_run_value()?,
     }
     match &before.approved {
@@ -326,6 +417,9 @@ struct Run<'a> {
 impl Run<'_> {
     /// `Ok(started)` once installed.
     fn go(&mut self, progress: &mut dyn FnMut(Step)) -> Result<bool, InstallError> {
+        if let Err(refusal) = uninstall::check_place(&self.root, &self.env.protected()) {
+            return Err(self.fail(place_error(refusal.clone()), &place_log_line(&refusal, &self.root)));
+        }
         let folder = folder_kind(&self.layout).map_err(|e| self.fail(InstallError::CannotWrite, &format!("The folder cannot be used ({e}).")))?;
         if folder == Folder::Taken {
             return Err(self.fail(InstallError::FolderNotEmpty, "The folder holds files and no StreamLoop install."));
@@ -334,11 +428,14 @@ impl Run<'_> {
             Folder::Missing => "new",
             Folder::Empty => "empty",
             Folder::Settings => "what an uninstall left: the settings of an earlier install, which are kept",
+            Folder::Leftovers => "only what StreamLoop left there, whose settings are kept",
             _ => "a StreamLoop install, which keeps its settings",
         }));
         let (bytes, manifest) = self.fetch_manifest()?;
         self.check_space(&manifest)?;
-        let placed = self.place(&bytes, &manifest, folder == Folder::Install, progress);
+        // What StreamLoop left there may still run, and may hold an update part way, as an install may.
+        let over_install = matches!(folder, Folder::Install | Folder::Leftovers);
+        let placed = self.place(&bytes, &manifest, over_install, progress);
         if let Err(e) = placed {
             self.put_back();
             if self.quit {
@@ -346,7 +443,7 @@ impl Run<'_> {
             }
             return Err(e);
         }
-        self.clean_up(folder == Folder::Install);
+        self.clean_up(over_install);
         Ok(self.start("StreamLoop"))
     }
 
@@ -574,7 +671,9 @@ impl Run<'_> {
         let targets = self.env.targets();
         self.undo.registered_over = Some(registration::registered_root(&targets));
         let size = registration::install_size_kb(&self.root);
-        registration::register(&targets, &self.root, &self.req.version, size).map_err(|e| self.write_error(&e, "The install could not be added to Settings, Apps and the Start menu"))?;
+        registration::register_link(&targets, &self.root).map_err(|e| self.fail(InstallError::NoStartMenuLink, &format!("The Start menu shortcut could not be made ({e}).")))?;
+        registration::register_entry(&targets, &self.root, &self.req.version, size)
+            .map_err(|e| self.fail(InstallError::NotInApps, &format!("The install could not be added to Settings, Apps ({e}).")))?;
         self.log.line("The install is in Settings, Apps and the Start menu.");
         Ok(())
     }
@@ -583,9 +682,9 @@ impl Run<'_> {
     fn turn_on_autostart(&mut self) -> Result<(), InstallError> {
         let store = self.env.autostart();
         let before = store.run_value().and_then(|run| Ok(AutostartBefore { run, approved: store.approved()? }));
-        self.undo.autostart = Some(before.map_err(|e| self.write_error(&e, "Start with Windows could not be read"))?);
+        self.undo.autostart = Some(before.map_err(|e| self.fail(InstallError::NoAutostart, &format!("Start with Windows could not be read ({e}).")))?);
         let set = store.set_run_value(&run_command(&self.layout)).and_then(|()| store.clear_approved());
-        set.map_err(|e| self.write_error(&e, "Start with Windows could not be turned on"))?;
+        set.map_err(|e| self.fail(InstallError::NoAutostart, &format!("Start with Windows could not be turned on ({e}).")))?;
         self.log.line("StreamLoop starts when the user signs in to Windows.");
         Ok(())
     }

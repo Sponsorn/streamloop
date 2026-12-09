@@ -28,6 +28,11 @@ impl TestTargets {
     pub fn start_menu_dir(&self) -> &Path {
         &self.dir
     }
+
+    /// `name` below the test key, which goes with it on drop; for a test's own values, such as autostart's.
+    pub fn subkey(&self, name: &str) -> String {
+        format!(r"{}\{name}", self.key_root)
+    }
 }
 
 /// `EstimatedSize` of the entry under `t`, in KB.

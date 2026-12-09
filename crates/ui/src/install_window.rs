@@ -235,8 +235,8 @@ impl Model {
         self.phase = match result {
             Ok(installed) if installed.started => Phase::Closed,
             Ok(_) => Phase::NotStarted,
-            // Found before anything was written: the person fixes the folder and presses Install again.
-            Err(e @ (InstallError::FolderNotEmpty | InstallError::NoSpace { .. })) => {
+            // Found before anything was written: the person picks another folder and presses Install again.
+            Err(e) if e.is_about_the_folder() => {
                 self.folder_note = Some(e.user_text());
                 Phase::Choosing
             }
@@ -582,10 +582,7 @@ pub struct RealInstaller;
 
 impl Installer for RealInstaller {
     fn install(&self, req: InstallRequest, mut progress: Box<dyn FnMut(Step) + Send>) -> Result<Installed, InstallError> {
-        let env = streamloop_install::install::RealEnv::new().map_err(|e| {
-            streamloop_install::install::log_before_install(&format!("The Start menu folder could not be found ({e})."));
-            InstallError::CannotWrite
-        })?;
+        let env = streamloop_install::install::RealEnv::for_install()?;
         let source = streamloop_install::source::from_env();
         streamloop_install::install::install(&req, source.as_ref(), &env, &mut |step| progress(step))
     }
@@ -871,6 +868,10 @@ mod tests {
             InstallError::CannotWrite,
             InstallError::DiskFull { drive: "D:".into() },
             InstallError::NotStopped("Quit it from its tray icon.".into()),
+            InstallError::NotInApps,
+            InstallError::NoStartMenuLink,
+            InstallError::NoAutostart,
+            InstallError::NoStartMenu,
         ] {
             // Arrange
             let fake = Fake::new(vec![Err(error.clone())]);
@@ -932,6 +933,23 @@ mod tests {
         assert_eq!(phase(cx, &view), Phase::Choosing);
         assert!(shows(cx, window, "That folder already has files in it. Pick an empty folder or a new one."));
         assert!(fake.requests.lock().unwrap().is_empty(), "the install never started");
+    }
+
+    #[gpui::test]
+    fn a_folder_the_install_refuses_by_where_it_is_shows_next_to_the_folder(cx: &mut TestAppContext) {
+        for error in [InstallError::NetworkFolder, InstallError::UsersOwnFolder, InstallError::LinkedFolder] {
+            // Arrange
+            let fake = Fake::new(vec![Err(error.clone())]);
+            let (view, window) = open_window(cx, &options(&fake, None));
+
+            // Act
+            click(cx, window, "install-btn");
+
+            // Assert
+            assert_eq!(phase(cx, &view), Phase::Choosing, "{error:?}");
+            assert!(shows(cx, window, &error.user_text()));
+            assert_eq!(buttons(cx, window, &["install-btn"]), [INSTALL], "Install can be pressed again");
+        }
     }
 
     #[gpui::test]

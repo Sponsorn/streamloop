@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use streamloop_common::version::VERSION;
 
-use crate::install::{install, log_before_install, Installed, InstallRequest, Progress, RealEnv, Step, MB};
+use crate::install::{install, Installed, InstallRequest, Progress, RealEnv, Step, MB};
 use crate::registration;
 use crate::source;
 
@@ -90,11 +90,10 @@ pub fn install_main(args: Vec<String>) -> i32 {
     if let Some(warning) = registration::half_set_warning(var("STREAMLOOP_TEST_UNINSTALL_KEY").as_deref(), var("STREAMLOOP_TEST_START_MENU_DIR").as_deref()) {
         tell(warning);
     }
-    let env = match RealEnv::new() {
+    let env = match RealEnv::for_install() {
         Ok(env) => env,
         Err(e) => {
-            log_before_install(&format!("The Start menu folder could not be found ({e})."));
-            tell("StreamLoop could not be installed: the Start menu folder could not be found.");
+            tell(&e.user_text());
             return EXIT_FAILED;
         }
     };

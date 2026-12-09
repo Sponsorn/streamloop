@@ -139,8 +139,18 @@ pub fn install_size_kb(root: &Path) -> u64 {
 /// Writes the link and then the entry, so a failure leaves no entry and the next start tries again; a link already
 /// written stays and is overwritten then.
 pub fn register(t: &Targets, root: &Path, version: &str, size_kb: u64) -> io::Result<()> {
+    register_link(t, root)?;
+    register_entry(t, root, version, size_kb)
+}
+
+/// The first half of `register`: `StreamLoop.lnk` in the Start menu folder, which is made when missing.
+pub fn register_link(t: &Targets, root: &Path) -> io::Result<()> {
     std::fs::create_dir_all(&t.start_menu_dir)?;
-    write_link(&t.start_menu_dir.join(LINK), &exe_of(root), root)?;
+    write_link(&t.start_menu_dir.join(LINK), &exe_of(root), root)
+}
+
+/// The second half of `register`: every value of the entry in Settings, Apps.
+pub fn register_entry(t: &Targets, root: &Path, version: &str, size_kb: u64) -> io::Result<()> {
     write_values(t, root, version, size_kb)
 }
 

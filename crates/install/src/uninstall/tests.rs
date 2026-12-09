@@ -263,7 +263,7 @@ fn uninstall_leaves_another_installs_run_value_alone() {
 
     // Assert
     assert_eq!(result, Ok(()));
-    assert_eq!(f.run_value(), Some(other_run));
+    assert_eq!(f.run_value(), other_run.into_string().ok());
     assert_eq!(f.env.autostart.approved().unwrap(), Some(vec![3, 0, 0, 0]));
     assert_eq!(f.registered().map(|(root, _)| root), Some(other));
     assert!(f.link().exists(), "the other install's Start menu link stays");
@@ -286,7 +286,7 @@ fn a_quit_that_is_refused_or_too_slow_fails_the_uninstall_and_changes_nothing() 
         assert_eq!(result, Err(format!("StreamLoop could not be removed: it did not stop. {reason}")));
         assert_eq!(f.registered().map(|(root, _)| root), Some(f.root.clone()), "still in Settings, Apps");
         assert!(f.link().exists());
-        assert_eq!(f.run_value(), Some(run_command(&Layout::new(&f.root))));
+        assert_eq!(f.run_value(), run_command(&Layout::new(&f.root)).into_string().ok());
         assert!(f.env.started.lock().unwrap().is_empty());
         assert_eq!(files_under(&f.temp), ["streamloop-uninstall.log"], "no copy is left in the temp folder");
         assert_eq!(files_under(&f.root), before);
@@ -342,7 +342,7 @@ fn a_copy_that_does_not_start_puts_the_registration_and_run_value_back() {
     assert_eq!(result, Err("StreamLoop could not be removed: it could not start removing its files. Try again from Settings, Apps.".to_string()));
     assert_eq!(f.registered().map(|(root, _)| root), Some(f.root.clone()));
     assert!(f.link().exists());
-    assert_eq!(f.run_value(), Some(run_command(&Layout::new(&f.root))));
+    assert_eq!(f.run_value(), run_command(&Layout::new(&f.root)).into_string().ok());
     assert!(!f.copy().exists());
 }
 
@@ -887,11 +887,21 @@ fn a_run_value_removed_when_its_flag_could_not_be_is_put_back() {
 
     // Assert
     assert_eq!(result, Err("StreamLoop could not be removed: its start with Windows could not be turned off. Try again.".to_string()));
-    assert_eq!(f.run_value(), Some(run_command(&Layout::new(&f.root))));
+    assert_eq!(f.run_value(), run_command(&Layout::new(&f.root)).into_string().ok());
     assert_eq!(f.env.autostart.approved().unwrap(), Some(vec![3, 0, 0, 0]));
     assert!(f.registered().is_some());
     assert!(f.env.started.lock().unwrap().is_empty());
     assert!(!f.copy().exists());
+}
+
+#[test]
+fn the_dialog_exits_0_once_the_copy_runs_and_1_after_cancel_or_a_failure() {
+    // Act
+    let ran = uninstall_main(Vec::new(), &|_| true);
+    let did_not = uninstall_main(Vec::new(), &|_| false);
+
+    // Assert
+    assert_eq!((ran, did_not), (0, 1));
 }
 
 #[test]

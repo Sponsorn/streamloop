@@ -13,7 +13,7 @@ use streamloop_common::manifest::{ExeEntry, RELEASE_PUBLIC_KEY};
 use streamloop_common::paths::same_path;
 use streamloop_common::procs;
 
-use super::real::{app_holds_lock, quit_install, status_answers};
+use super::real::{app_holds_lock, failed_quit, quit_install, status_answers};
 use crate::autostart::FakeAutostart;
 use crate::quit;
 use crate::test_server::{Reply, Server};
@@ -127,6 +127,10 @@ struct FakeEnv {
     app_stays: Mutex<bool>,
     start_fails: Mutex<bool>,
     calls: Mutex<Vec<(&'static str, PathBuf)>>,
+    /// The folders of the user's own that stand in for the real ones; none unless a test names some.
+    protected: Mutex<Vec<PathBuf>>,
+    /// Targets in place of `targets` for a test that makes a registration step fail; still below the test key.
+    targets_instead: Mutex<Option<Targets>>,
 }
 
 impl FakeEnv {
@@ -141,6 +145,8 @@ impl FakeEnv {
             app_stays: Mutex::new(false),
             start_fails: Mutex::new(false),
             calls: Mutex::new(Vec::new()),
+            protected: Mutex::new(Vec::new()),
+            targets_instead: Mutex::new(None),
         }
     }
 
@@ -163,11 +169,15 @@ impl InstallEnv for FakeEnv {
     }
 
     fn targets(&self) -> Targets {
-        self.targets.targets.clone()
+        self.targets_instead.lock().unwrap().clone().unwrap_or_else(|| self.targets.targets.clone())
     }
 
     fn autostart(&self) -> &dyn AutostartStore {
         &self.autostart
+    }
+
+    fn protected(&self) -> Vec<PathBuf> {
+        self.protected.lock().unwrap().clone()
     }
 
     fn running(&self, root: &Path) -> bool {
@@ -329,7 +339,7 @@ fn install_puts_the_exe_and_every_part_in_place_registers_and_starts() {
     assert!(files_under(&f.dir).iter().all(|name| !name.contains(".old")), "{:?}", files_under(&f.dir));
     assert_eq!(f.registered(), Some((installed.root.clone(), VERSION.to_string())));
     assert!(f.env.targets.start_menu_dir().join("StreamLoop.lnk").is_file());
-    assert_eq!(f.run_value(), Some(run_command(&l)));
+    assert_eq!(f.run_value(), run_command(&l).into_string().ok());
     assert_eq!(f.env.calls(), ["start"], "a new folder has nothing running to quit");
     assert!(f.env.roots().iter().all(|r| same_path(r, &f.dir)));
     let total = f.parts_bytes();
@@ -683,8 +693,8 @@ fn an_over_install_whose_step_fails_puts_every_old_file_back_and_starts_it_again
     let error = f.install().unwrap_err();
 
     // Assert
-    assert_eq!(error, InstallError::CannotWrite);
-    assert_eq!(error.user_text(), "StreamLoop could not be installed: the folder can't be written to.");
+    assert_eq!(error, InstallError::NoAutostart);
+    assert_eq!(error.user_text(), "StreamLoop could not be installed: it could not be set to start with Windows. Try again.");
     assert_eq!(files_under(&f.dir), before, "nothing new is left and nothing old is missing");
     assert_eq!(read(&l.exe), b"old exe");
     assert_eq!(read(&l.ffmpeg), b"old ffmpeg");
@@ -730,7 +740,7 @@ fn a_half_written_autostart_is_put_back_as_it_was() {
     // Arrange: another install's entry, disabled in Task Manager; the Run value is written, then clearing the flag fails
     let f = Fixture::new();
     let other = r#""D:\StreamLoop\streamloop.exe" ui --tray"#;
-    f.env.autostart.set_run_value(other).unwrap();
+    f.env.autostart.set_run_value(other.as_ref()).unwrap();
     f.env.autostart.set_approved(&[3, 0, 0, 0]);
     f.env.autostart.fail_clears();
 
@@ -738,7 +748,7 @@ fn a_half_written_autostart_is_put_back_as_it_was() {
     let error = f.install().unwrap_err();
 
     // Assert
-    assert_eq!(error, InstallError::CannotWrite);
+    assert_eq!(error, InstallError::NoAutostart);
     assert_eq!(f.run_value().as_deref(), Some(other), "the other install's entry is back");
     assert_eq!(f.env.autostart.approved().unwrap(), Some(vec![3, 0, 0, 0]), "and still disabled");
     assert!(!f.tmp.path().join("Åsa Öberg").exists());
@@ -1127,6 +1137,21 @@ fn check_folder_tells_a_new_folder_an_install_and_a_folder_with_other_files() {
     assert_eq!(results, (Ok(false), Ok(true), Err(InstallError::FolderNotEmpty)));
 }
 
+/// A junction at `link` to `target`, as `mklink /J` makes one.
+fn junction(link: &Path, target: &Path) {
+    let status = procs::command(std::env::var_os("ComSpec").unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into()))
+        .arg("/d")
+        .arg("/c")
+        .arg("mklink")
+        .arg("/J")
+        .arg(link)
+        .arg(target)
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 /// What an uninstall that kept the settings leaves: the settings, the sign-in and an empty logs folder.
 fn kept_settings(dir: &Path) {
     let l = Layout::new(dir);
@@ -1145,20 +1170,10 @@ fn check_folder_reuses_a_folder_holding_only_kept_settings_and_refuses_one_with_
     write(&Layout::new(&only_auth).twitch_auth, b"{}");
     let more = temp.path().join("more");
     kept_settings(&more);
-    write(&more.join("data").join("notes.txt"), b"mine");
+    write(&more.join("notes.txt"), b"mine");
     let linked = temp.path().join("linked");
     kept_settings(&linked);
-    let status = procs::command(std::env::var_os("ComSpec").unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into()))
-        .arg("/d")
-        .arg("/c")
-        .arg("mklink")
-        .arg("/J")
-        .arg(linked.join("data").join("elsewhere"))
-        .arg(temp.path())
-        .stdout(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success());
+    junction(&linked.join("data").join("elsewhere"), temp.path());
 
     // Act
     let results = (check_folder(&kept), check_folder(&only_auth), check_folder(&more), check_folder(&linked));
@@ -1183,4 +1198,260 @@ fn install_into_a_folder_holding_only_kept_settings_keeps_both_files() {
     assert_eq!(read(&l.twitch_auth), br#"{"channel":{"login":"kept"}}"#);
     assert_eq!(read(&l.exe), NEW_EXE);
     assert!(f.log().contains("settings of an earlier install"), "{}", f.log());
+}
+
+/// What a kept-settings removal leaves when its copy could not delete files Windows still held: the settings, and
+/// StreamLoop's own folders and exe leftovers with the held files in them.
+fn removal_leftovers(dir: &Path) {
+    kept_settings(dir);
+    let l = Layout::new(dir);
+    write(&l.ffmpeg, b"a held ffmpeg");
+    write(&dir.join("yt-dlp").join("yt-dlp-2026.12.01.exe"), b"a held yt-dlp copy");
+    write(&Layout::aside_of(&l.exe, 1), b"a held exe");
+}
+
+#[test]
+fn check_folder_reuses_a_folder_holding_only_streamloops_own_leftovers() {
+    // Arrange
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("left");
+    removal_leftovers(&dir);
+
+    // Act
+    let result = check_folder_with(&dir, &[]);
+
+    // Assert
+    assert_eq!(result, Ok(true));
+}
+
+#[test]
+fn check_folder_reuses_an_install_whose_exe_was_cut_off_between_its_renames() {
+    // Arrange: streamloop.exe.old and app\ with no streamloop.exe, beside a file of the user's
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("cut");
+    let l = Layout::new(&dir);
+    write(&l.exe_old, b"old exe");
+    write(&l.config, OLD_CONFIG.as_bytes());
+    write(&dir.join("notes.txt"), b"mine");
+
+    // Act
+    let result = check_folder_with(&dir, &[]);
+
+    // Assert
+    assert_eq!(result, Ok(true));
+}
+
+#[test]
+fn check_folder_refuses_leftovers_beside_a_file_of_the_users() {
+    // Arrange
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("left");
+    removal_leftovers(&dir);
+    write(&dir.join("notes.txt"), b"mine");
+
+    // Act
+    let result = check_folder_with(&dir, &[]);
+
+    // Assert
+    assert_eq!(result, Err(InstallError::FolderNotEmpty));
+}
+
+#[test]
+fn check_folder_refuses_leftovers_with_a_link_inside() {
+    // Arrange
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("left");
+    removal_leftovers(&dir);
+    junction(&dir.join("yt-dlp").join("elsewhere"), temp.path());
+
+    // Act
+    let result = check_folder_with(&dir, &[]);
+
+    // Assert
+    assert_eq!(result, Err(InstallError::FolderNotEmpty));
+}
+
+#[test]
+fn install_into_what_a_cut_off_removal_left_keeps_the_settings_and_replaces_the_rest() {
+    // Arrange
+    let f = Fixture::new();
+    removal_leftovers(&f.dir);
+
+    // Act
+    let installed = f.install();
+
+    // Assert
+    assert!(installed.is_ok(), "{installed:?}");
+    let l = f.layout();
+    assert_eq!(read(&l.config), OLD_CONFIG.as_bytes());
+    assert_eq!(read(&l.twitch_auth), br#"{"channel":{"login":"kept"}}"#);
+    assert_eq!(read(&l.exe), NEW_EXE);
+    assert_eq!(read(&l.ffmpeg), part_bytes("ffmpeg/ffmpeg.exe"));
+    assert!(!Layout::aside_of(&l.exe, 1).exists(), "the held exe was let go of, so it is removed");
+    assert_eq!(f.env.calls(), ["running", "start"], "a StreamLoop left there is asked whether it runs");
+}
+
+#[test]
+fn install_over_an_update_cut_off_between_the_exes_renames_replaces_it_and_clears_the_update() {
+    // Arrange: the landing renamed the exe to .old and stopped before the new one was moved in
+    let f = Fixture::new();
+    let l = f.layout();
+    write(&l.exe_old, b"old exe");
+    write(&l.config, OLD_CONFIG.as_bytes());
+    write(&l.ffmpeg, b"the landing's ffmpeg");
+    write(&Layout::old_of(&l.ffmpeg), b"old ffmpeg");
+    write(&l.landed, br#"{"from":"3.2.1","to":"3.2.2","onAir":true}"#);
+
+    // Act
+    let installed = f.install();
+
+    // Assert
+    assert!(installed.is_ok(), "{installed:?}");
+    assert_eq!(read(&l.exe), NEW_EXE);
+    assert_eq!(read(&l.ffmpeg), part_bytes("ffmpeg/ffmpeg.exe"));
+    assert_eq!(read(&l.config), OLD_CONFIG.as_bytes());
+    assert!(!l.update_dir.exists(), "every file the update named was replaced");
+    assert_eq!(f.env.calls(), ["running", "start"]);
+}
+
+#[test]
+fn check_folder_refuses_a_folder_of_the_users_own_and_any_folder_above_it() {
+    // Arrange
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path().join("Åsa Öberg");
+    let documents = profile.join("Documents");
+    std::fs::create_dir_all(&documents).unwrap();
+    let protected = [documents.clone()];
+
+    // Act
+    let results = (
+        check_folder_with(&documents, &protected),
+        check_folder_with(&profile, &protected),
+        check_folder_with(&documents.join("StreamLoop"), &protected),
+    );
+
+    // Assert
+    assert_eq!(results, (Err(InstallError::UsersOwnFolder), Err(InstallError::UsersOwnFolder), Ok(false)));
+    assert_eq!(
+        InstallError::UsersOwnFolder.user_text(),
+        "StreamLoop needs a folder of its own, not a whole drive or one of your own folders such as Documents. Pick a new folder inside it."
+    );
+}
+
+#[test]
+fn check_folder_refuses_the_top_of_a_drive() {
+    // Arrange
+    let drive = PathBuf::from(format!(r"{}\", drive_of(&std::env::temp_dir())));
+
+    // Act
+    let result = check_folder_with(&drive, &[]);
+
+    // Assert
+    assert_eq!(result, Err(InstallError::UsersOwnFolder));
+}
+
+#[test]
+fn check_folder_refuses_a_network_folder_even_one_of_this_pc() {
+    // Arrange
+    let share = PathBuf::from(r"\\localhost\C$\StreamLoop");
+    let spelled = PathBuf::from(r"\\?\UNC\localhost\C$\StreamLoop");
+
+    // Act
+    let results = (check_folder_with(&share, &[]), check_folder_with(&spelled, &[]));
+
+    // Assert
+    assert_eq!(results, (Err(InstallError::NetworkFolder), Err(InstallError::NetworkFolder)));
+    assert_eq!(InstallError::NetworkFolder.user_text(), "That folder is on the network. Pick a folder on this PC.");
+}
+
+#[test]
+fn check_folder_refuses_a_folder_that_is_a_link() {
+    // Arrange
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let link = temp.path().join("link");
+    junction(&link, &target);
+
+    // Act
+    let result = check_folder_with(&link, &[]);
+
+    // Assert
+    assert_eq!(result, Err(InstallError::LinkedFolder));
+}
+
+#[test]
+fn install_into_a_folder_of_the_users_own_is_refused_before_anything_is_fetched() {
+    // Arrange
+    let f = Fixture::new();
+    *f.env.protected.lock().unwrap() = vec![f.dir.join("Documents")];
+
+    // Act
+    let error = f.install().unwrap_err();
+
+    // Assert
+    assert_eq!(error, InstallError::UsersOwnFolder);
+    assert!(error.is_about_the_folder());
+    assert!(f.source.asked().is_empty(), "nothing was fetched");
+    assert!(f.env.calls().is_empty());
+    assert!(!f.dir.exists(), "no folder was made");
+    assert_eq!(f.registered(), None);
+}
+
+#[test]
+fn a_start_menu_shortcut_that_cannot_be_made_says_so_and_takes_the_install_back() {
+    // Arrange: a file where the Start menu folder would be
+    let f = Fixture::new();
+    let blocked = f.tmp.path().join("not a folder");
+    write(&blocked, b"a file");
+    *f.env.targets_instead.lock().unwrap() = Some(Targets { uninstall_key: f.env.targets.targets.uninstall_key.clone(), start_menu_dir: blocked });
+
+    // Act
+    let error = f.install().unwrap_err();
+
+    // Assert
+    assert_eq!(error, InstallError::NoStartMenuLink);
+    assert_eq!(error.user_text(), "StreamLoop could not be installed: its Start menu shortcut could not be made. Try again.");
+    assert!(!f.tmp.path().join("Åsa Öberg").exists());
+    assert_eq!(f.registered(), None);
+}
+
+#[test]
+fn an_entry_in_settings_apps_that_cannot_be_written_says_so_and_takes_the_install_back() {
+    // Arrange: a key name longer than the registry allows, below the test key
+    let f = Fixture::new();
+    let too_long = f.env.targets.subkey(&"x".repeat(300));
+    *f.env.targets_instead.lock().unwrap() = Some(Targets { uninstall_key: too_long, start_menu_dir: f.env.targets.start_menu_dir().to_path_buf() });
+
+    // Act
+    let error = f.install().unwrap_err();
+
+    // Assert
+    assert_eq!(error, InstallError::NotInApps);
+    assert_eq!(error.user_text(), "StreamLoop could not be installed: it could not be added to Settings, Apps. Try again.");
+    assert!(!f.tmp.path().join("Åsa Öberg").exists());
+}
+
+#[test]
+fn a_start_menu_folder_windows_does_not_give_has_a_reason_of_its_own() {
+    // Act
+    let text = InstallError::NoStartMenu.user_text();
+
+    // Assert
+    assert_eq!(text, "StreamLoop could not be installed: the Start menu folder could not be found.");
+}
+
+#[test]
+fn a_refusal_after_the_quit_was_taken_reads_as_still_running_a_minute_later() {
+    // Arrange: the keeper's next control process refuses, after the first one took the quit
+    let refused = QuitError::Refused("An update is running. Try again when it is done.".into());
+
+    // Act
+    let after = failed_quit(refused.clone(), true);
+    let first = failed_quit(refused.clone(), false);
+
+    // Assert
+    assert_eq!(after, quit::did_not_stop());
+    assert_eq!(first, refused, "a first refusal keeps the install's own reason");
+    assert_eq!(failed_quit(quit::did_not_stop(), true), quit::did_not_stop());
 }

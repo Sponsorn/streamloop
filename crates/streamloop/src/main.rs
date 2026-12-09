@@ -49,11 +49,11 @@ fn main() {
 }
 
 /// The dialog of `streamloop.exe uninstall`, for the install in `root`.
-fn uninstall_dialog(root: std::path::PathBuf) {
+fn uninstall_dialog(root: std::path::PathBuf) -> bool {
     streamloop_ui::run_uninstaller(streamloop_ui::UninstallerOptions {
         root,
         uninstaller: std::sync::Arc::new(streamloop_ui::uninstall_window::RealUninstaller),
-    });
+    })
 }
 
 /// A test build's mode that exits at start, so the harness can prove a rollback.
