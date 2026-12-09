@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import http from 'node:http';
 import { FFMPEG, FFPROBE, redact, exeMode, withModes } from './lib.mjs';
-import { buildManifest, makeTestKeyPair, partAssetName, signManifest } from '../../build/manifest.mjs';
+import { BRIDGE_VERSION, buildManifest, makeTestKeyPair, partAssetName, signManifest } from '../../build/manifest.mjs';
 
 const REPO = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -585,6 +585,14 @@ foreach ($n in $i.Property) { $o[$n] = [string]$i.GetValue($n) }
   try { return JSON.parse(String(r.stdout ?? '').replace(/^﻿/, '').trim() || 'null'); } catch { return null; }
 }
 
+/** Whether a Settings, Apps entry, as regValues reads it, holds every value registration.rs writes for the install
+ *  of `exe` in `root` at `version`. */
+export function entryOfInstall(e, { exe, root, version }) {
+  return e != null && e.DisplayName === 'StreamLoop' && e.Publisher === 'StreamLoop' && e.DisplayVersion === version && e.DisplayIcon === exe
+    && e.InstallLocation === root && e.UninstallString === `"${exe}" uninstall` && e.QuietUninstallString === `"${exe}" uninstall --quiet`
+    && e.NoModify === '1' && e.NoRepair === '1' && Number(e.EstimatedSize) > 0;
+}
+
 /** Where a shell link points: its target and arguments, read through WScript.Shell; null when it is not there. */
 export async function linkTarget(lnk) {
   const q = `'${String(lnk).replace(/'/g, "''")}'`;
@@ -743,7 +751,11 @@ export async function listenerPath(port) {
  *  listener whose exe lies under `installDirs`, as other sessions use 4417. */
 export async function quickStop(bats, installDirs, { port = 4417, findListener = listenerPath, list = allProcesses, kill = taskkill } = {}) {
   for (const b of bats.filter(Boolean)) if (b.exitCode === null) await kill(b.pid);
-  for (const k of under(await list(), installDirs).filter((p) => (p.mode ?? exeMode(p.CommandLine)) === 'keeper')) await kill(k.ProcessId);
+  // A keeper runs from the install's own exe, or from its .old until it hands over after an update.
+  const ownExes = installDirs.flatMap((d) => ['streamloop.exe', 'streamloop.exe.old'].map((n) => `${d}\\${n}`.toLowerCase()));
+  const keepers = (await list()).filter((p) => ownExes.includes(String(p.ExecutablePath ?? '').toLowerCase())
+    && (p.mode ?? exeMode(p.CommandLine)) === 'keeper');
+  for (const k of keepers) await kill(k.ProcessId);
   const path = await findListener(port);
   const ours = path !== null && installDirs.some((d) => path.toLowerCase().startsWith(`${d.toLowerCase()}\\`));
   if (!ours) return { shutdown: false, why: path === null ? `nothing listens on ${port}` : `the ${port} listener runs from outside this harness's installs` };
@@ -783,13 +795,16 @@ for (const s of ['SIGINT', 'SIGTERM', 'SIGBREAK']) process.on(s, () => void inte
 
 // The test releases, shared by install-session.mjs and crates/ui/scripts/ui-session.mjs
 
+const numbers = (version) => version.split('-')[0].split('.').map(Number);
+
 /** The test builds after release `version`: N+1 to N+4, the two broken N+1s, `partChange` (an N+1 whose manifest
- *  lists another slate), and the next minor version's .0, the bridge a released install's own updater lands, and .1,
- *  the part change that follows it. A build with `slate: true` lists a re-muxed slate of its own version. A dev
- *  version counts from its release number. */
+ *  lists another slate), then `next-minor`, the bridge a 3.2.x install's own updater lands (always BRIDGE_VERSION),
+ *  and `next-minor-1`, the part change that follows it (the bridge's patch + 1). A build with `slate: true` lists a
+ *  re-muxed slate of its own version. A dev version counts from its release number. */
 export function variantsAfter(version) {
-  const [major, minor, patch] = version.split('-')[0].split('.').map(Number);
+  const [major, minor, patch] = numbers(version);
   const v = (k) => `${major}.${minor}.${patch + k}`;
+  const [bMajor, bMinor, bPatch] = numbers(BRIDGE_VERSION);
   return {
     n1: { version: v(1) },
     partChange: { version: v(1), slate: true },
@@ -798,9 +813,18 @@ export function variantsAfter(version) {
     n2: { version: v(2), slate: true },
     n3: { version: v(3), slate: true },
     n4: { version: v(4), slate: true },
-    'next-minor': { version: `${major}.${minor + 1}.0` },
-    'next-minor-1': { version: `${major}.${minor + 1}.1`, slate: true },
+    'next-minor': { version: BRIDGE_VERSION },
+    'next-minor-1': { version: `${bMajor}.${bMinor}.${bPatch + 1}`, slate: true },
   };
+}
+
+/** Where release `version` stands to the bridge: `before` it (a dev build of the bridge's number too), `is` the
+ *  bridge, or `past` it. */
+export function bridgeRole(version) {
+  if (version === BRIDGE_VERSION) return 'is';
+  const [a, b] = [numbers(version), numbers(BRIDGE_VERSION)];
+  const i = a.findIndex((n, k) => n !== b[k]);
+  return i !== -1 && a[i] > b[i] ? 'past' : 'before';
 }
 
 /** The SHA-256 in a release's `.sha256` file (`<hash>  <file>`), or null when the text holds none. */
@@ -935,7 +959,8 @@ export const bridgeAssets = (v) => [`streamloop-v${v}.zip`, `streamloop-v${v}.sh
 /** The release list a control process reads (STREAMLOOP_TEST_RELEASES), written to `file`: GitHub's shape. Each
  *  build in `ids`, and the base (dist's own build, whose manifest `streamloop.exe install` and repair fetch), has
  *  three assets: its exe, its manifest and the manifest's signature by `key`, or by `signers[id]` for a build named
- *  there. A build in `bridges` also lists `bridgeAssets`, which must already be in `serve`\<id>\. The manifests are
+ *  there. A build in `bridges`, which may be `base` when dist is the bridge, also lists `bridgeAssets`, which must
+ *  already be in `serve`\<id>\. No build may share a version with another or with the base. The manifests are
  *  written to `serve`\<id>\ beside the exe; their part urls are `http://127.0.0.1:ASSET_PORT/parts/<asset>`. A build
  *  with `slate: true` lists the re-muxed slate of its version from `slates`; every other part, and the slate of a
  *  build without the flag, is the base's. `builds` holds each id's `{ sha256, bytes }` as buildVariants answers. */
@@ -945,13 +970,14 @@ export function writeReleaseList(file, ids, key, { serve, base, builds, slates =
     if (!builds?.[id]) throw new Stop(`${id} has no build: build it with buildVariants first`);
   }
   for (const id of bridges) {
-    if (!ids.includes(id)) throw new Stop(`${id} is a bridge but not on the list`);
-    const missing = bridgeAssets(VARIANTS[id].version).filter((f) => !existsSync(join(serve, id, f)));
+    if (id !== 'base' && !ids.includes(id)) throw new Stop(`${id} is a bridge but not on the list`);
+    const missing = bridgeAssets(id === 'base' ? base.version : VARIANTS[id].version).filter((f) => !existsSync(join(serve, id, f)));
     if (missing.length) throw new Stop(`the bridge ${id} lacks ${missing.join(', ')} in ${join(serve, id)}`);
   }
   for (const [i, id] of ids.entries()) {
     const twin = ids.slice(0, i).find((other) => VARIANTS[other].version === VARIANTS[id].version);
     if (twin) throw new Stop(`${twin} and ${id} are both v${VARIANTS[id].version}: a release list holds one release per tag`);
+    if (VARIANTS[id].version === base.version) throw new Stop(`${id} and the base are both v${base.version}: a release list holds one release per tag`);
   }
   const entry = (id, version, exe, parts) => {
     const { manifest } = buildManifest({ version, exe: { name: exeName(version), ...exe }, parts, previous: null });

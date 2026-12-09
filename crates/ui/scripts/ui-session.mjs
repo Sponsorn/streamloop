@@ -156,7 +156,13 @@ await nodeUp(`${MODE} first start`);
 if (!KEEP_APP) {
   // The install's app ends at the install's quit event, as after an install over it; the keeper stays.
   note('the app the install started ends', { quitEvent: await signalQuit(ROOT) });
-  await waitFor('the app to end', async () => (installCensus(under(await allProcesses(), [ROOT], IN_TEMP)).apps.length === 0 ? true : null), 20_000, 500);
+  const ended = await waitFor('the app to end', async () => (installCensus(under(await allProcesses(), [ROOT], IN_TEMP)).apps.length === 0 ? true : null), 20_000, 500);
+  if (!ended.value) {
+    // An app left running would answer for the one the person means to start, so the session is not ready.
+    console.error(`ui-session ${MODE}: the app the install started did not end within 20 s, so --no-app could not be honoured.`);
+    await teardown();
+    process.exit(2);
+  }
 }
 
 const listed = LISTED.map((id) => `v${VARIANTS[id].version}${VARIANTS[id].feature ? ` (${VARIANTS[id].feature})` : ''}`).join(', ');

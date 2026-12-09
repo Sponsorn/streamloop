@@ -45,7 +45,7 @@ describe('writeBridge', () => {
 
     // Assert
     expect(packed).toEqual(expect.arrayContaining(['streamloop.exe', ...PART_PATHS, 'app/', 'data/']));
-    expect(packed.filter((p) => p === 'app/' || p.startsWith('app/') || p.startsWith('data/'))).toEqual(['app/', 'data/']);
+    expect(packed.filter((p) => p.startsWith('app/') || p.startsWith('data/'))).toEqual(['app/', 'data/']);
     const zipSum = readFileSync(join(outDir, 'streamloop-v3.3.0.sha256'), 'utf8');
     const exeSum = readFileSync(join(outDir, 'streamloop-v3.3.0.exe.sha256'), 'utf8');
     expect(zipSum).toBe(`${sha(readFileSync(join(outDir, 'streamloop-v3.3.0.zip')))}  streamloop-v3.3.0.zip\n`);

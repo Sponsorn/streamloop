@@ -179,8 +179,8 @@ export function withModes(procs) {
   });
 }
 
-/** The supervisor's events log: `supervisor-events-DATE.jsonl` from 3.0.5, `events-DATE.jsonl` before. */
-export const EVENTS = '(?:supervisor-)?events';
+/** The supervisor's events log, `supervisor-events-DATE.jsonl`, the only name the control process reads. */
+export const EVENTS = 'supervisor-events';
 
 /** The supervisor's daily logs of one kind (`encoder-2026-10-23.csv`), oldest first by the date in
  *  the name. A run that crosses midnight has two. The `encoder-` prefix is shared with the per-process

@@ -210,15 +210,15 @@ describe('dailyFiles', () => {
     expect(files).toEqual(['encoder-2026-10-23.csv', 'encoder-2026-10-24.csv']);
   });
 
-  it('reads the events files under both names in date order', () => {
+  it('reads the supervisor events files in date order and no file under the name before 3.0.5', () => {
     // Arrange
-    const names = ['supervisor-events-2026-10-30.jsonl', 'events-2026-10-31.jsonl', 'events-2026-10-29.jsonl', 'nodeevents-2026-10-30.jsonl'];
+    const names = ['supervisor-events-2026-10-31.jsonl', 'supervisor-events-2026-10-30.jsonl', 'events-2026-10-29.jsonl', 'nodeevents-2026-10-30.jsonl'];
 
     // Act
     const files = dailyFiles(names, EVENTS, 'jsonl');
 
     // Assert
-    expect(files).toEqual(['events-2026-10-29.jsonl', 'supervisor-events-2026-10-30.jsonl', 'events-2026-10-31.jsonl']);
+    expect(files).toEqual(['supervisor-events-2026-10-30.jsonl', 'supervisor-events-2026-10-31.jsonl']);
   });
 });
 

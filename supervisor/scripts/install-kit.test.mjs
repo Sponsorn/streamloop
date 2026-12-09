@@ -9,9 +9,9 @@ import { describe, expect, test } from 'vitest';
 import {
   variantsAfter, grepTree, checksumOf, discordMessages, makeTestKey, writeReleaseList, buildSlates, assetHost, installWithExe,
   killAll, quickStop, VARIANTS, ASSET_PORT, exeName, prepareBase, defaultPartsDirs, buildVariants, instanceNames, parseBreakaway,
-  gapStats, packets, resetReader, packetsAround, layOutParts, bridgeAssets, configDiff,
+  gapStats, packets, resetReader, packetsAround, layOutParts, bridgeAssets, configDiff, entryOfInstall, bridgeRole,
 } from './install-kit.mjs';
-import { partAssetName } from '../../build/manifest.mjs';
+import { partAssetName, BRIDGE_VERSION } from '../../build/manifest.mjs';
 import { PART_PATHS } from '../../build/release-layout.js';
 
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -159,6 +159,40 @@ describe('writeReleaseList', () => {
     expect(list[1].assets.map((a) => a.name)).toEqual([exeName(v1), `streamloop-v${v1}.json`, `streamloop-v${v1}.json.sig`]);
     expect(slateOf(manifestOf(serve, 'next-minor-1').manifest).sha256).not.toBe(slateOf(base).sha256);
     expect(slateOf(manifestOf(serve, 'next-minor').manifest).sha256).toBe(slateOf(base).sha256);
+  });
+
+  test('lists the ZIP and both checksums beside the base when the base is the bridge', () => {
+    // Arrange
+    const ids = ['next-minor-1'];
+    const fx = fixture([]);
+    const { serve } = fx;
+    const base = { ...fx.base, version: BRIDGE_VERSION };
+    const builds = { 'next-minor-1': { sha256: sha('exe next-minor-1'), bytes: 50 } };
+    const slates = { [VARIANTS['next-minor-1'].version]: { asset: 'slate-x.mp4', sha256: sha('slate'), size: 5 } };
+    mkdirSync(join(serve, 'base'), { recursive: true });
+    for (const f of bridgeAssets(BRIDGE_VERSION)) writeFileSync(join(serve, 'base', f), f);
+
+    // Act
+    writeReleaseList(join(serve, 'releases.json'), ids, makeTestKey(), { serve, base, builds, slates, bridges: ['base'] });
+    const list = JSON.parse(readFileSync(join(serve, 'releases.json'), 'utf8'));
+
+    // Assert
+    const v = BRIDGE_VERSION;
+    expect(list.map((r) => r.tag_name)).toEqual([`v${VARIANTS['next-minor-1'].version}`, `v${v}`]);
+    expect(list[1].assets.map((a) => a.name)).toEqual([exeName(v), `streamloop-v${v}.json`, `streamloop-v${v}.json.sig`,
+      `streamloop-v${v}.zip`, `streamloop-v${v}.sha256`, `${exeName(v)}.sha256`]);
+    expect(list[1].assets[3].browser_download_url).toBe(`http://127.0.0.1:${ASSET_PORT}/base/streamloop-v${v}.zip`);
+    expect(list[0].assets).toHaveLength(3);
+  });
+
+  test('refuses a build of the base\'s version, which would list its tag twice', () => {
+    // Arrange
+    const fx = fixture(['n1']);
+    const base = { ...fx.base, version: VARIANTS.n1.version };
+
+    // Act, assert
+    expect(() => writeReleaseList(join(fx.serve, 'releases.json'), ['n1'], makeTestKey(), { serve: fx.serve, base, builds: fx.builds, slates: {} }))
+      .toThrow(`n1 and the base are both v${VARIANTS.n1.version}`);
   });
 
   test('refuses a bridge whose ZIP was not made, naming what it lacks', () => {
@@ -348,6 +382,41 @@ describe('packetsAround', () => {
       ...[12, 12.5, 13, 13.5, 14, 14.5, 15].map((s) => new Date(t0 + s * 1000).toISOString()),
     ]);
     expect(around.packets[0]).toEqual({ at: '2026-12-09T04:00:07.000Z', s: 0, dts: 7, seg: 0 });
+  });
+});
+
+describe('entryOfInstall', () => {
+  const exe = 'C:\\Temp\\sl3 install Ö\\streamloop.exe';
+  const root = 'C:\\Temp\\sl3 install Ö';
+  /** The entry as regValues reads what registration.rs writes: every value a string. */
+  const written = () => ({
+    DisplayName: 'StreamLoop', Publisher: 'StreamLoop', DisplayVersion: '3.3.0', DisplayIcon: exe, InstallLocation: root,
+    UninstallString: `"${exe}" uninstall`, QuietUninstallString: `"${exe}" uninstall --quiet`, NoModify: '1', NoRepair: '1', EstimatedSize: '299082',
+  });
+
+  test('takes the entry the control process writes for the install', () => {
+    // Act
+    const ok = entryOfInstall(written(), { exe, root, version: '3.3.0' });
+
+    // Assert
+    expect(ok).toBe(true);
+  });
+
+  test('refuses an entry with any one value missing or wrong', () => {
+    // Arrange
+    const wrong = { DisplayName: 'Other', Publisher: 'Other', DisplayVersion: '3.2.2', DisplayIcon: 'C:\\other.exe', InstallLocation: 'C:\\other',
+      UninstallString: `"${exe}" remove`, QuietUninstallString: `"${exe}" uninstall`, NoModify: '0', NoRepair: '0', EstimatedSize: '0' };
+
+    // Act
+    const results = Object.keys(written()).flatMap((k) => {
+      const missing = written();
+      delete missing[k];
+      return [[`${k} missing`, entryOfInstall(missing, { exe, root, version: '3.3.0' })], [`${k} wrong`, entryOfInstall({ ...written(), [k]: wrong[k] }, { exe, root, version: '3.3.0' })]];
+    });
+
+    // Assert
+    expect(results.filter(([, ok]) => ok).map(([name]) => name)).toEqual([]);
+    expect(entryOfInstall(null, { exe, root, version: '3.3.0' })).toBe(false);
   });
 });
 
@@ -584,6 +653,21 @@ describe('quickStop', () => {
     expect(killed).toEqual([10]);
     expect(r.shutdown).toBe(false);
   });
+
+  test('ends only a keeper whose exe is the install folder\'s own streamloop.exe, or its .old after an update', async () => {
+    // Arrange: a keeper left on streamloop.exe.old, and two other programs whose command line names the install
+    const killed = [];
+    const listed = [
+      proc(20, 'streamloop.exe.old', undefined, 'C:\\inst\\streamloop.exe.old'),
+      { ProcessId: 21, Name: 'cmd.exe', ExecutablePath: 'C:\\Windows\\System32\\cmd.exe', CommandLine: 'cmd /c "C:\\inst\\streamloop.exe" keeper' },
+      proc(22, 'streamloop.exe', 'keeper', 'C:\\inst\\tools\\streamloop.exe'),
+    ];
+    listed[0].CommandLine = '"C:\\inst\\streamloop.exe" keeper --root C:\\inst';
+    // Act
+    await quickStop([], ['C:\\inst'], { list: async () => listed, kill: async (pid) => { killed.push(pid); }, findListener: async () => null });
+    // Assert
+    expect(killed).toEqual([20]);
+  });
 });
 
 describe('discordMessages', () => {
@@ -659,6 +743,32 @@ describe('variantsAfter', () => {
 
     // Assert
     expect([v['next-minor'], v['next-minor-1']]).toEqual([{ version: '3.3.0' }, { version: '3.3.1', slate: true }]);
+  });
+
+  test('keeps the bridge at BRIDGE_VERSION and the part change at its patch + 1 whatever the release under test', () => {
+    // Act
+    const builds = ['3.2.2', BRIDGE_VERSION, '3.3.1', '3.4.0', '4.0.0'].map((release) => variantsAfter(release));
+
+    // Assert
+    const [major, minor, patch] = BRIDGE_VERSION.split('.').map(Number);
+    for (const v of builds) {
+      expect(v['next-minor']).toEqual({ version: BRIDGE_VERSION });
+      expect(v['next-minor-1']).toEqual({ version: `${major}.${minor}.${patch + 1}`, slate: true });
+    }
+  });
+});
+
+describe('bridgeRole', () => {
+  test('tells a release before the bridge, the bridge itself and one past it', () => {
+    // Arrange
+    const [major, minor] = BRIDGE_VERSION.split('.').map(Number);
+    const cases = { '3.2.2': 'before', [`${BRIDGE_VERSION}-dev`]: 'before', [BRIDGE_VERSION]: 'is', [`${major}.${minor}.1`]: 'past', [`${major}.${minor + 7}.0`]: 'past', [`${major + 1}.0.0`]: 'past' };
+
+    // Act
+    const roles = Object.fromEntries(Object.keys(cases).map((version) => [version, bridgeRole(version)]));
+
+    // Assert
+    expect(roles).toEqual(cases);
   });
 });
 

@@ -8,13 +8,14 @@
 //                    control process and no console window, and the wizard's calls take it live (I1); the exe opened
 //                    again brings the installed app forward and installs nothing (I5); Settings, Apps and the Start
 //                    menu link (I6); the key in no install file.
-//   app              R4's checks with the keeper in place of START.bat: one app, keeper, control process and supervisor
-//                    (A1); a second start brings the window forward (A2); a killed control process back 10 s later
-//                    (K1), and an app started in that wait starts no second keeper; the keeper and the control process
-//                    killed, a new keeper from the app 30 s later (K3); /api/shutdown ends both for good (K5); another
-//                    StreamLoop on the port ends the keeper (K2); forged Host and Origin refused (A15, A16); Quit ends
-//                    everything (K4, A7); the Run value's command as logon runs it (I7); autostart off and on (A9); a
-//                    start after Quit goes live (A8). The stream stays up through K1, K3, K5 and K2.
+//   app              R4's checks with the keeper in place of START.bat: one app, keeper, control process and
+//                    supervisor (A1); a second start brings the window forward (A2); a killed control process back
+//                    10 s later (K1), and an app started in that wait starts no second keeper; the keeper and the
+//                    control process killed, a new keeper from the app 30 s later (K3); /api/shutdown ends both for
+//                    good (K5); another StreamLoop on the port ends the keeper (K2); forged Host and Origin refused
+//                    (A15, A16); Quit ends everything (K4, A7); the Run value's command as logon runs it (I7);
+//                    autostart off and on (A9); a start after Quit goes live (A8). The stream stays up through K1,
+//                    K3, K5 and K2.
 //   update           P1: N+1 (partChange, a new slate) at the planned break, N+2 by Update Now, N+3 while stopped and
 //                    N+4 while waiting for Start, each with its own slate: the slate and the exe swapped, the slate
 //                    the manifest's, data\manifest.json the release's, the .old files gone within 2 minutes, the
@@ -31,28 +32,31 @@
 //                    value, the link and the entry; U2: an install into that folder keeps them and goes live with no
 //                    first-run setup; U3: uninstall --quiet --remove-settings removes the folder.
 //   from322          M1: v3.2.2's ZIP from its GitHub release (checksum checked), started by its START.bat with its
-//                    app in the tray; its own updater lands this branch built as 3.3.0, the bridge, at the planned
-//                    break; 3.3.0 confirms under START.bat, registers, and hands over to a keeper (`detach keeper
-//                    --after`) with the same supervisor streaming; START.bat ends; START.bat and README.txt are gone
-//                    by the next start; then 3.3.1 lands every part that differs (P1). M2: a second 3.2.2 moved by
-//                    Update Now under a START.bat left waiting at its pause, so the files stay; Quit, that START.bat
-//                    closed, then started again as by hand: it hands over to a keeper and says StreamLoop stopped.
+//                    app in the tray; its own updater lands the bridge 3.3.0 at the planned break; 3.3.0 confirms
+//                    under START.bat, registers, and hands over to a keeper (`detach keeper --after`) with the same
+//                    supervisor streaming; START.bat ends; START.bat and README.txt are gone by the next start; then
+//                    3.3.1 lands every part that differs (P1). M2: a second 3.2.2 moved by Update Now under a
+//                    START.bat left waiting at its pause, so the files stay; Quit, that START.bat closed, then
+//                    started again as by hand: it hands over to a keeper and says StreamLoop stopped. With dist
+//                    before 3.3.0 the bridge is this branch built as 3.3.0; with dist 3.3.0 it is dist itself, with
+//                    dist's own ZIP and checksums; with dist past 3.3.0 the run is SKIPPED, since a 3.2.2 then moves
+//                    through the released 3.3.0, which this run does not have.
 //   faults           the stage 5 gate's fault checks through POST /debug/fault (STREAMLOOP_DEBUG_FAULTS=1).
 //   all              every run above in that order. build: only the test builds.
 // N is dist's build (package.json's version); `npm run build:release` first, and again after a change to the crates.
 // The release list carries dist's own build as the base, re-signed with the run's key, and the test builds: partChange
 // (N+1 with a re-muxed slate), N+2 to N+4 (each with its own slate) and the two broken N+1 builds (the
-// test-supervisor-fails or test-control-fails feature, with partChange's slate); from322's list carries this branch
-// built as the next minor's .0 with the bridge ZIP and checksums that build/prepare-release.js writes, and its .1 with
-// a slate of its own. cargo builds each into
-// target\install-session\<build>\. The exes, manifests and parts are served on 127.0.0.1:8791; Discord posts go to a
-// catcher on 127.0.0.1:8790. Every StreamLoop process gets the test switches, so nothing reaches the user's own Run
-// value, Settings, Apps entry or Start menu; those are read before the first run and after each, and a change stops
-// the session.
+// test-supervisor-fails or test-control-fails feature, with partChange's slate); from322's list carries the bridge
+// (BRIDGE_VERSION in build/manifest.mjs) with the ZIP and checksums that build/prepare-release.js writes, and the
+// bridge's .1 with a slate of its own. cargo builds each into target\install-session\<build>\. The exes, manifests
+// and parts are served on 127.0.0.1:8791; Discord posts go to a catcher on 127.0.0.1:8790. Every StreamLoop process
+// gets the test switches, so nothing reaches the user's own Run value, Settings, Apps entry or Start menu; those are
+// read before the first run and after each, and a change stops the session.
 // Start it from PowerShell: a job that refuses breakaway (the Bash tool's) puts the supervisor in it.
 // Each run prints PASS, FAIL or SKIPPED and writes supervisor\results\install\<run>\results.json. SKIPPED means
 // no check failed but one was skipped: a step that opens or activates a window (every install opens the app's) waits
-// while a full-screen app is in front, and after 30 min skips that step.
+// while a full-screen app is in front, and after 30 min skips that step. from322 is also SKIPPED with dist past
+// 3.3.0.
 // Ctrl+C or Ctrl+Break tears the run down; a start after a killed run first sweeps what it left.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync, cpSync, readdirSync, statSync, copyFileSync, appendFileSync, unlinkSync, renameSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -70,9 +74,9 @@ import {
   installWithExe, pathNoFfmpeg, signalQuit, realMachine, regValue, regValues, regKeyExists, linkTarget, spawn,
   installCensus, windowCensus, closeWindows, windowsOf, fullScreenApp, foregroundGate, runCommandParts, verdictOf, SKIPPED,
   cameToTheFront, endsOnTheQuitLine, startApp, explorerEnv, rawRequest, token, breakawayProbe,
-  extract, releaseZip, writeQuietConfig, startBat, layOutParts, defaultPartsDirs, bridgeAssets, configDiff,
+  extract, releaseZip, writeQuietConfig, startBat, layOutParts, defaultPartsDirs, bridgeAssets, configDiff, entryOfInstall, bridgeRole,
 } from './install-kit.mjs';
-import { partAssetName } from '../../build/manifest.mjs';
+import { partAssetName, BRIDGE_VERSION } from '../../build/manifest.mjs';
 import { PART_PATHS } from '../../build/release-layout.js';
 import { writeBridge } from '../../build/prepare-release.js';
 
@@ -85,9 +89,13 @@ const VERSION = JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')).ver
 const [V1, V2, V3, V4] = ['partChange', 'n2', 'n3', 'n4'].map((id) => VARIANTS[id].version);
 /** The test builds the runs list. */
 const BUILD_IDS = ['partChange', 'n2', 'n3', 'n4', 'n1-supervisor-fails', 'n1-control-fails'];
-/** from322's: the bridge 3.2.2's updater lands, and the part change after it. */
-const FROM322_IDS = ['next-minor', 'next-minor-1'];
-const [VM0, VM1] = FROM322_IDS.map((id) => VARIANTS[id].version);
+/** Where dist's build stands to the bridge, BRIDGE_VERSION: `before` it, `is` it or `past` it (from322 SKIPPED). */
+const BRIDGE_ROLE = bridgeRole(VERSION);
+/** The release list's id of the bridge 3.2.2's updater lands: dist's own build when dist is the bridge. */
+const BRIDGE_ID = BRIDGE_ROLE === 'is' ? 'base' : 'next-minor';
+/** from322's test builds: the bridge unless dist is it, and the part change after it. */
+const FROM322_IDS = BRIDGE_ROLE === 'is' ? ['next-minor-1'] : ['next-minor', 'next-minor-1'];
+const [VM0, VM1] = [BRIDGE_VERSION, VARIANTS['next-minor-1'].version];
 /** The release whose ZIP install the from322 run moves, as the box runs it. */
 const V322 = '3.2.2';
 const DIST = join(REPO, 'dist');
@@ -174,7 +182,8 @@ const updStatus = () => getJson('/update/status');
 const timeline = async () => (await getJson('/events', 5000)) ?? [];
 const supQuick = async (timeoutMs = 1500) => { try { return await (await fetch(`${SUP}/status`, { signal: AbortSignal.timeout(timeoutMs) })).json(); } catch { return null; } };
 
-/** A step that cannot run without opening a window while a full-screen app stayed in front: the run ends SKIPPED. */
+/** A step that cannot run without opening a window while a full-screen app stayed in front, or from322 with dist
+ *  past the bridge: the run ends SKIPPED. */
 class Skip extends Stop {}
 
 // processes of the install
@@ -198,10 +207,11 @@ let BASE = null;
 let SLATES = {};
 const baseSlate = () => BASE.parts.find((p) => p.path === SLATE_PATH);
 const assetOf = (part) => partAssetName(part.path, part.version, part.sha256);
+const versionOf = (id) => (id === 'base' ? VERSION : VARIANTS[id].version);
+const exeShaOf = (id) => (id === 'base' ? BASE.exe.sha256 : BUILT[id].sha256);
 /** The manifest the release list serves for `id` (or `base`), as its bytes and parsed. */
 function servedManifest(id) {
-  const v = id === 'base' ? VERSION : VARIANTS[id].version;
-  const bytes = readFileSync(join(SERVE, id, `streamloop-v${v}.json`));
+  const bytes = readFileSync(join(SERVE, id, `streamloop-v${versionOf(id)}.json`));
   return { bytes, manifest: JSON.parse(bytes) };
 }
 const slateOf = (id) => servedManifest(id).manifest.parts.find((p) => p.path === SLATE_PATH);
@@ -255,8 +265,8 @@ function plantConfig(overrides = {}) {
 /** `streamloop.exe install` from dist into ROOT, as a user runs it; the app it starts starts the keeper, and the
  *  wizard's calls take it live. Every install opens the app's window, so it goes through the foreground gate and a
  *  skipped gate ends the run SKIPPED. `plant: false` starts with no config.json; `fresh: false` installs into what
- *  ROOT holds; `before` runs on the folder before the install. */
-async function install(r, { env = {}, label, updates = false, plant = true, fresh = true, autostart = true, before = null, wizard: runWizard = true }) {
+ *  ROOT holds; `autostart: false` installs with --no-autostart; `before` runs on the folder before the install. */
+async function install(r, { env = {}, label, updates = false, plant = true, fresh = true, autostart = true, before = null }) {
   const shown = await gate(r, `${label}: the install opens the app's window`);
   if (!shown) throw new Skip(`${label}: the install opens the app's window, and a full-screen app stayed in front`);
   // A run that lists its own releases passes the list; one named after the run would be written over here.
@@ -283,7 +293,7 @@ async function install(r, { env = {}, label, updates = false, plant = true, fres
   i.firstRun = first?.firstRun ?? null;
   i.streamBeforeWizard = first?.stream?.state ?? null;
   i.beforeWizard = snapBrief(await installSnapshot());
-  if (runWizard && i.firstRun) await wizard(i);
+  if (i.firstRun) await wizard(i);
   const live = await waitLive(`live after the install (${label})`);
   if (!live.value) throw new Stop(`${label} did not go live after the install`);
   i.toLiveMs = live.ms;
@@ -965,10 +975,7 @@ async function runInstall(r) {
   // I6: Settings, Apps and the Start menu, under the test switches; the link opens the app.
   const g = await registration();
   r.I6 = { registration: g };
-  const e = g.entry ?? {};
-  c['I6.listedWithItsVersion'] = e.DisplayName === 'StreamLoop' && e.DisplayVersion === VERSION && e.Publisher === 'StreamLoop' && e.DisplayIcon === EXE
-    && e.InstallLocation === ROOT && e.UninstallString === `"${EXE}" uninstall` && e.QuietUninstallString === `"${EXE}" uninstall --quiet`
-    && e.NoModify === '1' && e.NoRepair === '1' && Number(e.EstimatedSize) > 0;
+  c['I6.listedWithItsVersion'] = entryOfInstall(g.entry, { exe: EXE, root: ROOT, version: VERSION });
   c['I6.startMenuLinkToTheExe'] = g.link?.target === EXE && g.link.args === '';
   c['I7.autostartTicked'] = g.run === `"${EXE}" ui --tray`;
   const shown6 = await gate(r, 'I6: the link opens the app');
@@ -985,7 +992,7 @@ async function runInstall(r) {
   const shown5 = await gate(r, 'I5: the downloaded exe again');
   if (shown5 && app !== null) {
     const exeBefore = sha256File(EXE);
-    const opened = await bringsTheAppForward(r, 'I5 the downloaded exe', app, () => openApp('I5', [], DIST_EXE));
+    const opened = await bringsTheAppForward(r, 'I5 the downloaded exe', app, () => openApp('I5', [], DIST_EXE), { front: true });
     r.I5 = { opened, exeUnchanged: sha256File(EXE) === exeBefore, installTmp: existsSync(join(ROOT, '_install')) };
     c['I5.theInstalledAppComesForward'] = opened.ok;
     c['I5.noSecondInstall'] = r.I5.exeUnchanged && !r.I5.installTmp && opened.otherWindows === 0;
@@ -1120,7 +1127,7 @@ async function runApp(r) {
   k3.after = snapBrief(sK3);
   k3.gap = gapStats(tKill3 - 2000, Date.now());
   Object.assign(c, {
-    'K3.newKeeperAfter30sWithin45s': k3.newKeeperAndControlMs !== null && k3.newKeeperAndControlMs >= NEW_KEEPER_AFTER_MS && k3.newKeeperAndControlMs <= NEW_KEEPER_WITHIN_MS,
+    'K3.newKeeperAfter24sWithin45s': k3.newKeeperAndControlMs !== null && k3.newKeeperAndControlMs >= NEW_KEEPER_AFTER_MS && k3.newKeeperAndControlMs <= NEW_KEEPER_WITHIN_MS,
     'K3.oneOfEachSameSupervisorSameApp': oneOfEach(sK3) && JSON.stringify(pidsOf(sK3, 'supervisors')) === JSON.stringify(sups3) && JSON.stringify(sK3.appPids) === JSON.stringify([app2]),
     'K3.streamStaysUp': stayedUp(k3.gap, 'K3'),
   });
@@ -1883,17 +1890,18 @@ async function runUninstall(r) {
   });
 
   // U2: an install into that folder keeps the config, the key and the sign-in file, and goes live without the
-  // first-run setup.
+  // first-run setup. It runs with --no-autostart, so it writes no Run value.
   stopReader();
   resetReader();
-  const i2 = await install(r, { label: 'uninstall-again', fresh: false, plant: false });
+  const i2 = await install(r, { label: 'uninstall-again', fresh: false, plant: false, autostart: false });
   r.U2 = { install: { exit: i2.exit, firstRun: i2.firstRun, toLiveMs: i2.toLiveMs, beforeWizard: i2.beforeWizard }, config: configFacts(), twitchAuth: readText(TWITCH_AUTH), registration: await registration() };
   Object.assign(c, {
     'U2.installedIntoTheKeptFolder': i2.exit === 0 && i2.configText === configBefore,
     'U2.configKeyAndSignInBack': r.U2.config.keyBlobSha256 === r.before.config.keyBlobSha256 && r.U2.config.keySet && r.U2.twitchAuth === TWITCH_AUTH_TEXT,
     'U2.noFirstRunSetup': i2.firstRun === false && i2.setupCheck === undefined,
     'U2.liveByItself': i2.toLiveMs !== null,
-    'U2.registeredAgain': r.U2.registration.entry?.InstallLocation === ROOT && r.U2.registration.link?.target === EXE && r.U2.registration.run === `"${EXE}" ui --tray`,
+    'U2.registeredAgain': r.U2.registration.entry?.InstallLocation === ROOT && r.U2.registration.link?.target === EXE,
+    'U2.noRunValueWithNoAutostart': r.U2.registration.run === null,
   });
   await theInstallsApp(r, 'uninstall-again', { keepWindow: false });
   await sleep(10_000);
@@ -1972,22 +1980,25 @@ async function zipInstall(r, zip, { env, label, updates, holdPause = false }) {
 /** Waits for 3.2.2's updater to stage `id`'s exe as `_update\streamloop.exe`, which it renames there only once the
  *  checksum and `--version` match, with the offer up. */
 async function waitExeStaged(id, since, timeoutMs = 240_000) {
-  const v = VARIANTS[id].version;
+  const v = versionOf(id);
   const got = await waitFor(`${v} staged by ${V322}`, async () => {
     const u = await updStatus();
     return existsSync(STAGED) && u?.status === 'idle' && u.updateAvailable && u.latestVersion === v ? u : null;
   }, timeoutMs, 1000);
   return {
     ms: got.ms, status: got.value?.status ?? null, latestVersion: got.value?.latestVersion ?? null, notice: got.value?.nodeNotice ?? got.value?.notice ?? null,
-    stagedSha256Matches: shaOrNull(STAGED) === BUILT[id].sha256, uptimeS: (await supStatus())?.encoder?.uptimeS ?? null, fetched: fetchedSince(since),
+    stagedSha256Matches: shaOrNull(STAGED) === exeShaOf(id), uptimeS: (await supStatus())?.encoder?.uptimeS ?? null, fetched: fetchedSince(since),
   };
 }
 /** 3.2.x's staging fetched `id`'s exe and its checksum and nothing else: not the ZIP it requires, no manifest, no part. */
-const fetchedOnlyTheExeAndItsChecksum = (staged, id) => sameSet(staged.fetched, [`200 /${id}/${exeName(VARIANTS[id].version)}`, `200 /${id}/${exeName(VARIANTS[id].version)}.sha256`]);
+const fetchedOnlyTheExeAndItsChecksum = (staged, id) => sameSet(staged.fetched, [`200 /${id}/${exeName(versionOf(id))}`, `200 /${id}/${exeName(versionOf(id))}.sha256`]);
 
 /** M1 and P1 on one 3.2.2 install moved at the planned break, then M2 on a second one moved by Update Now. */
 async function runFrom322(r) {
   r.checks = {};
+  if (BRIDGE_ROLE === 'past') {
+    throw new Skip(`dist is ${VERSION}, past the bridge ${BRIDGE_VERSION}: a ${V322} now moves through the released ${BRIDGE_VERSION}, which this run does not have`);
+  }
   const { zip, facts } = await releaseZip(`v${V322}`, V322_CACHE);
   r.v322 = facts;
   r.checks.v322ZipMatchesItsChecksum = facts.match;
@@ -2010,7 +2021,7 @@ async function runFrom322(r) {
 async function moveAtTheBreak(r, zip, startup) {
   const c = r.checks;
   const m = r.M1 = {};
-  const env = { STREAMLOOP_TEST_RELEASES: writeReleases('from322', FROM322_IDS, { bridges: ['next-minor'] }), STREAMLOOP_TEST_BREAK_AT_S: String(BREAK_AT_S), STREAMLOOP_TEST_STARTUP_DIR: startup };
+  const env = { STREAMLOOP_TEST_RELEASES: writeReleases('from322', FROM322_IDS, { bridges: [BRIDGE_ID] }), STREAMLOOP_TEST_BREAK_AT_S: String(BREAK_AT_S), STREAMLOOP_TEST_STARTUP_DIR: startup };
   const { i, bat } = await zipInstall(r, zip, { env, label: 'from322', updates: true });
   m.install = i;
   const w = r.watch = startWatch();
@@ -2021,7 +2032,7 @@ async function moveAtTheBreak(r, zip, startup) {
   m.registrationBefore = await registration();
 
   // 3.2.2's first check, 30 s after its start, stages the bridge's exe; it lands at 300 s of encoder uptime.
-  const staged = m.staged = await waitExeStaged('next-minor', i.tStart);
+  const staged = m.staged = await waitExeStaged(BRIDGE_ID, i.tStart);
   const configBefore = readJson(CONFIG);
   const before = await snapshot();
   const landing = m.landing = await onAirLanding(r, w, startProbe(), VM0, 'from322 break', before, { ctx, windowOpen: false });
@@ -2033,7 +2044,7 @@ async function moveAtTheBreak(r, zip, startup) {
   const keeperRow = w.rows.find((x) => x.kind === 'keeper' && x.t >= L.tStart && x.v?.controlPid != null);
   const kept = keeperRow?.v ?? null;
   const supsAtConfirm = aw.samples.find((s) => s.t >= (tOk ?? Infinity))?.supervisors ?? null;
-  const saved = await waitFor('the bridge\'s manifest saved', async () => (readText(SAVED_MANIFEST) === servedManifest('next-minor').bytes.toString('utf8') ? true : null), 60_000, 1000);
+  const saved = await waitFor('the bridge\'s manifest saved', async () => (readText(SAVED_MANIFEST) === servedManifest(BRIDGE_ID).bytes.toString('utf8') ? true : null), 60_000, 1000);
   const sNow = installCensus(await underS());
   const k = sNow.keepers.find((p) => p.ProcessId === kept?.keeperPid) ?? null;
   const keeper = k && { pid: k.ProcessId, exe: k.ExecutablePath, cmd: k.CommandLine };
@@ -2044,7 +2055,8 @@ async function moveAtTheBreak(r, zip, startup) {
     firstControlSeenUnderStartBat: aw.samples.some((s) => s.controls.some((x) => x.pid === first && x.parent === bat.pid)),
     batExit: bat.exitCode, batEndedAfterConfirmMs: rel(bat.exitedAt, tOk), keeper, keeperStartedControlAfterConfirmMs: rel(keeperRow?.t ?? null, tOk), record: kept,
     supervisorsAtConfirm: supsAtConfirm, now: { keepers: ids(sNow.keepers), controls: sNow.controls.map((p) => ({ pid: p.ProcessId, parent: p.ParentProcessId })), startBats: ids(sNow.startBats), supervisors: ids(sNow.supervisors) },
-    gap: gapStats(tOk ?? L.tStart, Date.now()), console: consoleOf('from322').trim().split(/\r?\n/).slice(-6),
+    // From 2 s before the confirmation or START.bat's end, whichever came first, as the watch may see either late.
+    gap: gapStats(Math.min(tOk ?? L.tStart, bat.exitedAt ?? Infinity) - 2000, Date.now()), console: consoleOf('from322').trim().split(/\r?\n/).slice(-6),
     filesAfterTheFirstKeeperStart: { startBat: existsSync(START_BAT), readme: existsSync(README) },
     filesGoneAfterConfirmMs: rel(tOk === null ? null : when(w, 'files', tOk, (v) => v && !v.startBat && !v.readme), tOk),
   };
@@ -2054,7 +2066,6 @@ async function moveAtTheBreak(r, zip, startup) {
   const oldGone = await waitFor('streamloop.exe.old gone after the move', async () => (!existsSync(EXE_OLD) ? true : null), OLD_GONE_WITHIN_MS + 20_000, 500);
   h.exeOldGoneAfterConfirmMs = rel(oldGone.value ? when(w, 'files', tOk ?? L.tStart, (v) => v && !v.old) : null, tOk);
   m.registration = await registration();
-  const e = m.registration.entry ?? {};
   m.registrationLines = controlLog().split(/\r?\n/).filter((l) => l.includes('Checked the entry in Settings, Apps'));
   // 3.3.0's load writes the config back without autoOpenAdmin, which its schema dropped; every other setting stays.
   m.configDiff = configDiff(configBefore, readJson(CONFIG));
@@ -2066,15 +2077,15 @@ async function moveAtTheBreak(r, zip, startup) {
     v322Live: i.versions.exe === V322 && i.versions.supervisor === V322 && i.versions.control === V322 && i.shipped.startBat && i.shipped.readme,
     appStarted: seen.value === true,
     nothingRegisteredBefore: nothingRegistered(m.registrationBefore),
-    stagedTheBridgeExeBeforeTheBreak: staged.stagedSha256Matches && fetchedOnlyTheExeAndItsChecksum(staged, 'next-minor') && staged.uptimeS !== null && staged.uptimeS < BREAK_AT_S,
+    stagedTheBridgeExeBeforeTheBreak: staged.stagedSha256Matches && fetchedOnlyTheExeAndItsChecksum(staged, BRIDGE_ID) && staged.uptimeS !== null && staged.uptimeS < BREAK_AT_S,
     landedAtTheBreak: landing.times.uptimeAtLandingS !== null && landing.times.uptimeAtLandingS >= BREAK_AT_S && landing.times.uptimeAtLandingS < BREAK_AT_S + 30,
     ...landingChecks,
     configKeptButTheDroppedKey: sameSet(m.configDiff.dropped, ['autoOpenAdmin']) && m.configDiff.added.length === 0 && m.configDiff.changed.length === 0
       && landing.after.config.keyBlobSha256 === before.config.keyBlobSha256 && landing.after.config.keySet,
     // Its log lines went to START.bat's console: the confirmation, then the move.
     confirmedUnderStartBat: tOk !== null && text.includes(CAME_UP) && text.indexOf(CAME_UP) < text.indexOf(MOVING_OFF),
-    registeredAtTheMove: e.DisplayName === 'StreamLoop' && e.DisplayVersion === VM0 && e.InstallLocation === ROOT && e.UninstallString === `"${EXE}" uninstall`
-      && m.registration.link?.target === EXE && /"outcome":"Registered"/.test(m.registrationLines[0] ?? ''),
+    registeredAtTheMove: entryOfInstall(m.registration.entry, { exe: EXE, root: ROOT, version: VM0 }) && m.registration.link?.target === EXE
+      && /"outcome":"Registered"/.test(m.registrationLines[0] ?? ''),
     // The keeper writes its wait line only when that process is still there to open; it may have exited already.
     startedDetachKeeperAfterItself: keeper !== null && first !== null && first !== ctl322 && String(keeper.exe ?? '').toLowerCase() === EXE.toLowerCase()
       && /\bkeeper --root .+ --after \d+$/.test(String(keeper.cmd ?? '').trim()) && text.includes(MOVING_OFF) && keeperStartedAgain(kept?.controlPid),
@@ -2110,7 +2121,8 @@ async function moveAtTheBreak(r, zip, startup) {
   };
   Object.assign(c, prefixed('M1', {
     startBatAndReadmeGoneByTheNextStart: m.nextStart.gone && m.nextStart.removedLines.length === 2,
-    theKeeperStartedTheNextControlProcess: back.value !== null && m.nextStart.newControlMs >= KEEPER_RESTART_MS - 500 && readJson(KEEPER_RECORD)?.keeperPid === kept?.keeperPid,
+    theKeeperStartedTheNextControlProcess: back.value !== null && m.nextStart.newControlMs >= KEEPER_RESTART_MS - 500 && m.nextStart.newControlMs <= KEEPER_RESTART_MS + 10_000
+      && readJson(KEEPER_RECORD)?.keeperPid === kept?.keeperPid,
     sameSupervisorThroughTheRestart: JSON.stringify(m.nextStart.supervisors) === JSON.stringify(supsAtConfirm) && stayedUp(m.nextStart.gap, 'M1 next start'),
   }));
 
@@ -2159,13 +2171,13 @@ async function moveAtTheBreak(r, zip, startup) {
 async function moveUnderAnOpenStartBat(r, zip, startup) {
   const c = r.checks;
   const m = r.M2 = {};
-  const env = { STREAMLOOP_TEST_RELEASES: writeReleases('from322-m2', ['next-minor'], { bridges: ['next-minor'] }), STREAMLOOP_TEST_STARTUP_DIR: startup };
+  const env = { STREAMLOOP_TEST_RELEASES: writeReleases('from322-m2', FROM322_IDS.filter((id) => id === BRIDGE_ID), { bridges: [BRIDGE_ID] }), STREAMLOOP_TEST_STARTUP_DIR: startup };
   const { i, bat } = await zipInstall(r, zip, { env, label: 'from322-m2', updates: false, holdPause: true });
   m.install = i;
   const w = r.watch = startWatch();
   const aw = r.appWatch = startAppWatch();
   m.offered = (await checkOffers(VM0))?.latestVersion ?? null;
-  m.staged = await waitExeStaged('next-minor', i.tStart, 120_000);
+  m.staged = await waitExeStaged(BRIDGE_ID, i.tStart, 120_000);
   const tApply = Date.now();
   m.apply = (await api('POST', '/update/apply')).status;
   const L = await followLanding(w, VM0, { from: tApply, label: 'M2' });
@@ -2188,7 +2200,7 @@ async function moveUnderAnOpenStartBat(r, zip, startup) {
   };
   const o = m.whileOpen;
   Object.assign(c, prefixed('M2', {
-    movedByUpdateNow: m.offered === VM0 && m.staged.stagedSha256Matches && fetchedOnlyTheExeAndItsChecksum(m.staged, 'next-minor') && m.apply === 200
+    movedByUpdateNow: m.offered === VM0 && m.staged.stagedSha256Matches && fetchedOnlyTheExeAndItsChecksum(m.staged, BRIDGE_ID) && m.apply === 200
       && L.result?.result === 'ok' && L.result?.to === VM0,
     handedOverWhileStartBatWaitsAtItsPause: first !== null && first !== ctl322 && o.batRunning && keeperStartedAgain(kept?.controlPid)
       && o.controls.length === 1 && o.controls[0].parent === kept?.keeperPid && textOpen.includes(MOVING_OFF) && textOpen.includes('StreamLoop stopped.'),
@@ -2614,20 +2626,28 @@ function distIsStale() {
   return newer;
 }
 
-/** The bridge assets beside `id`'s exe in the serve folder, made by the release build's own writeBridge from the base's
- *  parts: the ZIP that 3.2.x's updater requires and never downloads, its checksum and the exe's. */
+/** The bridge assets beside `id`'s exe in the serve folder: the ZIP that 3.2.x's updater requires and never
+ *  downloads, its checksum and the exe's. For the base, dist's own, as the release uploads them; for a test build,
+ *  made by the release build's own writeBridge from the base's parts. */
 async function makeBridge(id) {
-  const v = VARIANTS[id].version;
+  const v = versionOf(id);
   const dir = join(SERVE, id);
-  const files = layOutParts({ parts: BASE.parts, partsDirs: defaultPartsDirs(SERVE), dest: join(WORK, 'bridge-files') });
-  try {
-    await writeBridge(dir, v, exeName(v), files);
-  } finally {
-    rmSync(files, { recursive: true, force: true });
+  if (id === 'base') {
+    for (const f of bridgeAssets(v)) {
+      if (!existsSync(join(DIST, f))) throw new Stop(`dist is the bridge ${v} but has no ${f}: npm run build:release first`);
+      copyFileSync(join(DIST, f), join(dir, f));
+    }
+  } else {
+    const files = layOutParts({ parts: BASE.parts, partsDirs: defaultPartsDirs(SERVE), dest: join(WORK, 'bridge-files') });
+    try {
+      await writeBridge(dir, v, exeName(v), files);
+    } finally {
+      rmSync(files, { recursive: true, force: true });
+    }
   }
   const [zipName, zipSum, exeSum] = bridgeAssets(v);
   const facts = { id, version: v, zip: zipName, bytes: statSync(join(dir, zipName)).size, zipChecksum: readText(join(dir, zipSum))?.trim() ?? null, exeChecksum: readText(join(dir, exeSum))?.trim() ?? null };
-  if (facts.exeChecksum?.split(/\s+/)[0] !== BUILT[id].sha256) throw new Stop(`${exeSum} does not name the ${id} build`);
+  if (facts.exeChecksum?.split(/\s+/)[0] !== exeShaOf(id)) throw new Stop(`${exeSum} does not name the ${id} build`);
   note('made the bridge assets', facts);
   return facts;
 }
@@ -2707,12 +2727,13 @@ const stale = distIsStale();
 if (stale.length) { note('dist is older than the code it is built from: npm run build:release first', { newer: stale.slice(0, 10) }); process.exit(2); }
 if ((await exeVersion(DIST_EXE)) !== VERSION) { note(`dist's exe does not print ${VERSION}`); process.exit(2); }
 BASE = prepareBase({ dist: DIST, serve: SERVE });
-const buildIds = [...BUILD_IDS, ...(arg === 'build' || names.includes('from322') ? FROM322_IDS : [])];
+const wantsFrom322 = (arg === 'build' || names.includes('from322')) && BRIDGE_ROLE !== 'past';
+const buildIds = [...BUILD_IDS, ...(wantsFrom322 ? FROM322_IDS : [])];
 BUILT = await buildVariants({ repo: REPO, serve: SERVE, ids: buildIds }).catch((err) => { note('the test builds failed', { error: String(err?.message ?? err) }); process.exit(2); });
 SLATES = await buildSlates({ source: join(BASE.partsDir, assetOf(baseSlate())), serve: SERVE, versions: [...new Set(buildIds.filter((id) => VARIANTS[id].slate).map((id) => VARIANTS[id].version))] })
   .catch((err) => { note('the slates could not be made', { error: String(err?.message ?? err) }); process.exit(2); });
 summary.builds = BUILT;
-if (buildIds.includes('next-minor')) summary.bridge = await makeBridge('next-minor').catch((err) => { note('the bridge assets could not be made', { error: String(err?.message ?? err) }); process.exit(2); });
+if (wantsFrom322) summary.bridge = await makeBridge(BRIDGE_ID).catch((err) => { note('the bridge assets could not be made', { error: String(err?.message ?? err) }); process.exit(2); });
 /** Whether `launch` can break away from the jobs this harness runs in, one hop out. */
 const BREAKAWAY = await breakawayProbe();
 summary.breakaway = BREAKAWAY;

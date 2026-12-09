@@ -41,7 +41,7 @@ if (!['A', 'B', 'C', 'freeze', 'treekill', 'smoke'].includes(RUN) || !Number.isI
   process.exit(2);
 }
 const REPO = fileURLToPath(new URL('../..', import.meta.url));
-// Autostart goes to a test key and a temp Startup folder, never the user's own entries.
+// Autostart, the Uninstall entry and the Start menu link go to a test key and a temp folder, never the user's own.
 installSandbox();
 const TOOLS = join(REPO, 'spikes', 'tools');
 const KEY = 'live_DUMMYKEY_stage3';
