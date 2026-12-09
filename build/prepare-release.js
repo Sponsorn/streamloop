@@ -39,6 +39,7 @@ import { BRIDGE_ZIP_LAYOUT } from './release-layout.js';
 import {
   buildManifest, checkPreviousManifest, makeTestKeyPair, partAssetName, publicKeyB64FromPem, releaseOutputs, reusedTokenServer, sameKey,
   signManifest, staleOutputs, uploadLines, verifiedPreviousManifest, checkTokenServerVersion, tokenServerChanged, tokenServerVersion,
+  withoutRustflags,
 } from './manifest.mjs';
 
 // Every part's bytes change only on purpose: each download is checked against its SHA-256 and a mismatch fails the build.
@@ -176,8 +177,7 @@ async function main() {
   mkdirSync(WORK, { recursive: true });
   mkdirSync(PARTS, { recursive: true });
 
-  // RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS would override the .cargo/config.toml files and drop +crt-static, so cargo runs without them.
-  const { RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, ...cargoEnv } = process.env;
+  const cargoEnv = withoutRustflags(process.env);
   console.log('streamloop.exe...');
   execSync('cargo build --release -p streamloop', { cwd: ROOT, env: cargoEnv, stdio: 'inherit', windowsHide: true });
   const builtExe = join(ROOT, 'target', 'release', 'streamloop.exe');

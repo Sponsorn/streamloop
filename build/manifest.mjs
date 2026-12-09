@@ -211,3 +211,10 @@ export function staleOutputs(names) {
   const own = ['streamloop', 'parts', 'work', 'upload.txt', 'TEST-SIGNED', 'test-release-key.txt'];
   return names.filter((n) => n.startsWith('streamloop-v') || own.includes(n));
 }
+
+/** `env` without RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS in any case (Windows reads variable names without regard to
+ *  case): either would override the .cargo/config.toml files and drop +crt-static. */
+export function withoutRustflags(env) {
+  const dropped = ['RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS'];
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !dropped.includes(name.toUpperCase())));
+}

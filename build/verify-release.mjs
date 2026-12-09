@@ -93,7 +93,7 @@ export function checkPartFiles(dist, version, manifest) {
   return { hosted, notes };
 }
 
-/** Throws when the exe at `path` imports a Visual C++ runtime DLL, or is no PE image. `name` is what the message calls the file. */
+/** Throws when the exe at `path` imports or delay-loads a Visual C++ runtime DLL, or is no PE image. `name` is what the message calls the file. */
 export function checkOwnCRuntime(path, name = basename(path)) {
   let dlls;
   try {

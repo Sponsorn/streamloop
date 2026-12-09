@@ -225,6 +225,17 @@ describe('checkOwnCRuntime', () => {
     expect(check).toThrow('parts\\streamloop-pot-1.0.0.exe (supervisor\\streamloop-pot.exe) imports MSVCP140.dll and vcruntime140_1.dll,');
   });
 
+  test('refuses an exe that only delay-loads VCRUNTIME140.dll', () => {
+    // Arrange
+    const exe = exeFile('streamloop-v3.3.1.exe', fakePe(['KERNEL32.dll'], { delayed: ['VCRUNTIME140.dll'] }));
+
+    // Act
+    const check = () => checkOwnCRuntime(exe);
+
+    // Assert
+    expect(check).toThrow('streamloop-v3.3.1.exe imports VCRUNTIME140.dll,');
+  });
+
   test('passes an exe that imports only Windows DLLs', () => {
     // Arrange
     const exe = exeFile('streamloop-v3.3.1.exe', fakePe(['KERNEL32.dll', 'USER32.dll', 'ntdll.dll']));

@@ -18,6 +18,7 @@ import {
   checkTokenServerVersion,
   tokenServerChanged,
   tokenServerVersion,
+  withoutRustflags,
   RELEASE_DOWNLOAD_BASE,
 } from '../manifest.mjs';
 import { PART_PATHS } from '../release-layout.js';
@@ -480,5 +481,19 @@ describe('tokenServerVersion', () => {
     // Act + Assert
     expect(tokenServerVersion(toml)).toBe('1.0.0');
     expect(tokenServerVersion('[package]\nname = "streamloop-pot"\n')).toBeNull();
+  });
+});
+
+describe('withoutRustflags', () => {
+  test('drops RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS whatever their case and keeps every other variable', () => {
+    // Arrange
+    const env = { RUSTFLAGS: '-C a', RustFlags: '-C b', cargo_encoded_rustflags: '-C c', Path: 'C:/bin', STREAMLOOP_BUILD_VERSION: '3.3.1', CARGO_HOME: 'C:/cargo' };
+
+    // Act
+    const cleaned = withoutRustflags(env);
+
+    // Assert
+    expect(cleaned).toEqual({ Path: 'C:/bin', STREAMLOOP_BUILD_VERSION: '3.3.1', CARGO_HOME: 'C:/cargo' });
+    expect(env.RustFlags).toBe('-C b');
   });
 });
