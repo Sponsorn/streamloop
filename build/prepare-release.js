@@ -18,7 +18,8 @@
  * `verify-release.mjs dist --release` refuses. The previous release's manifest, read with `gh`, tells which parts
  * are already hosted; with none readable every part is new. Its signature is checked against the release key once
  * the exe is built, and a manifest that is not signed by it, or that lists a url installs refuse, stops the build.
- * When the token server's version did not move, that release's token server ships again in place of the fresh build.
+ * When the token server's version did not move, that release's token server ships again in place of the fresh build,
+ * so a change to tokenserver/ or vendor/tiny_http/ since that release's tag with no version bump stops the build.
  *
  * Before anything is built, every release file of any version (streamloop-v*), parts\, work\ and the build's marks
  * go from dist\; anything else there stays.
@@ -36,7 +37,7 @@ import { pipeline } from 'stream/promises';
 import { BRIDGE_ZIP_LAYOUT } from './release-layout.js';
 import {
   buildManifest, checkPreviousManifest, makeTestKeyPair, partAssetName, publicKeyB64FromPem, releaseOutputs, reusedTokenServer, sameKey,
-  signManifest, staleOutputs, uploadLines, verifiedPreviousManifest,
+  signManifest, staleOutputs, uploadLines, verifiedPreviousManifest, checkTokenServerVersion, tokenServerVersion,
 } from './manifest.mjs';
 
 // Every part's bytes change only on purpose: each download is checked against its SHA-256 and a mismatch fails the build.
@@ -72,31 +73,56 @@ const PARTS = join(DIST, 'parts');
 const WORK = join(DIST, 'work');
 
 /**
- * The newest non-draft release's manifest bytes and signature (null when it has none), not yet verified; null, with
- * the reason printed, when no manifest can be read, and every part is then new.
- * @returns {{ asset: string, tag: string, bytes: Buffer, signature: string | null } | null}
+ * The newest non-draft release's tag, and the newest manifest's bytes and signature (null when its release has none),
+ * not yet verified; `manifest` is null when no release has one, and every part is then new. Null, with the reason
+ * printed, when `gh` cannot be read.
+ * @returns {{ newest: string | null, manifest: { asset: string, tag: string, bytes: Buffer, signature: string | null } | null } | null}
  */
-function fetchPreviousManifest() {
+function fetchPreviousRelease() {
   const gh = (args, encoding = 'utf-8') => execFileSync('gh', args, { encoding, maxBuffer: 1 << 26, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   try {
-    const releases = JSON.parse(gh(['release', 'list', '--limit', '30', '--json', 'tagName,isDraft']));
-    for (const { tagName, isDraft } of releases) {
-      if (isDraft) continue;
+    const releases = JSON.parse(gh(['release', 'list', '--limit', '30', '--json', 'tagName,isDraft'])).filter((r) => !r.isDraft);
+    const newest = releases[0]?.tagName ?? null;
+    for (const { tagName } of releases) {
       const { assets } = JSON.parse(gh(['release', 'view', tagName, '--json', 'assets']));
       const asset = assets.find((a) => /^streamloop-v.+\.json$/.test(a.name));
       if (!asset) continue;
       console.log(`Previous manifest: ${asset.name} of ${tagName}`);
       const download = (name, encoding) => gh(['release', 'download', tagName, '--pattern', name, '--output', '-'], encoding);
       const hasSignature = assets.some((a) => a.name === `${asset.name}.sig`);
-      return { asset: asset.name, tag: tagName, bytes: download(asset.name, 'buffer'), signature: hasSignature ? download(`${asset.name}.sig`) : null };
+      return { newest, manifest: { asset: asset.name, tag: tagName, bytes: download(asset.name, 'buffer'), signature: hasSignature ? download(`${asset.name}.sig`) : null } };
     }
+    console.log('No release has a manifest yet: every part is new.');
+    return { newest, manifest: null };
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     console.log(`Could not read the previous release's manifest (${reason.split('\n')[0]}): every part is new.`);
     return null;
   }
-  console.log('No release has a manifest yet: every part is new.');
-  return null;
+}
+
+/** Whether tokenserver/ or vendor/tiny_http/ changed between `tag` and HEAD, and the token server's version at `tag`. */
+function tokenServerSince(tag) {
+  const git = (args) => execFileSync('git', args, { cwd: ROOT, encoding: 'utf-8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  try {
+    git(['rev-parse', '--verify', '--quiet', `${tag}^{commit}`]);
+  } catch {
+    throw new Error(`git does not know ${tag}, the previous release's tag, so the build cannot tell whether the token server changed since it. Run git fetch --tags, then build again.`);
+  }
+  let changed = false;
+  try {
+    git(['diff', '--quiet', tag, 'HEAD', '--', 'tokenserver', 'vendor/tiny_http']);
+  } catch (err) {
+    if (err?.status !== 1) throw err;
+    changed = true;
+  }
+  let previousVersion = null;
+  try {
+    previousVersion = tokenServerVersion(git(['show', `${tag}:tokenserver/Cargo.toml`]));
+  } catch {
+    // That release had no token server of its own.
+  }
+  return { changed, previousVersion };
 }
 
 /** Downloads one asset of a GitHub release to `dest`, over a file already there. */
@@ -114,7 +140,7 @@ async function main() {
 
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf-8'));
   const version = pkg.version;
-  const potVersion = readFileSync(join(ROOT, 'tokenserver', 'Cargo.toml'), 'utf-8').match(/^version = "(\d+\.\d+\.\d+)"/m)?.[1];
+  const potVersion = tokenServerVersion(readFileSync(join(ROOT, 'tokenserver', 'Cargo.toml'), 'utf-8'));
   if (!potVersion) throw new Error('no version line in tokenserver/Cargo.toml');
   const outputs = releaseOutputs(version);
   const exeFilename = `streamloop-v${version}.exe`;
@@ -139,7 +165,15 @@ async function main() {
     console.log('STREAMLOOP_SIGNING_KEY is not set: signing with a throwaway key. This build cannot be released.\n');
   }
 
-  const fetched = fetchPreviousManifest();
+  const release = fetchPreviousRelease();
+  const fetched = release?.manifest ?? null;
+  // Against the release whose manifest is read, else the newest one, before anything is built.
+  const since = fetched?.tag ?? release?.newest;
+  if (since) {
+    checkTokenServerVersion({ tag: since, ...tokenServerSince(since), version: potVersion });
+  } else {
+    console.log('No earlier release could be read, so the token server ships fresh and is not compared with one.');
+  }
 
   // An earlier build's manifest left in dist would be the one verify-release checks, whatever its version.
   mkdirSync(DIST, { recursive: true });

@@ -15,6 +15,8 @@ import {
   urlIsPlain,
   checkPreviousManifest,
   verifiedPreviousManifest,
+  checkTokenServerVersion,
+  tokenServerVersion,
   RELEASE_DOWNLOAD_BASE,
 } from '../manifest.mjs';
 import { PART_PATHS } from '../release-layout.js';
@@ -381,5 +383,42 @@ describe('verifiedPreviousManifest', () => {
     // Assert
     expect(read).toThrow("is not signed by StreamLoop's release key");
     expect(read).toThrow('streamloop-v3.3.0.json.sig');
+  });
+});
+
+describe('checkTokenServerVersion', () => {
+  test('a token server changed since the previous release at the same version stops the build and asks for a bump', () => {
+    // Act
+    const check = () => checkTokenServerVersion({ tag: 'v3.3.0', changed: true, previousVersion: '1.0.0', version: '1.0.0' });
+
+    // Assert
+    expect(check).toThrow('v3.3.0');
+    expect(check).toThrow("Bump the token server's version");
+  });
+
+  test('a token server changed with its version moved builds', () => {
+    // Act + Assert
+    expect(() => checkTokenServerVersion({ tag: 'v3.3.0', changed: true, previousVersion: '1.0.0', version: '1.0.1' })).not.toThrow();
+  });
+
+  test('a token server unchanged since the previous release builds at the same version', () => {
+    // Act + Assert
+    expect(() => checkTokenServerVersion({ tag: 'v3.3.0', changed: false, previousVersion: '1.0.0', version: '1.0.0' })).not.toThrow();
+  });
+
+  test('a token server with no version line at the previous release builds', () => {
+    // Act + Assert
+    expect(() => checkTokenServerVersion({ tag: 'v3.0.5', changed: true, previousVersion: null, version: '1.0.0' })).not.toThrow();
+  });
+});
+
+describe('tokenServerVersion', () => {
+  test("reads the package's version line and nothing else", () => {
+    // Arrange
+    const toml = '[package]\nname = "streamloop-pot"\nversion = "1.0.0"\n\n[dependencies.tiny_http]\nversion = "0.12.0"\n';
+
+    // Act + Assert
+    expect(tokenServerVersion(toml)).toBe('1.0.0');
+    expect(tokenServerVersion('[package]\nname = "streamloop-pot"\n')).toBeNull();
   });
 });

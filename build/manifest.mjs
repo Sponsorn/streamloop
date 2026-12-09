@@ -170,6 +170,22 @@ export function reusedTokenServer(previous, built) {
   return { tag: match[1], asset: decodeURIComponent(match[2]), url: listed.url, sha256: listed.sha256, size: listed.size };
 }
 
+/** The version line of a tokenserver/Cargo.toml's package, or null when it has none. */
+export function tokenServerVersion(cargoToml) {
+  return cargoToml.match(/^version = "(\d+\.\d+\.\d+)"/m)?.[1] ?? null;
+}
+
+/**
+ * Throws when tokenserver/ or vendor/tiny_http/ changed since the previous release while the token server's version
+ * did not, since the build would then ship that release's token server again in place of the change.
+ * @param {{ tag: string, changed: boolean, previousVersion: string | null, version: string }} since
+ */
+export function checkTokenServerVersion({ tag, changed, previousVersion, version }) {
+  if (changed && previousVersion === version) {
+    throw new Error(`The token server's code (tokenserver/ or vendor/tiny_http/) changed since ${tag}, but its version in tokenserver/Cargo.toml is still ${version}. Bump the token server's version there and run cargo build in tokenserver/ so its Cargo.lock follows, then build again.`);
+  }
+}
+
 /** What a build removes from dist before it starts: every release file (`streamloop-v*`, the bridge's ZIP and
  *  checksums among them) whatever its version, its own folders and marks. Anything else in dist stays. */
 export function staleOutputs(names) {
