@@ -3,7 +3,8 @@
 //! is confirmed it hands the running control process over to a keeper started from the new exe, since a landing
 //! renamed its own exe to `streamloop.exe.old`.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -37,6 +38,13 @@ const HANDOVER_RETRY_AFTER: Duration = Duration::from_secs(600);
 /// the report plus its exit.
 const MUTEX_WAIT: Duration = Duration::from_secs(30);
 const MUTEX_CHECK_EVERY: Duration = Duration::from_millis(250);
+const SUPERVISOR_PORT: u16 = 4417;
+/// How long the supervisor gets to let go of its port after the shutdown, as in the control process's landing.
+const SUPERVISOR_STOP_WAIT: Duration = Duration::from_secs(20);
+const SUPERVISOR_CHECK_EVERY: Duration = Duration::from_millis(500);
+const SUPERVISOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+const SUPERVISOR_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+const STOPPING_THE_STREAM: &str = "Stopping the stream of the updated StreamLoop, so the previous version's files can be put back.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct KeeperArgs {
@@ -126,14 +134,22 @@ pub trait Successor {
     fn end(&mut self);
 }
 
-/// What the loop works with, so tests can answer instead of the disk, the clock, the control process and the keeper a
-/// hand-over starts.
+/// Whatever answers on the supervisor's port, which the rollback after a crash stops first.
+pub trait SupervisorPort {
+    fn answers(&self) -> bool;
+    /// Asks it to shut down, as the control process does.
+    fn shut_down(&self) -> io::Result<()>;
+}
+
+/// What the loop works with, so tests can answer instead of the disk, the clock, the control process, the keeper a
+/// hand-over starts and the supervisor.
 pub struct Keeper<'a> {
     pub layout: &'a Layout,
     pub starter: &'a dyn ControlStarter,
     /// `None` on a dev root, where the keeper never hands over (see `successor_for`).
     pub successor: Option<&'a dyn SuccessorStarter>,
     pub fs: &'a dyn Fs,
+    pub supervisor: &'a dyn SupervisorPort,
     pub sleep: &'a dyn Fn(Duration),
     pub now: &'a dyn Fn() -> SystemTime,
 }
@@ -181,6 +197,7 @@ pub fn keeper_main(args: Vec<String>) -> i32 {
         starter: &starter,
         successor: successor_for(starter.dev_root.as_deref(), &successor),
         fs: &RealFs,
+        supervisor: &LocalSupervisor(SUPERVISOR_PORT),
         sleep: &std::thread::sleep,
         now: &SystemTime::now,
     };
@@ -470,6 +487,7 @@ fn roll_back_after_crash(k: &Keeper<'_>) -> bool {
     }
     // A record that does not read names no parts, so only the exe goes back, as `START.bat` did.
     let record = record.unwrap_or_default();
+    stop_supervisor(k);
     match update_files::swap_back(k.fs, l, &record) {
         Ok(()) => {
             update_files::keep_rolled_back(k.fs, l, &record);
@@ -481,6 +499,30 @@ fn roll_back_after_crash(k: &Keeper<'_>) -> bool {
             false
         }
     }
+}
+
+/// The new version's supervisor may still run and hold a part open (a feeder airing the slate), and Windows refuses to
+/// rename a file held open. It is asked to shut down and gets 20 s to let go of its port; one still up is left, since a
+/// rename it refuses is undone and the next crash tries again.
+fn stop_supervisor(k: &Keeper<'_>) {
+    if !k.supervisor.answers() {
+        return;
+    }
+    log(k, STOPPING_THE_STREAM);
+    if let Err(e) = k.supervisor.shut_down() {
+        log(k, &format!("[WARN] The stream could not be asked to stop ({e}), so the previous version is put back anyway."));
+        return;
+    }
+    let mut waited = Duration::ZERO;
+    while k.supervisor.answers() {
+        if waited >= SUPERVISOR_STOP_WAIT {
+            log(k, "[WARN] The stream was still running 20 seconds later, so the previous version is put back anyway.");
+            return;
+        }
+        (k.sleep)(SUPERVISOR_CHECK_EVERY);
+        waited += SUPERVISOR_CHECK_EVERY;
+    }
+    log(k, "The stream has stopped.");
 }
 
 fn save(k: &Keeper<'_>, record: &KeeperRecord) {
@@ -578,6 +620,44 @@ impl Successor for std::process::Child {
     fn end(&mut self) {
         let _ = self.kill();
         let _ = self.wait();
+    }
+}
+
+/// The supervisor on `127.0.0.1:PORT`, asked as the control process asks it: its own loopback address as Host and no
+/// Origin, either of which it would refuse.
+pub struct LocalSupervisor(pub u16);
+
+impl LocalSupervisor {
+    fn connect(&self) -> io::Result<TcpStream> {
+        TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.0)), SUPERVISOR_CONNECT_TIMEOUT)
+    }
+}
+
+impl SupervisorPort for LocalSupervisor {
+    fn answers(&self) -> bool {
+        self.connect().is_ok()
+    }
+
+    fn shut_down(&self) -> io::Result<()> {
+        let mut stream = self.connect()?;
+        stream.set_read_timeout(Some(SUPERVISOR_REPLY_TIMEOUT))?;
+        stream.set_write_timeout(Some(SUPERVISOR_REPLY_TIMEOUT))?;
+        let port = self.0;
+        write!(stream, "POST /shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")?;
+        let mut reply = Vec::new();
+        let mut chunk = [0u8; 256];
+        while !reply.windows(2).any(|w| w == b"\r\n") {
+            match stream.read(&mut chunk)? {
+                0 => break,
+                n => reply.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let status = String::from_utf8_lossy(&reply).lines().next().unwrap_or_default().to_string();
+        if status.split_whitespace().nth(1) == Some("200") {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("it answered {status:?}")))
+        }
     }
 }
 

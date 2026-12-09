@@ -416,11 +416,75 @@ impl Fs for RefusesOnce {
     }
 }
 
+/// A supervisor port where nothing answers.
+struct NoSupervisor;
+
+impl SupervisorPort for NoSupervisor {
+    fn answers(&self) -> bool {
+        false
+    }
+
+    fn shut_down(&self) -> io::Result<()> {
+        panic!("nothing answered, so nothing is asked to shut down")
+    }
+}
+
+/// A supervisor that answers until the keeper has slept `stops_after` since its shutdown, or never.
+struct ScriptedSupervisor {
+    stops_after: Option<Duration>,
+    slept_since_shutdown: Mutex<Option<Duration>>,
+    /// The exe each shutdown found in place, so a test can tell whether it came before the swap.
+    shutdowns: Mutex<Vec<Option<String>>>,
+    exe: PathBuf,
+}
+
+impl ScriptedSupervisor {
+    fn new(l: &Layout, stops_after: Option<Duration>) -> ScriptedSupervisor {
+        ScriptedSupervisor { stops_after, slept_since_shutdown: Mutex::new(None), shutdowns: Mutex::new(Vec::new()), exe: l.exe.clone() }
+    }
+
+    fn slept(&self, d: Duration) {
+        if let Some(slept) = self.slept_since_shutdown.lock().unwrap().as_mut() {
+            *slept += d;
+        }
+    }
+}
+
+impl SupervisorPort for ScriptedSupervisor {
+    fn answers(&self) -> bool {
+        match (*self.slept_since_shutdown.lock().unwrap(), self.stops_after) {
+            (Some(slept), Some(after)) => slept < after,
+            _ => true,
+        }
+    }
+
+    fn shut_down(&self) -> io::Result<()> {
+        self.shutdowns.lock().unwrap().push(text(&self.exe));
+        *self.slept_since_shutdown.lock().unwrap() = Some(Duration::ZERO);
+        Ok(())
+    }
+}
+
 /// Runs `f` on a keeper of `l` with `script` and `fs`, the clock stopped at `at()`; also returns the waits.
 fn with_keeper<R>(l: &Layout, script: &Script, fs: &dyn Fs, f: impl FnOnce(&Keeper<'_>) -> R) -> (R, Vec<Duration>) {
+    with_supervisor(l, script, fs, &NoSupervisor, &|_| {}, f)
+}
+
+/// `with_keeper` with `supervisor` on the supervisor's port; `on_sleep` hears every wait.
+fn with_supervisor<R>(
+    l: &Layout,
+    script: &Script,
+    fs: &dyn Fs,
+    supervisor: &dyn SupervisorPort,
+    on_sleep: &dyn Fn(Duration),
+    f: impl FnOnce(&Keeper<'_>) -> R,
+) -> (R, Vec<Duration>) {
     let slept = Mutex::new(Vec::new());
-    let sleep = |d: Duration| slept.lock().unwrap().push(d);
-    let k = Keeper { layout: l, starter: script, successor: Some(&NoSuccessor), fs, sleep: &sleep, now: &at };
+    let sleep = |d: Duration| {
+        slept.lock().unwrap().push(d);
+        on_sleep(d);
+    };
+    let k = Keeper { layout: l, starter: script, successor: Some(&NoSuccessor), fs, supervisor, sleep: &sleep, now: &at };
     let out = f(&k);
     (out, slept.into_inner().unwrap())
 }
@@ -434,7 +498,7 @@ fn with_stage<R>(l: &Layout, script: &Script, successors: Option<&dyn SuccessorS
         stage.advance(d);
     };
     let now = || stage.now();
-    let k = Keeper { layout: l, starter: script, successor: successors, fs: &RealFs, sleep: &sleep, now: &now };
+    let k = Keeper { layout: l, starter: script, successor: successors, fs: &RealFs, supervisor: &NoSupervisor, sleep: &sleep, now: &now };
     let out = f(&k);
     (out, slept.into_inner().unwrap())
 }
@@ -603,6 +667,144 @@ fn a_failed_rollback_rename_keeps_landed_for_the_next_crash() {
     assert!(log.contains("[RECOVER]"), "{log}");
 }
 
+/// Holds `path` open without delete sharing, so Windows refuses to rename it, as an ffmpeg airing the slate does.
+#[cfg(windows)]
+fn hold(path: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).unwrap()
+}
+
+/// What a supervisor on a local port was asked: the head of its shutdown request, and the exe in place when it came.
+#[derive(Default)]
+struct Asked {
+    request: Option<String>,
+    exe: Option<String>,
+}
+
+/// A supervisor on `listener` that holds `held` open until `POST /shutdown` arrives, then lets go of the file and of
+/// its port and answers 200. Connections that only look whether it answers are let go. It gives up after 30 s.
+#[cfg(windows)]
+fn supervisor_holding(listener: std::net::TcpListener, held: std::fs::File, exe: PathBuf, asked: Arc<Mutex<Asked>>) {
+    use std::io::Read;
+    std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < until {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
+            }
+            let request = String::from_utf8_lossy(&request).into_owned();
+            if !request.starts_with("POST /shutdown ") {
+                continue;
+            }
+            *asked.lock().unwrap() = Asked { request: Some(request), exe: text(&exe) };
+            drop(held);
+            drop(listener);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"accepted\":true}");
+            return;
+        }
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn a_crash_rollback_shuts_the_supervisor_down_before_it_puts_back_a_part_the_supervisor_holds() {
+    // Arrange: the new version's supervisor answers on a local port and holds the new part open until it is shut down
+    let (_dir, l) = install();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = Arc::new(Mutex::new(Asked::default()));
+    let seen = asked.clone();
+    let crash = move |l: &Layout| supervisor_holding(listener, hold(&l.part(PART)), l.exe.clone(), seen);
+    let script = Script::new(&l, vec![exits_after(75, land), exits_after(1, crash), exits(0)]);
+
+    // Act
+    let (ended, _) = with_supervisor(&l, &script, &RealFs, &LocalSupervisor(port), &|_| {}, run_loop);
+
+    // Assert: asked as the control process asks, before the swap, and every file is back
+    assert_eq!(ended, 0);
+    assert_eq!(script.words(), [StartWord::First, StartWord::Restart, StartWord::Rollback]);
+    let asked = asked.lock().unwrap();
+    let request = asked.request.clone().expect("the supervisor was asked to shut down");
+    assert!(request.contains(&format!("\r\nHost: 127.0.0.1:{port}\r\n")), "{request}");
+    assert!(!request.to_ascii_lowercase().contains("\r\norigin:"), "{request}");
+    assert_eq!(asked.exe.as_deref(), Some("new exe"), "asked before the swap");
+    assert_eq!(text(&l.exe).as_deref(), Some("old exe"));
+    assert_eq!(text(&l.part(PART)).as_deref(), Some("old part"));
+    assert_eq!(text(&Layout::bad_of(&l.part(PART))).as_deref(), Some("new part"));
+    assert_eq!(LandedRecord::read(&l.rolled_back), Some(landed(false)));
+    let log = log_of(&l);
+    for line in [STOPPING_THE_STREAM, "The stream has stopped.", "[RECOVER]"] {
+        assert!(log.contains(line), "{line} is missing from:\n{log}");
+    }
+}
+
+#[test]
+fn a_crash_rollback_waits_for_the_stream_to_stop_before_the_swap() {
+    // Arrange: the new version's supervisor lets go of its port 1.5 s after the shutdown
+    let (_dir, l) = install();
+    let sup = ScriptedSupervisor::new(&l, Some(Duration::from_millis(1500)));
+    let script = Script::new(&l, vec![exits_after(75, land), exits(1), exits(0)]);
+
+    // Act
+    let (ended, slept) = with_supervisor(&l, &script, &RealFs, &sup, &|d| sup.slept(d), run_loop);
+
+    // Assert
+    assert_eq!(ended, 0);
+    assert_eq!(script.words(), [StartWord::First, StartWord::Restart, StartWord::Rollback]);
+    assert_eq!(*sup.shutdowns.lock().unwrap(), [Some("new exe".to_string())], "asked once, before the swap");
+    assert_eq!(slept, [RESTART_AFTER, SUPERVISOR_CHECK_EVERY, SUPERVISOR_CHECK_EVERY, SUPERVISOR_CHECK_EVERY, RESTART_AFTER]);
+    assert_eq!(text(&l.exe).as_deref(), Some("old exe"));
+    assert!(log_of(&l).contains("The stream has stopped."), "{}", log_of(&l));
+}
+
+#[test]
+fn a_stream_still_up_20_s_after_the_shutdown_is_left_and_the_rollback_goes_on() {
+    // Arrange: the new version's supervisor never lets go of its port
+    let (_dir, l) = install();
+    let sup = ScriptedSupervisor::new(&l, None);
+    let script = Script::new(&l, vec![exits_after(75, land), exits(1), exits(0)]);
+
+    // Act
+    let (ended, slept) = with_supervisor(&l, &script, &RealFs, &sup, &|d| sup.slept(d), run_loop);
+
+    // Assert
+    assert_eq!(ended, 0);
+    assert_eq!(script.words(), [StartWord::First, StartWord::Restart, StartWord::Rollback]);
+    assert_eq!(slept.iter().filter(|d| **d == SUPERVISOR_CHECK_EVERY).count(), 40, "{slept:?}");
+    assert_eq!(text(&l.exe).as_deref(), Some("old exe"));
+    let log = log_of(&l);
+    assert!(log.contains("[WARN] The stream was still running 20 seconds later, so the previous version is put back anyway."), "{log}");
+    assert!(log.contains("[RECOVER]"), "{log}");
+}
+
+#[test]
+fn a_crash_with_nothing_on_the_supervisors_port_rolls_back_without_a_wait() {
+    // Arrange
+    let (_dir, l) = install();
+    let script = Script::new(&l, vec![exits_after(75, land), exits(1), exits(0)]);
+
+    // Act: NoSupervisor panics on a shutdown
+    let (ended, slept) = with_keeper(&l, &script, &RealFs, run_loop);
+
+    // Assert
+    assert_eq!(ended, 0);
+    assert_eq!(slept, [RESTART_AFTER, RESTART_AFTER]);
+    assert!(!log_of(&l).contains(STOPPING_THE_STREAM), "{}", log_of(&l));
+}
+
 #[test]
 fn a_cut_off_update_only_renames_old_back() {
     // Arrange: a landing renamed the exe to `.old` and was cut off before the new one moved in
@@ -732,7 +934,7 @@ fn a_control_process_that_cannot_be_started_counts_as_a_crash() {
     let starter = FailsFirst(Script::new(&l, vec![exits(0)]), AtomicBool::new(false));
     let slept = Mutex::new(Vec::new());
     let sleep = |d: Duration| slept.lock().unwrap().push(d);
-    let k = Keeper { layout: &l, starter: &starter, successor: Some(&NoSuccessor), fs: &RealFs, sleep: &sleep, now: &at };
+    let k = Keeper { layout: &l, starter: &starter, successor: Some(&NoSuccessor), fs: &RealFs, supervisor: &NoSupervisor, sleep: &sleep, now: &at };
 
     // Act
     let ended = run_loop(&k);
@@ -1114,7 +1316,7 @@ fn an_adopting_keeper_waits_on_the_control_process_only_once_it_holds_the_mutex(
             old.lock().unwrap().take();
         }
     };
-    let k = Keeper { layout: &l, starter: &script, successor: Some(&NoSuccessor), fs: &RealFs, sleep: &sleep, now: &at };
+    let k = Keeper { layout: &l, starter: &script, successor: Some(&NoSuccessor), fs: &RealFs, supervisor: &NoSupervisor, sleep: &sleep, now: &at };
 
     // Act
     let code = keep(&k, Entry::Adopt(Box::new(control)), &panics_on_start_bat_check);
@@ -1362,7 +1564,7 @@ fn keeper_logs_older_than_7_days_are_removed() {
     }
     let script = Script::new(&l, vec![exits(0)]);
     let now = SystemTime::now;
-    let k = Keeper { layout: &l, starter: &script, successor: Some(&NoSuccessor), fs: &RealFs, sleep: &|_| {}, now: &now };
+    let k = Keeper { layout: &l, starter: &script, successor: Some(&NoSuccessor), fs: &RealFs, supervisor: &NoSupervisor, sleep: &|_| {}, now: &now };
 
     // Act
     run_loop(&k);

@@ -1284,6 +1284,31 @@ async fn a_rollback_puts_the_old_parts_back() {
     assert_eq!((spawns.len(), spawns[0].2.as_slice()), (1, OLD_EXE));
 }
 
+#[cfg(windows)]
+#[tokio::test(start_paused = true)]
+async fn a_rollback_stops_the_new_supervisor_before_it_puts_back_a_part_that_supervisor_holds() {
+    // Arrange: the new supervisor answers with no encoder and holds the new ffmpeg open until it is shut down, as a
+    // feeder airing the slate holds it
+    let r = confirming_parts_rig(part_record(true, false));
+    r.sup.answer(Some(status(NEW, false)));
+    let held = hold(&r.layout.part(PARTS[0]));
+    *r.sup.on_shutdown.lock().unwrap() = Some(Box::new(move || drop(held)));
+    // Act
+    let outcome = confirm_or_roll_back(&r.deps, part_record(true, false), CONFIRM_WITHIN).await;
+    // Assert: every file is back
+    assert_eq!(outcome, Confirmation::RolledBack);
+    for rel in PARTS {
+        let live = r.layout.part(rel);
+        assert_eq!(r.read(&live), old_part(rel), "{rel}");
+        assert_eq!(r.read(&Layout::bad_of(&live)), new_part(rel), "{rel}");
+    }
+    assert_eq!(r.read(&r.layout.exe), OLD_EXE);
+    assert_eq!(r.rolled_back(), Some(part_record(true, false)));
+    assert!(r.posts.all().contains(&format!("critical: {WENT_BACK}")));
+    assert_eq!(r.sup.shutdowns.load(Ordering::SeqCst), 1, "stopped once, before the files moved");
+    assert_eq!(r.spawns.all().last().map(|s| s.2.clone()), Some(OLD_EXE.to_vec()));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_landing_cut_off_mid_swap_gets_its_parts_back_at_the_next_start() {
     // Arrange: the old control process died with ffmpeg swapped and deno between its two renames, before the exe,
@@ -1611,7 +1636,7 @@ async fn a_failed_swap_back_is_reported_once_and_keeps_the_new_exe() {
     let criticals = r.posts.criticals();
     assert_eq!(criticals.len(), 1, "{criticals:?}");
     assert!(criticals[0].starts_with("critical: The update to 3.1.1 did not come up, and the previous version could not be put back"), "{criticals:?}");
-    assert_eq!(r.sup.shutdowns.load(Ordering::SeqCst), 0);
+    assert_eq!(r.sup.shutdowns.load(Ordering::SeqCst), 1, "the first start stopped the new supervisor before it tried the files");
     assert_eq!(r.update_state()["result"].as_str(), Some("failed"));
 }
 

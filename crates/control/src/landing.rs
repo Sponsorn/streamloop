@@ -1117,12 +1117,13 @@ fn remove_with(fs: &dyn Fs, path: &Path) -> io::Result<()> {
 async fn roll_back(deps: &LandingDeps, record: &LandedRecord, progress: Option<Progress<'_>>, reason: String) -> Confirmation {
     tracing::error!(to = %record.to, from = %record.from, %reason, "The update did not come up; rolling back");
     deps.launcher.suspend();
+    // Windows refuses to rename a file a process holds open, and the new supervisor's feeder holds the slate it airs.
+    stop_supervisor(deps).await;
     if let Err(e) = swap_back(deps, record).await {
         keep_after_failed_rollback(deps, record, progress, &e).await;
         return Confirmation::Confirmed;
     }
     keep_rolled_back(deps, record).await;
-    stop_supervisor(deps).await;
     // A held stream stays held; anything else goes back on air on the old exe.
     if !record.held && !deps.launcher.is_stopped_by_user() {
         launch_and_wait(&deps.launcher).await;

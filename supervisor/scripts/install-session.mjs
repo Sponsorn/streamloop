@@ -21,8 +21,9 @@
 //                    keeper handed over (its PID changed, the control process's did not). The app follows each.
 //   rollback         P2: N+1 whose supervisor exits at start, with a new slate: the control process puts the exe and
 //                    the slate back, the .bad files stay until the next start, and the next break leaves it alone.
-//   rollback-keeper  P3: N+1 whose control process exits at start: the keeper puts the exe and the slate back,
-//                    [RECOVER] in its log, data\update-rolled-back names N+1, N replaces N+1's supervisor.
+//   rollback-keeper  P3: N+1 whose control process exits at start: the keeper stops N+1's supervisor and puts the
+//                    exe and the slate back, [RECOVER] in its log, data\update-rolled-back names N+1, and N starts a
+//                    supervisor of its own.
 //   parts            P4: N+1's manifest signed by another key stages nothing, and the notice says why. P5: ffmpeg.exe
 //                    deleted while StreamLoop is quit: repair shows in /api/status, puts it back, and the stream goes
 //                    live.
@@ -134,6 +135,9 @@ const NOT_WHAT_IT_LISTS = 'StreamLoop could not be installed: a downloaded file 
 const DOWNLOAD_STOPPED = 'StreamLoop could not be installed: the download stopped. Check the internet connection.';
 const NOT_SIGNED = 'The download failed: it was not signed by StreamLoop. It is tried again at the next check.';
 const RECOVER = '[RECOVER] The updated StreamLoop stopped before it was confirmed, so the previous version is back.';
+/** The keeper's lines as it stops the new version's supervisor before its rollback (keeper.rs `stop_supervisor`). */
+const KEEPER_STOPPING = "Stopping the stream of the updated StreamLoop, so the previous version's files can be put back.";
+const KEEPER_STOPPED = 'The stream has stopped.';
 /** How soon after the new control process answers the app must run the version it reports. */
 const FOLLOW_WITHIN_MS = 10_000;
 /** How long the control process retries removing a held `.old` after the confirmation. */
@@ -150,6 +154,8 @@ const WEBHOOK = `http://127.0.0.1:${CATCHER_PORT}/webhook/install`;
 const BREAK_AT_S = 300;
 /** The confirmation window (landing.rs CONFIRM_WITHIN). */
 const CONFIRM_MS = 180_000;
+/** How long a stop of the supervisor waits for a `launch` helper still running (landing.rs LAUNCH_EXIT_WAIT). */
+const LAUNCH_EXIT_WAIT_MS = 10_000;
 
 const RUNS = { install: runInstall, app: runApp, update: runUpdate, rollback: runRollback, 'rollback-keeper': runRollbackKeeper, parts: runParts, uninstall: runUninstall, from322: runFrom322, faults: runFaults };
 
@@ -1651,8 +1657,9 @@ async function runRollback(r) {
     stagedTheExeAndOnlyTheNewSlate: staged.stagedSha256Matches && staged.stagedSlateMatches && fetchedTheExeAndTheSlate(staged, id),
     landedAtTheBreak: L.uptimeAtStart !== null && L.uptimeAtStart >= BREAK_AT_S && L.uptimeAtStart < BREAK_AT_S + 30,
     n1ControlRan: tN1 !== null,
-    // the window, plus a 2 s poll and its 1 s client timeout
-    rolledBackWithin180s: L.result?.result === 'rolled-back' && L.result?.to === V1 && tSwapBack !== null && tSwapBack - tN1 <= CONFIRM_MS + 5000,
+    // the window, plus a 2 s poll and its 1 s client timeout, and the supervisor's stop before the files move, which
+    // waits up to 10 s for a launch helper of the failing supervisor
+    rolledBackWithin180s: L.result?.result === 'rolled-back' && L.result?.to === V1 && tSwapBack !== null && tSwapBack - tN1 <= CONFIRM_MS + LAUNCH_EXIT_WAIT_MS + 5000,
     exeIsNAgain: after.exeVersion === VERSION && after.currentVersion === VERSION,
     streamingOnN: live.value !== null && after.supervisorVersion === VERSION && after.cores.length === 1 && stayedUp(r.rollback.steadyAfter, 'after the rollback'),
     ...prefixed('files', files.checks),
@@ -1664,7 +1671,8 @@ async function runRollback(r) {
   });
 }
 
-/** P3: N+1's control process exits at start; the keeper puts the exe and the slate back and N replaces N+1's supervisor. */
+/** P3: N+1's control process exits at start; the keeper stops N+1's supervisor, puts the exe and the slate back, and
+ *  N's control process starts a supervisor of its own. */
 async function runRollbackKeeper(r) {
   const c = r.checks = {};
   const id = 'n1-control-fails';
@@ -1700,14 +1708,16 @@ async function runRollbackKeeper(r) {
   const files = await rolledBackFiles(w, id, tSwapBack, tNControl.value);
   const kLog = keeperLog();
   const tl = (await timeline()).map((e) => e.message);
+  // The keeper stopped N+1's supervisor before its rollback, so N's version rule has nothing to replace.
   const replaceText = `Restarting the supervisor: it runs ${V1}, this is ${VERSION}.`;
+  const [iStopping, iStopped, iRecover] = [KEEPER_STOPPING, KEEPER_STOPPED, RECOVER].map((line) => kLog.lastIndexOf(line));
   // N settles the progress the keeper's rollback left at the landing's start step, and reports it.
   const whyText = `The update to ${V1} failed at starting the stream: The updated StreamLoop stopped before it was confirmed. Still on ${VERSION}.`;
   const st = readJson(STATE_FILE);
   const keeper = await keeperNow();
   r.rollbackKeeper = {
     staged, before, keeperBefore, keeper, n1SupervisorPids: n1Sup.value, n1SupervisorMs: rel(tN1Sup, tStart), recoverSeenMs: rel(tRecover, tStart), swapBackMs: rel(tSwapBack, tStart),
-    nControlMs: rel(tNControl.value, tStart), liveOnNMs: rel(back.value, tStart), replaceMs: rel(back.value, tNControl.value), uptimeAtLandingS: uptimeBefore(w, tStart),
+    nControlMs: rel(tNControl.value, tStart), liveOnNMs: rel(back.value, tStart), nSupervisorAfterNControlMs: rel(back.value, tNControl.value), uptimeAtLandingS: uptimeBefore(w, tStart),
     after, files, state: st, keeperLogTail: kLog.trim().split(/\r?\n/).slice(-12), timeline: tl.slice(-12),
     gap: gapStats(tStart - 5000, (tN1Sup ?? tStart) + 15_000), replaceGap: gapStats(tNControl.value ?? tRecover, (back.value ?? Date.now()) + 15_000), steadyAfter: gapStats(Date.now() - 15_000, Date.now()),
     criticals: criticalsSince(tStart - 10_000),
@@ -1718,7 +1728,7 @@ async function runRollbackKeeper(r) {
   await endWatch(w);
   await endAppWatch(ctx.aw);
   await endWindowGuard(ctx.guard);
-  r.figures = { rollbackS: (r.rollbackKeeper.liveOnNMs ?? NaN) / 1000, recoverLineS: (r.rollbackKeeper.recoverSeenMs ?? NaN) / 1000, versionRuleS: (r.rollbackKeeper.replaceMs ?? NaN) / 1000,
+  r.figures = { rollbackS: (r.rollbackKeeper.liveOnNMs ?? NaN) / 1000, recoverLineS: (r.rollbackKeeper.recoverSeenMs ?? NaN) / 1000, nSupervisorS: (r.rollbackKeeper.nSupervisorAfterNControlMs ?? NaN) / 1000,
     landingGapS: r.rollbackKeeper.gap.maxWallGapMs / 1000, replaceGapS: r.rollbackKeeper.replaceGap.maxWallGapMs / 1000, badKeptS: (files.badGoneAfterRollbackMs ?? NaN) / 1000 };
   Object.assign(c, {
     ...appStays.checks,
@@ -1728,7 +1738,9 @@ async function runRollbackKeeper(r) {
     n1ControlProcessExited1: /StreamLoop stopped unexpectedly \(exit code 1\)\./.test(kLog),
     recoverInTheKeepersLog: recovered.value === true,
     ...prefixed('files', files.checks),
-    n1SupervisorReplacedByVersionRule: n1Sup.value?.length === 1 && after.cores.length === 1 && after.cores[0].pid !== n1Sup.value[0] && after.supervisorVersion === VERSION && tl.includes(replaceText),
+    // the keeper's log: the stop asked, the port closed, then the files put back
+    n1SupervisorStoppedByTheKeeperBeforeTheSwap: iStopping !== -1 && iStopping < iStopped && iStopped < iRecover,
+    nStartedASupervisorOfItsOwn: n1Sup.value?.length === 1 && after.cores.length === 1 && after.cores[0].pid !== n1Sup.value[0] && after.supervisorVersion === VERSION && !tl.includes(replaceText),
     exeIsNAgain: after.exeVersion === VERSION && after.currentVersion === VERSION,
     streamBack: live.value !== null && stayedUp(r.rollbackKeeper.steadyAfter, 'after the keeper rollback'),
     progressSaysRolledBack: st?.to === V1 && st.result === 'rolled-back',
