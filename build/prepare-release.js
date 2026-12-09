@@ -176,8 +176,10 @@ async function main() {
   mkdirSync(WORK, { recursive: true });
   mkdirSync(PARTS, { recursive: true });
 
+  // RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS would override the .cargo/config.toml files and drop +crt-static, so cargo runs without them.
+  const { RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, ...cargoEnv } = process.env;
   console.log('streamloop.exe...');
-  execSync('cargo build --release -p streamloop', { cwd: ROOT, stdio: 'inherit', windowsHide: true });
+  execSync('cargo build --release -p streamloop', { cwd: ROOT, env: cargoEnv, stdio: 'inherit', windowsHide: true });
   const builtExe = join(ROOT, 'target', 'release', 'streamloop.exe');
   cpSync(builtExe, join(DIST, exeFilename));
   const builtIn = execFileSync(join(DIST, exeFilename), ['--release-key'], { encoding: 'utf-8', timeout: 10000, windowsHide: true }).trim();
@@ -194,11 +196,8 @@ async function main() {
     console.log(`${fetched.asset} of ${fetched.tag} is signed by StreamLoop's release key.`);
   }
 
-  // tokenserver/ is no workspace member: its .cargo/config.toml (static CRT) applies only from its own folder.
-  // RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS in the environment override that file and drop +crt-static, so the build runs without them.
   console.log('streamloop-pot.exe...');
-  const { RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, ...potEnv } = process.env;
-  execSync('cargo build --release', { cwd: join(ROOT, 'tokenserver'), env: potEnv, stdio: 'inherit', windowsHide: true });
+  execSync('cargo build --release', { cwd: join(ROOT, 'tokenserver'), env: cargoEnv, stdio: 'inherit', windowsHide: true });
   const builtPot = join(ROOT, 'tokenserver', 'target', 'release', 'streamloop-pot.exe');
 
   // Each part is made at its install path under WORK\files, then copied to PARTS under its asset name.

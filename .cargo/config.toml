@@ -1,0 +1,3 @@
+# The static C runtime (/MT): a fresh PC may lack the Visual C++ runtime (VCRUNTIME140.dll), and then streamloop.exe would not start.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

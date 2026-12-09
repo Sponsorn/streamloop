@@ -2610,7 +2610,7 @@ function distIsStale() {
     }
   };
   for (const d of ['crates', join('supervisor', 'src'), join('tokenserver', 'src'), join('tokenserver', 'vendor'), join('vendor', 'tiny_http', 'src')]) walk(join(REPO, d));
-  for (const f of ['Cargo.toml', 'Cargo.lock', join('supervisor', 'Cargo.toml'), 'config.example.json',
+  for (const f of ['Cargo.toml', 'Cargo.lock', join('.cargo', 'config.toml'), join('supervisor', 'Cargo.toml'), 'config.example.json',
     join('tokenserver', 'Cargo.toml'), join('tokenserver', 'Cargo.lock'), join('tokenserver', '.cargo', 'config.toml')]) if (statSync(join(REPO, f)).mtimeMs > built) newer.push(f);
   return newer;
 }

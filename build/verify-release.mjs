@@ -1,6 +1,7 @@
 // node build/verify-release.mjs <dist dir> [--release]
 // Checks a built release: the manifest's signature, every checksum and size, the part paths against
-// release-layout.js, the exe's --version, and the token server's /ping naming the version the manifest lists.
+// release-layout.js, the exe's --version, the token server's /ping naming the version the manifest lists, and that
+// neither the exe nor the token server imports a Visual C++ runtime DLL.
 // The release is the version package.json names, and dist must hold its manifest and no other.
 // Without --release the signature is checked against test-release-key.txt, which a build without
 // STREAMLOOP_SIGNING_KEY writes. With --release it is checked against the key built into the exe
@@ -14,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { BRIDGE_ZIP_LAYOUT, PART_PATHS, missingPaths } from './release-layout.js';
 import { BRIDGE_VERSION, RELEASE_DOWNLOAD_BASE } from './manifest.mjs';
+import { importedDlls, vcRuntimeDlls } from './pe-imports.mjs';
 
 const TAR = 'C:\\Windows\\System32\\tar.exe';
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
@@ -91,6 +93,21 @@ export function checkPartFiles(dist, version, manifest) {
   return { hosted, notes };
 }
 
+/** Throws when the exe at `path` imports a Visual C++ runtime DLL, or is no PE image. `name` is what the message calls the file. */
+export function checkOwnCRuntime(path, name = basename(path)) {
+  let dlls;
+  try {
+    dlls = importedDlls(readFileSync(path));
+  } catch (err) {
+    throw new Error(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const runtime = vcRuntimeDlls(dlls);
+  if (runtime.length) {
+    const listed = runtime.length === 1 ? runtime[0] : `${runtime.slice(0, -1).join(', ')} and ${runtime.at(-1)}`;
+    throw new Error(`${name} imports ${listed}, from the Visual C++ runtime, which a fresh PC may not have, so it would not start there. The build must carry its own C runtime: the static CRT that .cargo/config.toml sets, with RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS unset.`);
+  }
+}
+
 /** Checks that upload.txt lists only files in dist and every file this release must upload. Throws otherwise. */
 export function checkUploads(dist, version, manifest) {
   const uploadFile = join(dist, 'upload.txt');
@@ -125,6 +142,7 @@ async function main() {
   const exePath = join(dist, `streamloop-v${version}.exe`);
   const sigPath = join(dist, `${manifestFile}.sig`);
   for (const p of [exePath, sigPath]) if (!existsSync(p)) throw new Error(`${basename(p)} is missing from ${dist}`);
+  checkOwnCRuntime(exePath);
 
   // The signature covers the file's exact bytes, so it is checked before anything is read from the manifest.
   const manifestBytes = readFileSync(join(dist, manifestFile));
@@ -160,6 +178,7 @@ async function main() {
 
   const pot = manifest.parts.find((p) => p.path === 'supervisor/streamloop-pot.exe');
   if (hosted.has(pot.path)) {
+    checkOwnCRuntime(hosted.get(pot.path), `parts\\${basename(hosted.get(pot.path))} (supervisor\\streamloop-pot.exe)`);
     const work = mkdtempSync(join(tmpdir(), 'streamloop-verify-'));
     try {
       const identity = await tokenServerIdentity(hosted.get(pot.path), work);
@@ -168,7 +187,7 @@ async function main() {
       rmSync(work, { recursive: true, force: true });
     }
   } else {
-    notes.push('the token server was not run: its asset is not in this build');
+    notes.push('the token server was not run or checked for the Visual C++ runtime: its asset is not in this build');
   }
 
   if (version === BRIDGE_VERSION) {
