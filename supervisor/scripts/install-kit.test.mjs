@@ -1,12 +1,14 @@
-import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync, existsSync } from 'node:fs';
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import http from 'node:http';
-import { join } from 'node:path';
+import net from 'node:net';
+import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
 import {
-  variantsAfter, grepTree, checksumOf, guardVerdict, discordMessages, makeTestKey, writeReleaseList, buildSlates, assetHost, installWithExe,
-  killAll, quickStop, VARIANTS, ASSET_PORT, exeName,
+  variantsAfter, grepTree, checksumOf, discordMessages, makeTestKey, writeReleaseList, buildSlates, assetHost, installWithExe,
+  killAll, quickStop, VARIANTS, ASSET_PORT, exeName, prepareBase, defaultPartsDirs, buildVariants, instanceNames,
 } from './install-kit.mjs';
 import { partAssetName } from '../../build/manifest.mjs';
 import { PART_PATHS } from '../../build/release-layout.js';
@@ -45,7 +47,7 @@ const slatesFor = (ids, serve) => buildSlates({
 describe('writeReleaseList', () => {
   test('writeReleaseList signs each manifest with the test key, over the exact bytes of the file', async () => {
     // Arrange
-    const ids = ['n1', 'partChange'];
+    const ids = ['partChange', 'n2'];
     const { serve, base, builds } = fixture(ids);
     const key = makeTestKey();
     const slates = await slatesFor(ids, serve);
@@ -82,8 +84,8 @@ describe('writeReleaseList', () => {
     const ids = ['n1', 'partChange', 'n1-control-fails', 'n2'];
     const { serve, base, builds } = fixture(ids);
     const slates = await slatesFor(ids, serve);
-    // Act
-    writeReleaseList(join(serve, 'releases.json'), ids, makeTestKey(), { serve, base, builds, slates });
+    // Act: one list per build, since three of them are the same N+1 tag
+    for (const id of ids) writeReleaseList(join(serve, `releases-${id}.json`), [id], makeTestKey(), { serve, base, builds, slates });
     const slate = Object.fromEntries(ids.map((id) => [id, slateOf(manifestOf(serve, id).manifest)]));
     // Assert
     const text = `remuxed comment=${VARIANTS.partChange.version}`;
@@ -93,6 +95,127 @@ describe('writeReleaseList', () => {
     expect(slate.partChange.size).toBe(text.length);
     expect(slate['n1-control-fails']).toEqual(slate.partChange);
     expect(slate.n2.sha256).not.toBe(slate.partChange.sha256);
+  });
+
+  test('refuses an id that has no build, naming it', () => {
+    // Arrange
+    const { serve, base, builds } = fixture(['n2']);
+
+    // Act, assert
+    expect(() => writeReleaseList(join(serve, 'releases.json'), ['n1'], makeTestKey(), { serve, base, builds, slates: {} })).toThrow(/n1 has no build/);
+    expect(() => writeReleaseList(join(serve, 'releases.json'), ['nope'], makeTestKey(), { serve, base, builds, slates: {} })).toThrow(/nope is not a test build/);
+  });
+
+  test('refuses two builds of the same version, which would list one tag twice', async () => {
+    // Arrange
+    const ids = ['n1', 'partChange'];
+    const { serve, base, builds } = fixture(ids);
+    const slates = await slatesFor(ids, serve);
+
+    // Act, assert
+    expect(() => writeReleaseList(join(serve, 'releases.json'), ids, makeTestKey(), { serve, base, builds, slates }))
+      .toThrow(new RegExp(`n1 and partChange are both v${VARIANTS.n1.version}`));
+  });
+
+  test('signs a build named in signers with that key and every other manifest with the list\'s key', async () => {
+    // Arrange
+    const ids = ['partChange'];
+    const { serve, base, builds } = fixture(ids);
+    const slates = await slatesFor(ids, serve);
+    const key = makeTestKey();
+    const other = makeTestKey();
+
+    // Act
+    writeReleaseList(join(serve, 'releases.json'), ids, key, { serve, base, builds, slates, signers: { partChange: other } });
+
+    // Assert
+    const n1 = manifestOf(serve, 'partChange');
+    expect(verifies(other.publicB64, n1.bytes, n1.sig)).toBe(true);
+    expect(verifies(key.publicB64, n1.bytes, n1.sig)).toBe(false);
+    const baseBytes = readFileSync(join(serve, 'base', `streamloop-v${base.version}.json`));
+    const baseSig = readFileSync(join(serve, 'base', `streamloop-v${base.version}.json.sig`), 'utf8');
+    expect(verifies(key.publicB64, baseBytes, baseSig)).toBe(true);
+  });
+});
+
+describe('prepareBase', () => {
+  test('takes dist\'s exe and manifest as the base, with the parts\' folder where assetHost serves them from', () => {
+    // Arrange
+    const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
+    const dist = mkdtempSync(join(tmpdir(), 'sl-kit-dist-'));
+    const serve = mkdtempSync(join(tmpdir(), 'sl-kit-serve-'));
+    writeFileSync(join(dist, exeName(version)), 'dist exe');
+    const manifest = {
+      version,
+      exe: { name: exeName(version), sha256: sha('dist exe'), size: 8 },
+      parts: [{ path: 'ffmpeg/ffmpeg.exe', version: '8.0', url: 'https://github.com/x/ffmpeg-8.0.exe', sha256: sha('ff'), size: 2, update: true }],
+    };
+    writeFileSync(join(dist, `streamloop-v${version}.json`), JSON.stringify(manifest));
+
+    // Act
+    const base = prepareBase({ dist, serve });
+
+    // Assert
+    expect(readFileSync(join(serve, 'base', exeName(version)), 'utf8')).toBe('dist exe');
+    expect(base).toEqual({
+      version,
+      exe: { sha256: sha('dist exe'), size: 8 },
+      parts: [{ path: 'ffmpeg/ffmpeg.exe', version: '8.0', sha256: sha('ff'), size: 2, update: true }],
+      partsDir: join(dist, 'parts'),
+    });
+    rmSync(dist, { recursive: true, force: true });
+    rmSync(serve, { recursive: true, force: true });
+  });
+});
+
+describe('buildVariants', () => {
+  /** cargo and the built exes, answered: cargo writes an exe naming its version, and each exe answers as a plain build. */
+  const fakeBuild = (calls) => async (cmd, args, opts) => {
+    calls.push({ cmd, args });
+    if (cmd === 'cargo') {
+      const dir = args[args.indexOf('--target-dir') + 1];
+      mkdirSync(join(opts.cwd, dir, 'release'), { recursive: true });
+      writeFileSync(join(opts.cwd, dir, 'release', 'streamloop.exe'), `exe ${opts.env.STREAMLOOP_BUILD_VERSION}`);
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    const version = readFileSync(cmd, 'utf8').slice(4);
+    const answer = { '--version': { status: 0, stdout: version }, supervisor: { status: 3, stdout: '' }, control: { status: 64, stdout: '' } }[args[0]];
+    return { ...answer, stderr: '' };
+  };
+
+  test('builds the N+1 once for n1 and partChange, which differ only in what their manifests list', async () => {
+    // Arrange
+    const repo = mkdtempSync(join(tmpdir(), 'sl-kit-repo-'));
+    const serve = mkdtempSync(join(tmpdir(), 'sl-kit-serve-'));
+    const calls = [];
+
+    // Act
+    const built = await buildVariants({ repo, serve, ids: ['partChange', 'n1', 'n2'], runner: fakeBuild(calls) });
+
+    // Assert
+    const cargo = calls.filter((c) => c.cmd === 'cargo').map((c) => c.args[c.args.indexOf('--target-dir') + 1]);
+    expect(cargo).toEqual([join('target', 'install-session', 'n1'), join('target', 'install-session', 'n2')]);
+    expect(built.partChange.sha256).toBe(built.n1.sha256);
+    expect(existsSync(join(serve, 'partChange', exeName(VARIANTS.partChange.version)))).toBe(true);
+    expect(existsSync(join(serve, 'n1', exeName(VARIANTS.n1.version)))).toBe(true);
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(serve, { recursive: true, force: true });
+  });
+});
+
+describe('instanceNames', () => {
+  test('hashes the root\'s full path lowercased into the install\'s named objects, as the exe does', () => {
+    // Arrange
+    const root = 'C:\\Users\\Åsa\\AppData\\Local\\Temp\\sl3 install Ö';
+    const h = createHash('sha256').update(Buffer.from(root.toLowerCase(), 'utf8')).digest('hex').slice(0, 16);
+
+    // Act
+    const names = instanceNames(root);
+    const other = instanceNames(root.toUpperCase());
+
+    // Assert
+    expect(names).toEqual({ app: `Local\\StreamLoop-app-${h}`, show: `Local\\StreamLoop-show-${h}`, keeper: `Local\\StreamLoop-keeper-${h}`, quit: `Local\\StreamLoop-quit-${h}` });
+    expect(other).toEqual(names);
   });
 });
 
@@ -128,16 +251,32 @@ describe('assetHost', () => {
       res.on('end', () => resolve({ status: res.statusCode, body }));
     });
   });
-  const withHost = async (fn) => {
+  /** The body as far as it came, and whether it came whole: a connection that breaks off ends it early. */
+  const getRaw = (port, path) => new Promise((resolve) => {
+    http.get({ host: '127.0.0.1', port, path }, (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve({ body, complete: res.complete }));
+      res.on('error', () => resolve({ body, complete: false }));
+      res.on('aborted', () => resolve({ body, complete: false }));
+    }).on('error', () => resolve({ body: '', complete: false }));
+  });
+  const connects = (port) => new Promise((resolve) => {
+    const s = net.connect(port, '127.0.0.1');
+    s.on('connect', () => { s.destroy(); resolve(true); });
+    s.on('error', () => resolve(false));
+  });
+  const withHost = async (fn, log = []) => {
     const serve = mkdtempSync(join(tmpdir(), 'sl-kit-host-'));
     mkdirSync(join(serve, 'n1'));
     mkdirSync(join(serve, 'parts'));
     writeFileSync(join(serve, 'n1', 'file.txt'), 'exe bytes');
     writeFileSync(join(serve, 'parts', 'slate-abcd1234.mp4'), 'slate bytes');
     writeFileSync(join(serve, 'secret.txt'), 'outside');
-    const server = assetHost(serve, []);
+    const server = assetHost(serve, log, { partsDirs: [join(serve, 'parts')] });
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
-    try { await fn(server.address().port); } finally { server.close(); rmSync(serve, { recursive: true, force: true }); }
+    const { port } = server.address();
+    try { await fn(port, server); } finally { server.clearFaults(); server.close(); server.closeAllConnections(); rmSync(serve, { recursive: true, force: true }); }
   };
 
   test('serves a part from /parts/ beside a build\'s files', async () => {
@@ -159,6 +298,72 @@ describe('assetHost', () => {
       expect(answers.map((a) => a.status)).toEqual([404, 404, 404, 404, 404]);
     });
   });
+
+  test('looks for a part in the run\'s own parts and in dist\'s, where the base build\'s parts are', () => {
+    // Arrange
+    const serve = join(tmpdir(), 'sl-kit-any');
+    const repo = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+
+    // Act
+    const dirs = defaultPartsDirs(serve);
+
+    // Assert
+    expect(dirs).toEqual([join(serve, 'parts'), join(repo, 'dist', 'parts')]);
+  });
+
+  test('holds a part\'s answer until the hold is let go, and logs the request as held meanwhile', async () => {
+    const log = [];
+    await withHost(async (port, server) => {
+      // Arrange
+      const release = server.hold('slate-abcd1234.mp4');
+      let answered = null;
+      const pending = get(port, '/parts/slate-abcd1234.mp4').then((r) => { answered = r; });
+      await new Promise((r) => setTimeout(r, 300));
+      const whileHeld = { answered, held: log.filter((x) => x.status === 'held').map((x) => x.path) };
+
+      // Act
+      release();
+      await pending;
+
+      // Assert
+      expect(whileHeld).toEqual({ answered: null, held: ['/parts/slate-abcd1234.mp4'] });
+      expect(answered).toEqual({ status: 200, body: 'slate bytes' });
+    }, log);
+  });
+
+  test('sends a tampered part with one byte changed and its length kept', async () => {
+    await withHost(async (port, server) => {
+      // Arrange
+      server.tamper('slate-abcd1234.mp4');
+
+      // Act
+      const got = await get(port, '/parts/slate-abcd1234.mp4');
+
+      // Assert
+      expect(got.status).toBe(200);
+      expect(got.body).toHaveLength('slate bytes'.length);
+      expect(got.body).not.toBe('slate bytes');
+      expect(got.body.slice(1)).toBe('slate bytes'.slice(1));
+    });
+  });
+
+  test('cuts the network once that many part bytes went out: the answer breaks off and nothing listens after', async () => {
+    await withHost(async (port, server) => {
+      // Arrange
+      server.cutAfter(4);
+
+      // Act
+      const cut = await getRaw(port, '/parts/slate-abcd1234.mp4');
+      await new Promise((r) => setTimeout(r, 200));
+      const after = await connects(port);
+
+      // Assert
+      expect(cut.complete).toBe(false);
+      expect(cut.body).toBe('slat');
+      expect(after).toBe(false);
+      expect(server.wasCut()).toBe(true);
+    });
+  });
 });
 
 describe('installWithExe', () => {
@@ -176,6 +381,18 @@ describe('installWithExe', () => {
     expect(calls[0].opts.timeout).toBe(600_000);
     expect(calls[0].opts.env.STREAMLOOP_TEST_RELEASES).toBe('f.json');
     expect(calls[0].opts.env.PATH).toBe(process.env.PATH);
+  });
+
+  test('installs without the autostart entry when asked to', async () => {
+    // Arrange
+    const calls = [];
+    const runner = async (cmd, args) => { calls.push(args); return { status: 0, stdout: '', stderr: '' }; };
+
+    // Act
+    await installWithExe('C:\\x\\streamloop.exe', 'C:\\dir', {}, { runner, autostart: false });
+
+    // Assert
+    expect(calls[0]).toEqual(['install', '--dir', 'C:\\dir', '--no-autostart']);
   });
 });
 
@@ -301,22 +518,5 @@ describe('checksumOf', () => {
   test('answers null for a page that holds no hash', () => {
     // Act, assert
     for (const text of ['Not Found', '', 'f8d0511e  streamloop-v3.1.2.zip', undefined]) expect(checksumOf(text)).toBeNull();
-  });
-});
-
-describe('guardVerdict', () => {
-  test('reads 2.x\'s stream guard from the line it prints, after any warning', () => {
-    // Arrange
-    const streaming = '(node:1234) ExperimentalWarning: something\n{"streaming":true}\n';
-    const not = '{"streaming":false}\r\n';
-
-    // Act, assert
-    expect(guardVerdict(streaming)).toBe(true);
-    expect(guardVerdict(not)).toBe(false);
-  });
-
-  test('answers null when the guard printed no verdict', () => {
-    // Act, assert
-    for (const text of ['', 'Error: Cannot find module', '{"streaming":"yes"}', undefined]) expect(guardVerdict(text)).toBeNull();
   });
 });
