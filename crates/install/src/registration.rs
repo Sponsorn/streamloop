@@ -139,9 +139,14 @@ pub fn install_size_kb(root: &Path) -> u64 {
 /// Writes the link and then the entry, so a failure leaves no entry and the next start tries again; a link already
 /// written stays and is overwritten then.
 pub fn register(t: &Targets, root: &Path, version: &str, size_kb: u64) -> io::Result<()> {
-    let exe = exe_of(root);
     std::fs::create_dir_all(&t.start_menu_dir)?;
-    write_link(&t.start_menu_dir.join(LINK), &exe, root)?;
+    write_link(&t.start_menu_dir.join(LINK), &exe_of(root), root)?;
+    write_values(t, root, version, size_kb)
+}
+
+/// Every value of the entry, one at a time, so a process that exits midway leaves it partial; `refresh` completes it.
+fn write_values(t: &Targets, root: &Path, version: &str, size_kb: u64) -> io::Result<()> {
+    let exe = exe_of(root);
     let key = t.uninstall_key.as_str();
     reg::set_string(key, "DisplayName", NAME)?;
     reg::set_string(key, "DisplayVersion", version)?;
@@ -174,7 +179,7 @@ pub fn registered_root(t: &Targets) -> Option<(PathBuf, String)> {
 }
 
 /// What the control process does at every start outside dev mode: registers this root when no live entry exists,
-/// rewrites the version and size of an entry that points at it, and leaves another install's entry alone.
+/// rewrites every value (not the link) of an entry that points at it, and leaves another install's entry alone.
 pub fn refresh(t: &Targets, root: &Path, version: &str, size_kb: u64) -> io::Result<Refresh> {
     match registered_root(t) {
         None => {
@@ -182,8 +187,7 @@ pub fn refresh(t: &Targets, root: &Path, version: &str, size_kb: u64) -> io::Res
             Ok(Refresh::Registered)
         }
         Some((entry, _)) if same_path(&entry, root) => {
-            reg::set_string(&t.uninstall_key, "DisplayVersion", version)?;
-            set_size(&t.uninstall_key, size_kb)?;
+            write_values(t, root, version, size_kb)?;
             Ok(Refresh::Updated)
         }
         Some(_) => Ok(Refresh::OtherInstall),
@@ -406,6 +410,34 @@ mod tests {
         assert_eq!(reg::get_dword(&t.uninstall_key, "EstimatedSize").unwrap(), Some(20));
         assert_eq!(value(t, "InstallLocation"), Some(root.display().to_string()));
         assert!(!link_path(t).exists(), "an update leaves a removed link alone");
+    }
+
+    #[test]
+    fn refresh_completes_an_entry_of_its_own_that_a_cut_off_registration_left() {
+        // Arrange: the process registering exited after InstallLocation, before the uninstall strings and the rest
+        let (tt, dir) = (TestTargets::new(), tempfile::tempdir().unwrap());
+        let t = &tt.targets;
+        let root = root(&dir, "StreamLoop");
+        let exe = root.join("streamloop.exe");
+        reg::set_string(&t.uninstall_key, "DisplayName", "StreamLoop").unwrap();
+        reg::set_os_string(&t.uninstall_key, "InstallLocation", root.as_os_str()).unwrap();
+
+        // Act
+        let outcome = refresh(t, &root, "3.3.1", 20).unwrap();
+
+        // Assert
+        assert_eq!(outcome, Refresh::Updated);
+        assert_eq!(value(t, "DisplayName").as_deref(), Some("StreamLoop"));
+        assert_eq!(value(t, "DisplayVersion").as_deref(), Some("3.3.1"));
+        assert_eq!(value(t, "Publisher").as_deref(), Some("StreamLoop"));
+        assert_eq!(value(t, "DisplayIcon"), Some(exe.display().to_string()));
+        assert_eq!(value(t, "InstallLocation"), Some(root.display().to_string()));
+        assert_eq!(value(t, "UninstallString"), Some(format!("\"{}\" uninstall", exe.display())));
+        assert_eq!(value(t, "QuietUninstallString"), Some(format!("\"{}\" uninstall --quiet", exe.display())));
+        assert_eq!(reg::get_dword(&t.uninstall_key, "NoModify").unwrap(), Some(1));
+        assert_eq!(reg::get_dword(&t.uninstall_key, "NoRepair").unwrap(), Some(1));
+        assert_eq!(reg::get_dword(&t.uninstall_key, "EstimatedSize").unwrap(), Some(20));
+        assert!(!link_path(t).exists(), "the link is register's alone");
     }
 
     #[test]
