@@ -532,7 +532,42 @@ export function cmdLauncher(vars, lines) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || /["\r\n]/.test(v)) throw new Stop(`${name} cannot be set in a .cmd: ${JSON.stringify(v)}`);
     return `set "${name}=${v.replaceAll('%', '%%')}"`;
   });
-  return [...['@echo off', 'chcp 65001 >nul', 'set "STREAMLOOP_START="', 'set "STREAMLOOP_KEEPER="'], ...sets, ...lines, ''].join('\r\n');
+  return [...['@echo off', 'setlocal', 'chcp 65001 >nul', 'set "STREAMLOOP_START="', 'set "STREAMLOOP_KEEPER="'], ...sets, ...lines, ''].join('\r\n');
+}
+
+/** Lines for a .cmd that runs the UninstallString of the HKCU `uninstallKey` entry as Settings, Apps does. PowerShell
+ *  reads the value and splits off its quoted exe, so a folder name with `&`, `^` or `%` never reaches cmd's parser. */
+export function uninstallLauncherLines(uninstallKey) {
+  const key = `HKCU:\\${uninstallKey}`.replace(/'/g, "''");
+  const script = `$v = (Get-ItemProperty -LiteralPath '${key}' -Name UninstallString -ErrorAction SilentlyContinue).UninstallString
+if (-not $v -or $v -notmatch '^"([^"]+)"\\s*(.*)$') { exit 1 }
+$a = @{ FilePath = $Matches[1] }
+if ($Matches[2]) { $a.ArgumentList = $Matches[2] }
+Start-Process @a`;
+  return [
+    `powershell -NoProfile -NonInteractive -EncodedCommand ${encoded(script)}`,
+    'if errorlevel 1 (',
+    '  echo StreamLoop is not installed with the test switches, so there is nothing to uninstall.',
+    '  pause',
+    ')',
+  ];
+}
+
+/** Whether the teardown may stop and remove `folder`, the install window's default: only when it is the session's own.
+ *  `sandboxLocation` and `realLocation` are the InstallLocation of the test and of the user's own Uninstall entry
+ *  (null when none); `hasInstall` is whether the folder holds an install (`app\config.json`). */
+export function mayRemoveDefaultFolder({ folder, sandboxLocation, realLocation, hasInstall }) {
+  const norm = (p) => String(p ?? '').replace(/[\\/]+$/, '').toLowerCase();
+  const f = norm(folder);
+  if (realLocation && norm(realLocation) === f) return false;
+  if (sandboxLocation && norm(sandboxLocation) === f) return true;
+  return !hasInstall;
+}
+
+/** The processes whose exe lies under `dir`, not merely a command line that names it. */
+export function exesUnder(procs, dir) {
+  const prefix = `${dir.replace(/[\\/]+$/, '')}\\`.toLowerCase();
+  return procs.filter((p) => String(p.ExecutablePath ?? '').toLowerCase().startsWith(prefix));
 }
 
 /** Starts `exe` as Explorer does, through PowerShell's Start-Process (ShellExecute): no console, its own folder as

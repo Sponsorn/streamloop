@@ -9,7 +9,7 @@ import { describe, expect, test } from 'vitest';
 import {
   variantsAfter, grepTree, checksumOf, discordMessages, makeTestKey, writeReleaseList, buildSlates, assetHost, installWithExe,
   killAll, quickStop, VARIANTS, ASSET_PORT, exeName, prepareBase, defaultPartsDirs, buildVariants, instanceNames, parseBreakaway,
-  gapStats, packets, resetReader, packetsAround, layOutParts, bridgeAssets, configDiff, entryOfInstall, bridgeRole, wizard, cmdLauncher,
+  gapStats, packets, resetReader, packetsAround, layOutParts, bridgeAssets, configDiff, entryOfInstall, bridgeRole, wizard, cmdLauncher, uninstallLauncherLines, mayRemoveDefaultFolder, exesUnder,
   KEY, INGEST,
 } from './install-kit.mjs';
 import { PLAYLIST } from './lib.mjs';
@@ -854,6 +854,7 @@ describe('cmdLauncher', () => {
     // Assert
     expect(text.split('\r\n')).toEqual([
       '@echo off',
+      'setlocal',
       'chcp 65001 >nul',
       'set "STREAMLOOP_START="',
       'set "STREAMLOOP_KEEPER="',
@@ -879,5 +880,64 @@ describe('cmdLauncher', () => {
     for (const vars of [{ A: 'x"y' }, { A: 'x\ny' }, { A: 'x\ry' }, { 'A=B': 'x' }, { 'A B': 'x' }]) {
       expect(() => cmdLauncher(vars, [])).toThrow(/cannot be set in a \.cmd/);
     }
+  });
+});
+
+describe('uninstallLauncherLines', () => {
+  const script = (lines) => Buffer.from(lines[0].match(/-EncodedCommand (\S+)$/)[1], 'base64').toString('utf16le');
+
+  test('reads the UninstallString in PowerShell, so no folder name reaches cmd to be parsed', () => {
+    // Act
+    const lines = uninstallLauncherLines('Software\\sl3-test\\Uninstall\\StreamLoop');
+
+    // Assert
+    expect(lines.join('\n')).not.toMatch(/UNINSTALL%|start ""/);
+    expect(script(lines)).toContain("'HKCU:\\Software\\sl3-test\\Uninstall\\StreamLoop'");
+    expect(script(lines)).toContain('Start-Process @a');
+  });
+
+  test('keeps a quote in the key name from ending the PowerShell string', () => {
+    // Act
+    const text = script(uninstallLauncherLines("Software\\it's"));
+
+    // Assert
+    expect(text).toContain("'HKCU:\\Software\\it''s'");
+  });
+});
+
+describe('mayRemoveDefaultFolder', () => {
+  const folder = 'C:\\Users\\a\\AppData\\Local\\Programs\\StreamLoop';
+
+  test('removes it when the test entry points there, whatever the case or a trailing backslash', () => {
+    expect(mayRemoveDefaultFolder({ folder, sandboxLocation: `${folder.toUpperCase()}\\`, realLocation: null, hasInstall: true })).toBe(true);
+  });
+
+  test('removes it when no install is there', () => {
+    expect(mayRemoveDefaultFolder({ folder, sandboxLocation: null, realLocation: null, hasInstall: false })).toBe(true);
+  });
+
+  test('keeps it when the user\'s own entry points there, even if the test entry does too', () => {
+    expect(mayRemoveDefaultFolder({ folder, sandboxLocation: folder, realLocation: `${folder}\\`, hasInstall: true })).toBe(false);
+  });
+
+  test('keeps an install that neither entry names', () => {
+    expect(mayRemoveDefaultFolder({ folder, sandboxLocation: 'C:\\elsewhere', realLocation: 'C:\\other', hasInstall: true })).toBe(false);
+  });
+});
+
+describe('exesUnder', () => {
+  test('matches only an exe inside the folder, not a command line that names it or a folder that shares its start', () => {
+    // Arrange
+    const procs = [
+      { ProcessId: 1, ExecutablePath: 'C:\\Users\\anton\\sl\\streamloop.exe', CommandLine: '' },
+      { ProcessId: 2, ExecutablePath: 'C:\\Users\\anton\\other\\streamloop.exe', CommandLine: 'C:\\Users\\anton\\sl' },
+      { ProcessId: 3, ExecutablePath: 'C:\\Users\\anton\\sl2\\streamloop.exe', CommandLine: '' },
+    ];
+
+    // Act
+    const found = exesUnder(procs, 'C:\\Users\\anton\\SL\\');
+
+    // Assert
+    expect(found.map((p) => p.ProcessId)).toEqual([1]);
   });
 });

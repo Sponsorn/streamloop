@@ -30,6 +30,7 @@ import {
   allProcesses, sweepLeftovers, quickStop, tempFolders, onInterrupt, foregroundGate, SKIPPED, startApp, explorerEnv, signalQuit, installCensus, under,
   VARIANTS, ASSET_PORT, exeName, buildVariants, buildSlates, prepareBase, makeTestKey, writeReleaseList, assetHost, installWithExe,
   wizard, waitLive, nodeStatus, cmdLauncher, regValue, regValues, linkTarget, realMachine, runCommandParts, runningFrom, killAll,
+  uninstallLauncherLines, mayRemoveDefaultFolder, exesUnder,
 } from '../../../supervisor/scripts/install-kit.mjs';
 import { partAssetName } from '../../../build/manifest.mjs';
 
@@ -101,11 +102,12 @@ process.on('exit', () => { try { if (JSON.parse(readFileSync(LOCK, 'utf8')).pid 
 if (INSTALLER && !process.env.LOCALAPPDATA) { note('LOCALAPPDATA is not set, so the install window\'s default folder is unknown'); process.exit(2); }
 // The teardown removes the default folder, so it must be one this session made.
 if (INSTALLER && existsSync(DEFAULT_ROOT)) { note(`BLOCKED: ${DEFAULT_ROOT} exists. Uninstall that StreamLoop, or remove the folder if a killed session left it.`); process.exit(3); }
-/** Every folder the session stops and removes at its end; the default folder can only be here when it was absent. */
-const DIRS = INSTALLER ? [ROOT, DOWNLOADS, TAKEN, EMPTY, DEFAULT_ROOT] : [ROOT];
+/** Every folder the session stops and removes at its end. The default folder is added by the teardown, only when
+ *  the install in it is the session's (`mayRemoveDefaultFolder`), since a real one may have been put there meanwhile. */
+const DIRS = INSTALLER ? [ROOT, DOWNLOADS, TAKEN, EMPTY] : [ROOT];
 /** The user's own Run value, Settings, Apps entry and Start menu link, read only; the teardown checks them unchanged. */
 const machineBefore = INSTALLER ? await realMachine() : null;
-const swept = await sweepLeftovers({ dirs: DIRS.filter((d) => d !== DEFAULT_ROOT), ascii: IN_TEMP, mediamtx: join(TOOLS, 'mediamtx.exe') });
+const swept = await sweepLeftovers({ dirs: DIRS, ascii: IN_TEMP, mediamtx: join(TOOLS, 'mediamtx.exe') });
 if (swept.found.length || swept.removed.length) note('swept what an earlier session left', swept);
 const taken = [];
 for (const port of [7654, 4417, 4416, CATCHER_PORT, ASSET_PORT]) if (await portOpen(port)) taken.push(port);
@@ -251,16 +253,7 @@ async function installerSession() {
       ')',
       `start "" "${pct(LINK)}"`,
     ],
-    'Uninstall as Settings, Apps does.cmd': [
-      'set "UNINSTALL="',
-      `for /f "tokens=2,*" %%A in ('reg query "HKCU\\${pct(sandbox.uninstallKey)}" /v UninstallString 2^>nul ^| findstr /c:"REG_SZ"') do set "UNINSTALL=%%B"`,
-      'if not defined UNINSTALL (',
-      '  echo StreamLoop is not installed with the test switches, so there is nothing to uninstall.',
-      '  pause',
-      '  exit /b 1',
-      ')',
-      'start "" %UNINSTALL%',
-    ],
+    'Uninstall as Settings, Apps does.cmd': uninstallLauncherLines(sandbox.uninstallKey),
   };
   for (const [name, lines] of Object.entries(launchers)) writeFileSync(join(DOWNLOADS, name), cmdLauncher(env, lines), 'utf8');
 
@@ -405,10 +398,9 @@ async function installerState() {
 
 /** The test entry's install folder when it is none of the session's own and no drive's top: its StreamLoop is
  *  stopped at the end, and the folder is left in place. */
-async function installedElsewhere() {
-  const at = (await regValues(sandbox.uninstallKey))?.InstallLocation;
+function installedElsewhere(at, dirs) {
   if (!at || dirname(at) === at) return null;
-  return DIRS.some((d) => d.toLowerCase() === at.toLowerCase()) ? null : at;
+  return dirs.some((d) => d.toLowerCase() === at.toLowerCase()) ? null : at;
 }
 
 /** Removes the uninstall's copies in %TEMP% made since the session started; each normally removes itself. */
@@ -428,15 +420,24 @@ function removeUninstallCopies() {
 async function teardown() {
   if (teardown.done) return;
   teardown.done = true;
-  const elsewhere = INSTALLER ? await installedElsewhere() : null;
+  // Read before the test key goes: the entry says where the session's own install is.
+  const sandboxAt = INSTALLER ? (await regValues(sandbox.uninstallKey))?.InstallLocation ?? null : null;
+  let dirs = DIRS;
+  if (INSTALLER) {
+    const realAt = (await regValues('Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\StreamLoop'))?.InstallLocation ?? null;
+    const mayRemove = mayRemoveDefaultFolder({ folder: DEFAULT_ROOT, sandboxLocation: sandboxAt, realLocation: realAt, hasInstall: existsSync(join(DEFAULT_ROOT, 'app', 'config.json')) });
+    if (mayRemove) dirs = [...DIRS, DEFAULT_ROOT];
+    else note(`left ${DEFAULT_ROOT} alone: a StreamLoop the session did not install is there`, { realAt, sandboxAt });
+  }
+  const elsewhere = INSTALLER ? installedElsewhere(sandboxAt, [...DIRS, DEFAULT_ROOT]) : null;
   // The keepers first, so nothing starts the control process again; the sweep then ends the app and the rest.
-  note('quick stop', await quickStop([], elsewhere ? [...DIRS, elsewhere] : DIRS));
+  note('quick stop', await quickStop([], elsewhere ? [...dirs, elsewhere] : dirs));
   await sleep(3000);
   if (elsewhere) {
-    const killed = await killAll((await runningFrom([elsewhere])).filter(isStreamLoop));
+    const killed = await killAll(exesUnder(await allProcesses(), elsewhere).filter(isStreamLoop));
     note('stopped the StreamLoop installed outside the session\'s folders, and left the folder', { folder: elsewhere, killed });
   }
-  note('sweep', await sweepLeftovers({ dirs: DIRS, ascii: IN_TEMP, mediamtx: join(TOOLS, 'mediamtx.exe') }));
+  note('sweep', await sweepLeftovers({ dirs, ascii: IN_TEMP, mediamtx: join(TOOLS, 'mediamtx.exe') }));
   if (INSTALLER) note('removed the uninstall\'s copies in %TEMP%', removeUninstallCopies());
   if (mediamtx && mediamtx.exitCode === null) await run('taskkill', ['/F', '/T', '/PID', String(mediamtx.pid)]);
   for (const s of servers) { s.clearFaults?.(); s.close(); s.closeAllConnections?.(); }
