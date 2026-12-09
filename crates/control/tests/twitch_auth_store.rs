@@ -128,3 +128,19 @@ fn removing_a_missing_file_is_ok() {
     // Assert
     assert!(result.is_ok());
 }
+
+#[test]
+fn a_saved_sign_in_marks_its_folder_as_streamloops_for_the_install() {
+    // Arrange: the sign-in beside a held ffmpeg, which alone would make the folder anyone's
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("left");
+    std::fs::create_dir_all(root.join("ffmpeg")).unwrap();
+    std::fs::write(root.join("ffmpeg").join("ffmpeg.exe"), b"a held ffmpeg").unwrap();
+    save(&root.join("data").join("twitch-auth.json"), &AuthFile { channel: Some(sign_in()), ..AuthFile::default() }).unwrap();
+
+    // Act
+    let checked = streamloop_install::install::check_folder_with(&root, &[]);
+
+    // Assert
+    assert_eq!(checked, Ok(true));
+}

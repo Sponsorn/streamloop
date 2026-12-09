@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::SystemTime;
 
 use streamloop_common::config::DEFAULT_CONFIG;
+use streamloop_common::keeper_record::KeeperRecord;
 use streamloop_common::manifest::{self, is_sha256_hex, Manifest, Part};
 use streamloop_common::parts::{save_manifest, Hashing};
 use streamloop_common::paths::{Layout, PART_PATHS};
@@ -258,7 +259,8 @@ fn folder_kind(layout: &Layout) -> io::Result<Folder> {
 }
 
 /// Whether the root holds a file only StreamLoop writes, so a person's folder whose names merely match StreamLoop's
-/// (`ffmpeg\`, `data\`, `README.txt`) is never installed over and later removed by an uninstall.
+/// (`ffmpeg\`, `data\`, `README.txt`) is never installed over and later removed by an uninstall. A file in `data\`
+/// or `app\` counts by its content, never by its name alone.
 fn holds_a_mark(layout: &Layout) -> io::Result<bool> {
     for entry in std::fs::read_dir(&layout.root)? {
         let entry = entry?;
@@ -267,17 +269,34 @@ fn holds_a_mark(layout: &Layout) -> io::Result<bool> {
             return Ok(true);
         }
     }
-    if [&layout.saved_manifest, &layout.keeper_record, &layout.twitch_auth].into_iter().any(|p| p.is_file()) {
-        return Ok(true);
-    }
-    Ok(is_streamloops_config(&layout.config))
+    Ok(read_json::<Manifest>(&layout.saved_manifest).is_some()
+        || is_streamloops_keeper_record(&layout.keeper_record)
+        || is_streamloops_sign_in(&layout.twitch_auth)
+        || is_streamloops_config(&layout.config))
+}
+
+/// The JSON in `path`, past a BOM; `None` when the file is missing or does not read as a `T`.
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)).ok()
+}
+
+/// The keeper always records its PID and version; every field has a default, so `{}` reads as a record too.
+fn is_streamloops_keeper_record(path: &Path) -> bool {
+    read_json::<KeeperRecord>(path).is_some_and(|record| record.keeper_pid != 0 && !record.version.is_empty())
+}
+
+/// The sign-in file as the control process writes it (`twitch_auth_store` in `crates/control`): roles, at least one of
+/// them a stored sign-in.
+fn is_streamloops_sign_in(path: &Path) -> bool {
+    const SIGN_IN: [&str; 4] = ["login", "userId", "refreshTokenProtected", "savedAt"];
+    read_json::<serde_json::Map<String, serde_json::Value>>(path)
+        .is_some_and(|roles| roles.values().any(|role| SIGN_IN.iter().all(|field| role.get(field).is_some_and(serde_json::Value::is_string))))
 }
 
 /// Every config StreamLoop writes holds the `supervisor` section, the default and each save alike.
 fn is_streamloops_config(path: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(path) else { return false };
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|json| json.get("supervisor").is_some_and(serde_json::Value::is_object))
+    read_json::<serde_json::Value>(path).is_some_and(|json| json.get("supervisor").is_some_and(serde_json::Value::is_object))
 }
 
 /// Whether every entry at the top of the root is one of StreamLoop's own (`uninstall::is_own`), with no link at the

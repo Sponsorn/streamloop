@@ -16,7 +16,8 @@ use crate::testing::TestTargets;
 
 const EXE: &[u8] = b"the installed streamloop.exe";
 const CONFIG: &[u8] = br#"{ "port": 7655, "playlists": [{ "id": "PLkept" }] }"#;
-const AUTH: &[u8] = br#"{"channel":{"login":"kept"}}"#;
+/// A Twitch sign-in as the control process stores it.
+const AUTH: &[u8] = br#"{"channel":{"login":"kept","userId":"123","refreshTokenProtected":"AQAAANCMnd8BFdERjHoAwE","seenLive":true,"notSeenWarned":false,"lapsed":false,"savedAt":"2026-12-02T10:00:00Z"}}"#;
 const UPDATE_RUNNING: &str = "An update is running. Try again when it is done.";
 const DID_NOT_STOP: &str = "It was still running a minute later. Quit StreamLoop from its tray icon, then try again.";
 

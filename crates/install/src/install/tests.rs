@@ -1152,11 +1152,24 @@ fn junction(link: &Path, target: &Path) {
     assert!(status.success());
 }
 
+/// A Twitch sign-in in `data\twitch-auth.json` as the control process stores it.
+const KEPT_AUTH: &[u8] = br#"{
+  "channel": {
+    "login": "kept",
+    "userId": "123",
+    "refreshTokenProtected": "AQAAANCMnd8BFdERjHoAwE",
+    "seenLive": true,
+    "notSeenWarned": false,
+    "lapsed": false,
+    "savedAt": "2026-12-02T10:00:00Z"
+  }
+}"#;
+
 /// What an uninstall that kept the settings leaves: the settings, the sign-in and an empty logs folder.
 fn kept_settings(dir: &Path) {
     let l = Layout::new(dir);
     write(&l.config, OLD_CONFIG.as_bytes());
-    write(&l.twitch_auth, br#"{"channel":{"login":"kept"}}"#);
+    write(&l.twitch_auth, KEPT_AUTH);
     std::fs::create_dir_all(&l.app_logs).unwrap();
 }
 
@@ -1167,7 +1180,7 @@ fn check_folder_reuses_a_folder_holding_only_kept_settings_and_refuses_one_with_
     let kept = temp.path().join("kept");
     kept_settings(&kept);
     let only_auth = temp.path().join("only-auth");
-    write(&Layout::new(&only_auth).twitch_auth, b"{}");
+    write(&Layout::new(&only_auth).twitch_auth, KEPT_AUTH);
     let more = temp.path().join("more");
     kept_settings(&more);
     write(&more.join("notes.txt"), b"mine");
@@ -1195,7 +1208,7 @@ fn install_into_a_folder_holding_only_kept_settings_keeps_both_files() {
     assert!(installed.is_ok(), "{installed:?}");
     let l = f.layout();
     assert_eq!(read(&l.config), OLD_CONFIG.as_bytes());
-    assert_eq!(read(&l.twitch_auth), br#"{"channel":{"login":"kept"}}"#);
+    assert_eq!(read(&l.twitch_auth), KEPT_AUTH);
     assert_eq!(read(&l.exe), NEW_EXE);
     assert!(f.log().contains("settings of an earlier install"), "{}", f.log());
 }
@@ -1332,36 +1345,109 @@ fn check_folder_refuses_a_config_of_another_program_under_app() {
     assert_eq!(results, (Err(InstallError::FolderNotEmpty), Err(InstallError::FolderNotEmpty)));
 }
 
+/// A folder under `parent` for each of `contents`: a held ffmpeg, and `rel` holding those bytes.
+fn leftovers_marked_by(parent: &Path, rel: &str, contents: &[&[u8]]) -> Vec<PathBuf> {
+    contents
+        .iter()
+        .enumerate()
+        .map(|(i, bytes)| {
+            let dir = parent.join(format!("{}-{i}", rel.replace('/', "-")));
+            write(&Layout::new(&dir).ffmpeg, b"a held ffmpeg");
+            write(&rel.split('/').fold(dir.clone(), |p, part| p.join(part)), bytes);
+            dir
+        })
+        .collect()
+}
+
+/// `data\keeper.json` as the keeper writes it.
+fn keeper_record() -> Vec<u8> {
+    let record = KeeperRecord { keeper_pid: 4100, version: VERSION.into(), control_pid: Some(4200), holds_control: true, ..Default::default() };
+    serde_json::to_vec(&record).unwrap()
+}
+
 #[test]
 fn check_folder_reuses_leftovers_that_hold_any_file_only_streamloop_writes() {
-    // Arrange: a held ffmpeg beside each mark in turn
+    // Arrange: a held ffmpeg beside each mark in turn, each as StreamLoop writes it
     let temp = tempfile::tempdir().unwrap();
+    let manifest = manifest_with(NEW_EXE, |_| {});
+    let keeper = keeper_record();
     let marks: [(&str, &[u8]); 8] = [
         ("streamloop.exe.old", b"exe"),
         ("streamloop.exe.bad", b"exe"),
         ("streamloop.exe.old-2", b"exe"),
         ("streamloop.exe.part", b"exe"),
-        ("data/manifest.json", b"{}"),
-        ("data/keeper.json", b"{}"),
-        ("data/twitch-auth.json", b"{}"),
+        ("data/manifest.json", &manifest),
+        ("data/keeper.json", &keeper),
+        ("data/twitch-auth.json", KEPT_AUTH),
         ("app/config.json", DEFAULT_CONFIG.as_bytes()),
     ];
-    let dirs: Vec<PathBuf> = marks
-        .iter()
-        .enumerate()
-        .map(|(i, (mark, bytes))| {
-            let dir = temp.path().join(format!("left-{i}"));
-            write(&Layout::new(&dir).ffmpeg, b"a held ffmpeg");
-            write(&mark.split('/').fold(dir.clone(), |p, part| p.join(part)), bytes);
-            dir
-        })
-        .collect();
+    let dirs: Vec<PathBuf> = marks.iter().flat_map(|(mark, bytes)| leftovers_marked_by(temp.path(), mark, &[bytes])).collect();
 
     // Act
     let results: Vec<_> = dirs.iter().map(|dir| check_folder_with(dir, &[])).collect();
 
     // Assert
     assert_eq!(results, vec![Ok(true); marks.len()], "{marks:?}");
+}
+
+#[test]
+fn check_folder_refuses_a_folder_whose_only_mark_is_a_data_manifest_json_that_is_no_release_manifest() {
+    // Arrange: another program's manifest, an empty object and text, each beside a held ffmpeg
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = leftovers_marked_by(temp.path(), "data/manifest.json", &[br#"{ "name": "my-site", "version": "1.0.0" }"#, b"{}", b"not json"]);
+
+    // Act
+    let results: Vec<_> = dirs.iter().map(|dir| check_folder_with(dir, &[])).collect();
+
+    // Assert
+    assert_eq!(results, vec![Err(InstallError::FolderNotEmpty); dirs.len()]);
+}
+
+#[test]
+fn check_folder_refuses_a_folder_whose_only_mark_is_a_data_keeper_json_that_is_no_keeper_record() {
+    // Arrange: another program's file, and an empty object and array, which fill a keeper record with its defaults
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = leftovers_marked_by(temp.path(), "data/keeper.json", &[br#"{ "keeper": "mine" }"#, b"{}", b"[]"]);
+
+    // Act
+    let results: Vec<_> = dirs.iter().map(|dir| check_folder_with(dir, &[])).collect();
+
+    // Assert
+    assert_eq!(results, vec![Err(InstallError::FolderNotEmpty); dirs.len()]);
+}
+
+#[test]
+fn check_folder_refuses_a_folder_whose_only_mark_is_a_data_twitch_auth_json_that_holds_no_sign_in() {
+    // Arrange: a role with only a login, another program's token and an empty object
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = leftovers_marked_by(
+        temp.path(),
+        "data/twitch-auth.json",
+        &[br#"{ "channel": { "login": "someone" } }"#, br#"{ "token": "abc" }"#, b"{}"],
+    );
+
+    // Act
+    let results: Vec<_> = dirs.iter().map(|dir| check_folder_with(dir, &[])).collect();
+
+    // Assert
+    assert_eq!(results, vec![Err(InstallError::FolderNotEmpty); dirs.len()]);
+}
+
+#[test]
+fn check_folder_refuses_kept_settings_whose_sign_in_file_and_config_are_not_streamloops() {
+    // Arrange: the two files an uninstall keeps, a sign-in file with no stored sign-in and a config with no
+    // `supervisor` section
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("kept");
+    let l = Layout::new(&dir);
+    write(&l.config, OLD_CONFIG.as_bytes());
+    write(&l.twitch_auth, br#"{ "channel": { "login": "someone" } }"#);
+
+    // Act
+    let result = check_folder_with(&dir, &[]);
+
+    // Assert
+    assert_eq!(result, Err(InstallError::FolderNotEmpty));
 }
 
 #[test]
@@ -1411,7 +1497,7 @@ fn install_into_what_a_cut_off_removal_left_keeps_the_settings_and_replaces_the_
     assert!(installed.is_ok(), "{installed:?}");
     let l = f.layout();
     assert_eq!(read(&l.config), OLD_CONFIG.as_bytes());
-    assert_eq!(read(&l.twitch_auth), br#"{"channel":{"login":"kept"}}"#);
+    assert_eq!(read(&l.twitch_auth), KEPT_AUTH);
     assert_eq!(read(&l.exe), NEW_EXE);
     assert_eq!(read(&l.ffmpeg), part_bytes("ffmpeg/ffmpeg.exe"));
     assert!(!Layout::aside_of(&l.exe, 1).exists(), "the held exe was let go of, so it is removed");
