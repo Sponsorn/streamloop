@@ -212,6 +212,19 @@ export function gapStats(fromMs, toMs) {
 /** No reader reconnect, packets throughout and no stretch of `limitMs` or more without one. */
 export const noDrop = (g, limitMs = 1000) => g != null && g.packets > 0 && g.readerReconnects === 0 && g.maxWallGapMs < limitMs;
 
+/** The reader's packets and reconnects from `marginMs` before `g`'s longest gap began to `marginMs` after it ended,
+ *  each packet with its arrival time: whether the stream stopped or the packets came late shows there. */
+export function packetsAround(g, { marginMs = 3000, list = packets, reconnectList = reconnects } = {}) {
+  const at = Date.parse(g.maxGapAt);
+  const from = at - marginMs;
+  const to = at + g.maxWallGapMs + marginMs;
+  return {
+    from: iso(from), to: iso(to), gap: { at: g.maxGapAt, ms: g.maxWallGapMs, dtsS: g.maxGapDtsS },
+    reconnects: reconnectList.filter((t) => t >= from && t <= to).map((t) => iso(t)),
+    packets: list.filter((p) => p.ms >= from && p.ms <= to).map((p) => ({ at: iso(p.ms), s: p.s, dts: p.dts, seg: p.seg })),
+  };
+}
+
 export function hashTree(dir) {
   const h = createHash('sha256');
   let files = 0;

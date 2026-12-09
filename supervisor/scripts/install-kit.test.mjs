@@ -9,7 +9,7 @@ import { describe, expect, test } from 'vitest';
 import {
   variantsAfter, grepTree, checksumOf, discordMessages, makeTestKey, writeReleaseList, buildSlates, assetHost, installWithExe,
   killAll, quickStop, VARIANTS, ASSET_PORT, exeName, prepareBase, defaultPartsDirs, buildVariants, instanceNames, parseBreakaway,
-  gapStats, packets, resetReader,
+  gapStats, packets, resetReader, packetsAround,
 } from './install-kit.mjs';
 import { partAssetName } from '../../build/manifest.mjs';
 import { PART_PATHS } from '../../build/release-layout.js';
@@ -257,6 +257,31 @@ describe('gapStats', () => {
     expect(late).toEqual({ packets: 5, readerReconnects: 0, maxWallGapMs: 2000, maxGapAt: new Date(t0 + 200).toISOString(), maxGapDtsS: 0.033 });
     expect(edge).toMatchObject({ maxWallGapMs: 1500, maxGapAt: new Date(t0 - 1500).toISOString(), maxGapDtsS: null });
     resetReader();
+  });
+});
+
+describe('packetsAround', () => {
+  test('keeps the packets and reconnects from 3 s before the longest gap to 3 s after it, with their arrival times', () => {
+    // Arrange: a packet every 500 ms, then 2 s with none, then a reconnect and packets again
+    const t0 = Date.parse('2026-12-09T04:00:00.000Z');
+    const list = [];
+    for (let ms = 0; ms <= 10_000; ms += 500) list.push({ ms: t0 + ms, s: 0, dts: ms / 1000, seg: 0 });
+    for (let ms = 12_000; ms <= 20_000; ms += 500) list.push({ ms: t0 + ms, s: 0, dts: ms / 1000, seg: 1 });
+    const g = { maxGapAt: new Date(t0 + 10_000).toISOString(), maxWallGapMs: 2000, maxGapDtsS: 2 };
+
+    // Act
+    const around = packetsAround(g, { list, reconnectList: [t0, t0 + 11_000] });
+
+    // Assert
+    expect(around.from).toBe('2026-12-09T04:00:07.000Z');
+    expect(around.to).toBe('2026-12-09T04:00:15.000Z');
+    expect(around.gap).toEqual({ at: g.maxGapAt, ms: 2000, dtsS: 2 });
+    expect(around.reconnects).toEqual(['2026-12-09T04:00:11.000Z']);
+    expect(around.packets.map((p) => p.at)).toEqual([
+      ...[7, 7.5, 8, 8.5, 9, 9.5, 10].map((s) => new Date(t0 + s * 1000).toISOString()),
+      ...[12, 12.5, 13, 13.5, 14, 14.5, 15].map((s) => new Date(t0 + s * 1000).toISOString()),
+    ]);
+    expect(around.packets[0]).toEqual({ at: '2026-12-09T04:00:07.000Z', s: 0, dts: 7, seg: 0 });
   });
 });
 

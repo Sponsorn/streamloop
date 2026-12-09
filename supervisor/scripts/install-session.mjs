@@ -54,7 +54,7 @@ import net from 'node:net';
 import { dailyFiles, EVENTS, PLAYLIST, redact, exeMode, installSandbox, testKeyDeleteArgs } from './lib.mjs';
 import {
   run, KEY, INGEST, READ_URL, SUP, sleep, iso, Stop, useOut, note, waitFor, nodeUp, api, nodeStatus, supStatus, waitLive,
-  packets, reconnects, runReader, stopReader, resetReader, gapStats, noDrop, sha256File, grepTree, portOpen,
+  packets, reconnects, runReader, stopReader, resetReader, gapStats, noDrop, packetsAround, sha256File, grepTree, portOpen,
   allProcesses, under, runningFrom, killAll, sweepLeftovers, onInterrupt, interrupted, quickStop, tempFolders, useApiPort,
   VARIANTS, exeName, ASSET_PORT, buildVariants, writeReleaseList, assetHost, discordMessages, makeTestKey, buildSlates, prepareBase,
   installWithExe, pathNoFfmpeg, signalQuit, realMachine, regValue, regValues, regKeyExists, linkTarget, spawn,
@@ -119,6 +119,9 @@ const OLD_GONE_WITHIN_MS = 120_000;
 const KEEPER_RESTART_MS = 10_000;
 /** The app starts a keeper once nothing has answered for 30 s; K3 allows 45 s for the keeper and the control process. */
 const NEW_KEEPER_WITHIN_MS = 45_000;
+/** The earliest K3's new keeper can come: the 30 s count from the app's last answer, which can be one 5 s tray poll
+ *  before the kill, less 1 s for when the kill is timed. */
+const NEW_KEEPER_AFTER_MS = 30_000 - 5_000 - 1_000;
 const CATCHER_PORT = 8790;
 const WEBHOOK = `http://127.0.0.1:${CATCHER_PORT}/webhook/install`;
 const BREAK_AT_S = 300;
@@ -553,7 +556,7 @@ async function onAirLanding(r, w, probe, to, label, before, app = null) {
     configAndKeyKept: after.config.sha256 === before.config.sha256 && after.config.keyBlobSha256 === before.config.keyBlobSha256 && after.config.keySet,
     updateFilesGoneWithin180s: tFilesGone !== null && tFilesGone - L.tStart <= CONFIRM_MS && !after.files.update && !after.files.landed,
     oneSupervisorOneControl: after.cores.length === 1 && after.controls.length === 1,
-    liveAgainSteady: live.value !== null && noDrop(steady),
+    liveAgainSteady: live.value !== null && stayedUp(steady, `${label} after ${to}`),
     changingRoutes409WhileLanding: p.ok,
     timelineSaysInstallingAndUpdated: tl.includes(`Installing StreamLoop ${to}. The stream restarts.`) && tl.includes(`Updated to StreamLoop ${to}.`),
     discordGotInstalling: said.includes(`Recovery action: **Installing StreamLoop ${to}. The stream restarts.**`),
@@ -829,6 +832,15 @@ function copyEvidence(file, name) {
   try { if (existsSync(file)) copyFileSync(file, join(runOut, name)); } catch { /* evidence only */ }
 }
 
+/** noDrop; on a drop the reader's packets around the longest gap go to packets-<label>.json in the run folder. */
+function stayedUp(g, label) {
+  const ok = noDrop(g);
+  if (!ok && g?.packets > 0) {
+    try { writeFileSync(join(runOut, `packets-${label.replace(/[^\w.-]+/g, '-')}.json`), JSON.stringify(packetsAround(g), null, 2)); } catch { /* evidence only */ }
+  }
+  return ok;
+}
+
 // runs
 
 /** An install that failed: nothing of its run in the folder, nothing registered and nothing running. */
@@ -895,7 +907,7 @@ async function runInstall(r) {
   const u = await updStatus();
   Object.assign(c, {
     'I1.oneOfEach': oneOfEach(s1),
-    'I1.readerSteady': noDrop(i.reader),
+    'I1.readerSteady': stayedUp(i.reader, 'I1'),
     // As the jobs this harness runs in allow one hop out after the app's and the keeper's detach (BREAKAWAY).
     'I1.supervisorLaunchedWithBreakawayWhereTheJobAllows': launched.length > 0 && launched.at(-1).breakaway === BREAKAWAY.secondHopBreaksAway,
     'I1.versionIsNAndNotDevMode': u?.currentVersion === VERSION && u?.isDevMode === false && (await supStatus())?.version === VERSION,
@@ -984,7 +996,7 @@ async function runApp(r) {
   a.A1 = { snapshot: snapBrief(s1), reader: gapStats(Date.now() - 12_000, Date.now()) };
   Object.assign(c, {
     'A1.oneOfEach': oneOfEach(s1),
-    'A1.wizardTakesItLive': i.firstRun === true && i.keyStatus === 200 && i.saveStatus === 200 && noDrop(a.A1.reader),
+    'A1.wizardTakesItLive': i.firstRun === true && i.keyStatus === 200 && i.saveStatus === 200 && stayedUp(a.A1.reader, 'A1'),
     'A1.windowsOnlyTheApps': onScreen(i.shown, app1 !== null && appWindows(s1, app1).length > 0 && s1.windows.every((w) => w.pid === app1)),
     'I7.installWroteTheRunValue': (await runValue()) === expected,
   });
@@ -1021,7 +1033,7 @@ async function runApp(r) {
     'K1.theKeeperRecordsTheCrash': k1.record?.lastExit?.action === 'restarted' && k1.record.lastExit.code === 1 && k1.record.keeperPid === keeper1 && k1.record.controlPid === back1.value,
     'K1.sameKeeperSameSupervisorSameApp': JSON.stringify(pidsOf(sK1, 'keepers')) === JSON.stringify([keeper1]) && JSON.stringify(pidsOf(sK1, 'supervisors')) === JSON.stringify(sups1)
       && JSON.stringify(sK1.appPids) === JSON.stringify([app1]),
-    'K1.streamStaysUp': noDrop(k1.gap),
+    'K1.streamStaysUp': stayedUp(k1.gap, 'K1'),
     'K1.noWindowAfterTheRestart': app1 !== null && appWindows(sK1, app1).length === 0,
   });
 
@@ -1061,10 +1073,9 @@ async function runApp(r) {
   k3.after = snapBrief(sK3);
   k3.gap = gapStats(tKill3 - 2000, Date.now());
   Object.assign(c, {
-    // The 30 s count from the app's last answer, up to one 5 s tray poll before the kill.
-    'K3.newKeeperAfter30sWithin45s': k3.newKeeperAndControlMs !== null && k3.newKeeperAndControlMs >= 20_000 && k3.newKeeperAndControlMs <= NEW_KEEPER_WITHIN_MS,
+    'K3.newKeeperAfter30sWithin45s': k3.newKeeperAndControlMs !== null && k3.newKeeperAndControlMs >= NEW_KEEPER_AFTER_MS && k3.newKeeperAndControlMs <= NEW_KEEPER_WITHIN_MS,
     'K3.oneOfEachSameSupervisorSameApp': oneOfEach(sK3) && JSON.stringify(pidsOf(sK3, 'supervisors')) === JSON.stringify(sups3) && JSON.stringify(sK3.appPids) === JSON.stringify([app2]),
-    'K3.streamStaysUp': noDrop(k3.gap),
+    'K3.streamStaysUp': stayedUp(k3.gap, 'K3'),
   });
 
   // K5: POST /api/shutdown with the app running: the control process and the keeper end, nothing starts them again
@@ -1090,7 +1101,7 @@ async function runApp(r) {
   Object.assign(c, {
     'K5.controlProcessAndKeeperEnd': k5.shutdown === 200 && down5.value === true && k5.record?.lastExit?.action === 'ended' && k5.record.lastExit.code === 0,
     'K5.nothingStartsThemFor60s': samples5.length >= 15 && samples5.every((x) => x.keepers === 0 && x.controls === 0 && x.apps === 1),
-    'K5.streamStaysUp': samples5.every((x) => JSON.stringify(x.supervisors) === JSON.stringify(sups5)) && noDrop(k5.gap),
+    'K5.streamStaysUp': samples5.every((x) => JSON.stringify(x.supervisors) === JSON.stringify(sups5)) && stayedUp(k5.gap, 'K5'),
   });
 
   // K2: another program holds the port and drops every connection. The app's keeper finds the port taken, ends and
@@ -1123,7 +1134,7 @@ async function runApp(r) {
       'K2.theKeeperEndsOnThePortTaken': ended.value?.lastExit?.action === 'port-taken' && keeperGone.value === true
         && k2.keeperLog.some((l) => l.includes('Another StreamLoop is already running on this PC, so this one stopped (exit code 2).')),
       'K2.theAppStartsNoKeeperAfter': samples.length >= 10 && samples.every((x) => x.keepers === 0 && x.controls === 0 && JSON.stringify(x.apps) === JSON.stringify([appK2.pid])),
-      'K2.streamStaysUp': JSON.stringify(pidsOf(await installSnapshot(), 'supervisors')) === JSON.stringify(sups5) && noDrop(k2.gap),
+      'K2.streamStaysUp': JSON.stringify(pidsOf(await installSnapshot(), 'supervisors')) === JSON.stringify(sups5) && stayedUp(k2.gap, 'K2'),
     });
   } finally {
     await new Promise((resolve) => { holder.close(() => resolve()); });
@@ -1138,7 +1149,7 @@ async function runApp(r) {
   const sBack = await installSnapshot();
   a.back = snapBrief(sBack);
   c['K2.backWithTheSameSupervisor'] = oneOfEach(sBack) && sBack.appPids[0] === appBack.pid && JSON.stringify(pidsOf(sBack, 'supervisors')) === JSON.stringify(sups5)
-    && noDrop(gapStats(tShut - 2000, Date.now()));
+    && stayedUp(gapStats(tShut - 2000, Date.now()), 'K5 to the return after K2');
   if (appWindows(sBack, appBack.pid).length > 0) await closeAppWindow([appBack.pid]);
 
   // A15 and A16: a foreign Host, no Host or any Origin is refused on 7654 and 4417, before routing and the token.
@@ -1179,7 +1190,7 @@ async function runApp(r) {
     'A15.refusedWith403': refused.every((x) => x.status === 403 && x.error === REFUSED),
     'A15.loopbackHostsAnswer': plain.every((s) => s === 200),
     'A15.supervisorStillStreams': supsBefore.length === 1 && JSON.stringify(supsAfter) === JSON.stringify(supsBefore) && sup?.encoder?.alive === true
-      && a.A15.stream === 'live' && noDrop(a.A15.gap),
+      && a.A15.stream === 'live' && stayedUp(a.A15.gap, 'A15'),
     'A16.adminIs404': admin.status === 404,
   });
 
@@ -1602,7 +1613,7 @@ async function runRollback(r) {
     // the window, plus a 2 s poll and its 1 s client timeout
     rolledBackWithin180s: L.result?.result === 'rolled-back' && L.result?.to === V1 && tSwapBack !== null && tSwapBack - tN1 <= CONFIRM_MS + 5000,
     exeIsNAgain: after.exeVersion === VERSION && after.currentVersion === VERSION,
-    streamingOnN: live.value !== null && after.supervisorVersion === VERSION && after.cores.length === 1 && noDrop(r.rollback.steadyAfter),
+    streamingOnN: live.value !== null && after.supervisorVersion === VERSION && after.cores.length === 1 && stayedUp(r.rollback.steadyAfter, 'after the rollback'),
     ...prefixed('files', files.checks),
     changingRoutes409WhileN1Confirms: p.ok,
     oneCritical: criticals.length === 1 && criticals[0] === `**CRITICAL:** ${text}`,
@@ -1678,7 +1689,7 @@ async function runRollbackKeeper(r) {
     ...prefixed('files', files.checks),
     n1SupervisorReplacedByVersionRule: n1Sup.value?.length === 1 && after.cores.length === 1 && after.cores[0].pid !== n1Sup.value[0] && after.supervisorVersion === VERSION && tl.includes(replaceText),
     exeIsNAgain: after.exeVersion === VERSION && after.currentVersion === VERSION,
-    streamBack: live.value !== null && noDrop(r.rollbackKeeper.steadyAfter),
+    streamBack: live.value !== null && stayedUp(r.rollbackKeeper.steadyAfter, 'after the keeper rollback'),
     progressSaysRolledBack: st?.to === V1 && st.result === 'rolled-back',
     timelineSaysWhy: tl.includes(whyText),
     oneCritical: r.rollbackKeeper.criticals.length === 1 && r.rollbackKeeper.criticals[0] === `**CRITICAL:** ${whyText}`,
