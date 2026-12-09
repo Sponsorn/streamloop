@@ -3,7 +3,7 @@
 //! A landing or a rollback never changes whether the stream is held.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
@@ -972,30 +972,47 @@ fn keep_manifest(layout: &Layout, version: &str) {
 /// Removes `streamloop.exe.old` and each replaced part's `.old`. One Windows still refuses (the old app, a read-back's
 /// ffmpeg) is tried again every 5 s for 2 minutes by a task the caller does not wait for, then left with a warning.
 fn remove_old_files(deps: &LandingDeps, record: &LandedRecord) {
-    let mut held = update_files::remove_old_files(deps.fs.as_ref(), &deps.layout, record);
+    let held = update_files::remove_old_files(deps.fs.as_ref(), &deps.layout, record);
     if held.is_empty() {
         return;
     }
     tracing::info!(files = ?held, "Files the update replaced are still in use; trying again every 5 s for 2 minutes");
-    let (fs, gate, landed) = (deps.fs.clone(), deps.gate.clone(), deps.layout.landed.clone());
+    retry_removal(deps.fs.clone(), deps.gate.clone(), deps.layout.landed.clone(), held, "the update replaced");
+}
+
+/// The `.bad` files the start could not remove: the app that had followed the rolled-back version runs from the exe's
+/// until it follows back, which it does once this control process answers. Tried again every 5 s for 2 minutes by a
+/// task the caller does not wait for, then left for the next start with a warning.
+pub(crate) fn retry_set_aside(fs: Arc<dyn Fs>, gate: LandingGate, landed: PathBuf, held: Vec<PathBuf>) {
+    if held.is_empty() {
+        return;
+    }
+    tracing::info!(files = ?held, "Files a rollback set aside are still in use; trying again every 5 s for 2 minutes");
+    retry_removal(fs, gate, landed, held, "a rollback set aside");
+}
+
+/// Removes each of `held` every 5 s for 2 minutes until it is gone, in a task of its own. `what` ends "a file ..." in
+/// the log.
+fn retry_removal(fs: Arc<dyn Fs>, gate: LandingGate, landed: PathBuf, mut held: Vec<PathBuf>, what: &'static str) {
     tokio::spawn(async move {
         let until = Instant::now() + OLD_FILE_TRIES_FOR;
         loop {
             tokio::time::sleep(OLD_FILE_RETRY).await;
-            // A new landing renames its live files to `.old`, and a try from here on could remove one of those.
+            // A new landing renames its live files to `.old`, and its rollback to `.bad`: a try from here on could
+            // remove one of those.
             if gate.landing_in_progress() || landed.exists() {
-                tracing::info!(files = ?held, "An update is landing; leaving the files the last one replaced");
+                tracing::info!(files = ?held, "An update is landing; leaving the files {what}");
                 return;
             }
             let last = Instant::now() >= until;
             held.retain(|path| match remove_with(fs.as_ref(), path) {
                 Ok(()) => {
-                    tracing::info!(path = %path.display(), "Removed a file the update replaced");
+                    tracing::info!(path = %path.display(), "Removed a file {what}");
                     false
                 }
                 Err(e) => {
                     if last {
-                        tracing::warn!(path = %path.display(), error = %e, "Could not remove a file the update replaced; leaving it");
+                        tracing::warn!(path = %path.display(), error = %e, "Could not remove a file {what}; leaving it");
                     }
                     true
                 }
@@ -1010,8 +1027,9 @@ fn remove_old_files(deps: &LandingDeps, record: &LandedRecord) {
 /// At every start: the stale `.old` files (see `remove_stale_old` and `remove_old_exe_beside_a_marked_record`) and
 /// the `.bad` files a rollback set aside, for the
 /// saved manifest's parts and the rolled-back update's, which may name a part new in it. A part `_update\landed`
-/// names keeps its `.bad`, which a put-back still to finish may need. Blocking file work.
-pub(crate) fn remove_stale_update_files(layout: &Layout) {
+/// names keeps its `.bad`, which a put-back still to finish may need. Blocking file work. Answers the `.bad` files
+/// Windows would not remove, for `retry_set_aside`.
+pub(crate) fn remove_stale_update_files(layout: &Layout) -> Vec<PathBuf> {
     let saved: Vec<String> = parts::saved_manifest(layout).map(|m| m.parts.into_iter().map(|p| p.path).collect()).unwrap_or_default();
     remove_stale_old(layout, &layout.exe);
     remove_set_aside(&layout.exe);
@@ -1029,6 +1047,11 @@ pub(crate) fn remove_stale_update_files(layout: &Layout) {
         }
     }
     update_files::remove_bad_files(&RealFs, layout, &set_aside);
+    std::iter::once(layout.exe.clone())
+        .chain(set_aside.iter().map(|rel| layout.part(rel)))
+        .map(|live| Layout::bad_of(&live))
+        .filter(|bad| bad.exists())
+        .collect()
 }
 
 /// Removes `live`'s `.old` when `live` exists and `_update\landed` does not, so no later rollback puts it back. With
@@ -1275,6 +1298,73 @@ mod tests {
             std::fs::write(&path, "x").unwrap();
         }
         (dir, layout)
+    }
+
+    /// Holds `path` open without delete sharing, so Windows refuses to remove it, as it refuses while an app runs from it.
+    #[cfg(windows)]
+    fn hold(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_bad_exe_the_app_still_runs_from_is_named_at_start() {
+        // Arrange: a rollback set the failed exe aside while the app that had followed it still ran from it
+        let (_dir, layout) = install_with(&["streamloop.exe", "streamloop.exe.bad"]);
+        let bad = Layout::bad_of(&layout.exe);
+        let held = hold(&bad);
+
+        // Act
+        let left = remove_stale_update_files(&layout);
+
+        // Assert
+        drop(held);
+        assert_eq!(left, vec![bad.clone()]);
+        assert!(bad.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn a_held_bad_file_is_removed_once_the_app_lets_it_go() {
+        // Arrange: the app follows back to the old version 7 s after the start
+        let (_dir, layout) = install_with(&["streamloop.exe", "streamloop.exe.bad"]);
+        let bad = Layout::bad_of(&layout.exe);
+        let held = hold(&bad);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            drop(held);
+        });
+
+        // Act
+        retry_set_aside(Arc::new(RealFs), LandingGate::default(), layout.landed.clone(), vec![bad.clone()]);
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        let at_9_s = bad.exists();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        // Assert
+        assert!(at_9_s, "refused while the app held it");
+        assert!(!bad.exists(), "removed by the try at 10 s");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn the_retry_of_a_bad_file_stops_once_an_update_lands() {
+        // Arrange: the file is held until a new landing has written its record
+        let (_dir, layout) = install_with(&["streamloop.exe", "streamloop.exe.bad"]);
+        let bad = Layout::bad_of(&layout.exe);
+        let held = hold(&bad);
+
+        // Act
+        retry_set_aside(Arc::new(RealFs), LandingGate::default(), layout.landed.clone(), vec![bad.clone()]);
+        std::fs::create_dir_all(layout.landed.parent().unwrap()).unwrap();
+        std::fs::write(&layout.landed, "{}").unwrap();
+        drop(held);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+
+        // Assert
+        assert!(bad.exists(), "left to the landing, whose rollback names files the same way");
     }
 
     #[test]
