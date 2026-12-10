@@ -1,3 +1,12 @@
+## v3.3.1
+
+A prerelease for trial, not marked latest. 3.3.0 installs get it through the update in the app, at the next planned break or with Update Now. A 3.2 install moves to 3.3.0 first and takes 3.3.1 at its next update.
+
+- **deno 2.9.9.** yt-dlp uses deno to read YouTube's player. The update brings the new deno along with StreamLoop, about 133 MB in all, and if the new version does not start, StreamLoop puts the old deno back with the old StreamLoop.
+- **Messages about a missing file say what to do now.** When ffmpeg, deno or the token server is missing, the message no longer points to a full ZIP, which releases after 3.3.0 do not have. It says to restart StreamLoop, which downloads a missing file again when it starts.
+
+---
+
 ## v3.3.0
 
 A prerelease for trial, not marked latest. StreamLoop now installs like other Windows apps, from one download. A 3.2 install takes it like any other update, with nothing to do by hand.
