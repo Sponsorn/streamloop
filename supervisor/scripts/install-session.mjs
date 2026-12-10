@@ -70,7 +70,7 @@ import {
   run, KEY, READ_URL, SUP, sleep, iso, Stop, useOut, note, waitFor, nodeUp, api, nodeStatus, supStatus, waitLive,
   packets, reconnects, runReader, stopReader, resetReader, gapStats, noDrop, packetsAround, sha256File, grepTree, portOpen,
   allProcesses, under, runningFrom, killAll, sweepLeftovers, onInterrupt, interrupted, quickStop, tempFolders, useApiPort,
-  VARIANTS, exeName, ASSET_PORT, buildVariants, writeReleaseList, assetHost, discordMessages, makeTestKey, buildSlates, prepareBase,
+  VARIANTS, exeName, ASSET_PORT, buildVariants, writeReleaseList, assetHost, discordMessages, makeTestKey, buildSlates, pinnedDeno, prepareBase,
   installWithExe, pathNoFfmpeg, signalQuit, realMachine, regValue, regValues, regKeyExists, linkTarget, spawn,
   installCensus, windowCensus, closeWindows, windowsOf, fullScreenApp, foregroundGate, runCommandParts, verdictOf, SKIPPED,
   cameToTheFront, endsOnTheQuitLine, startApp, explorerEnv, rawRequest, token, breakawayProbe,
@@ -206,6 +206,7 @@ async function exeVersion(exe = EXE) {
 let BUILT = {};
 let BASE = null;
 let SLATES = {};
+let PINNED_PARTS = [];
 const baseSlate = () => BASE.parts.find((p) => p.path === SLATE_PATH);
 const assetOf = (part) => partAssetName(part.path, part.version, part.sha256);
 const versionOf = (id) => (id === 'base' ? VERSION : VARIANTS[id].version);
@@ -218,7 +219,7 @@ function servedManifest(id) {
 const slateOf = (id) => servedManifest(id).manifest.parts.find((p) => p.path === SLATE_PATH);
 
 /** The list a run's StreamLoop reads, as releases-<name>.json in the run's work folder; the base is always on it. */
-const writeReleases = (name, ids, { signers = {}, bridges = [] } = {}) => writeReleaseList(join(WORK, `releases-${name}.json`), ids, RELEASE_KEY, { serve: SERVE, base: BASE, builds: BUILT, slates: SLATES, signers, bridges });
+const writeReleases = (name, ids, { signers = {}, bridges = [] } = {}) => writeReleaseList(join(WORK, `releases-${name}.json`), ids, RELEASE_KEY, { serve: SERVE, base: BASE, builds: BUILT, slates: SLATES, pinned: PINNED_PARTS, signers, bridges });
 
 // the local release host and the Discord catcher
 
@@ -1354,13 +1355,14 @@ async function runUpdate(r) {
   const before = await snapshot();
   const keeper0 = (await keeperNow()).pid;
   const probe = startProbe();
-  const b = await withParts(w, 'partChange', await onAirLanding(r, w, probe, V1, 'break', before, { ctx, windowOpen: true }), keeper0, baseSlate().sha256);
+  const b = await withParts(w, 'partChange', await onAirLanding(r, w, probe, V1, 'break', before, { ctx, windowOpen: true }), keeper0, baseSlate().sha256, { paths: [SLATE_PATH, ...PINNED_PARTS.map((p) => p.path)] });
   r.break = { staged, before, ...b };
   Object.assign(c, prefixed('break', {
     stagedBeforeTheBreak: staged.stagedSha256Matches && staged.stagedSlateMatches && staged.uptimeS !== null && staged.uptimeS < BREAK_AT_S,
     statusIdleWhileStaged: staged.status === 'idle',
     noticeGivesTheHoursLeft: staged.notice === 'It installs by itself in about 1 hour, just before Twitch\'s 48-hour cut. Update Now installs it at once and restarts the stream.',
-    stagedTheExeAndOnlyTheNewSlate: fetchedTheExeAndTheSlate(staged, 'partChange') && staged.stagedRecord?.version === V1 && JSON.stringify(staged.stagedRecord?.parts) === JSON.stringify([SLATE_PATH]),
+    stagedTheExeAndOnlyTheNewParts: fetchedTheExeAnd(staged, 'partChange', [assetOf(slateOf('partChange')), ...PINNED_PARTS.map((p) => p.asset)]) && staged.stagedRecord?.version === V1
+      && JSON.stringify([...(staged.stagedRecord?.parts ?? [])].sort()) === JSON.stringify([SLATE_PATH, ...PINNED_PARTS.map((p) => p.path)].sort()),
     landedAtTheBreak: b.times.uptimeAtLandingS !== null && b.times.uptimeAtLandingS >= BREAK_AT_S && b.times.uptimeAtLandingS < BREAK_AT_S + 30,
     ...b.checks,
   }));
@@ -2727,6 +2729,9 @@ if (wantsFrom322) summary.bridge = await makeBridge(BRIDGE_ID).catch((err) => { 
 const BREAKAWAY = await breakawayProbe();
 summary.breakaway = BREAKAWAY;
 summary.slates = SLATES;
+PINNED_PARTS = [await pinnedDeno({ serve: SERVE, base: BASE })
+  .catch((err) => { note('the pinned deno could not be made', { error: String(err?.message ?? err) }); process.exit(2); })].filter(Boolean);
+summary.pinned = PINNED_PARTS;
 for (const b of Object.values(BUILT)) KNOWN_EXES.set(b.sha256, b.version);
 if (arg === 'build') process.exit(0);
 // Read only, and again after each run and at the end.

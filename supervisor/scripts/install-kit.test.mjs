@@ -10,8 +10,9 @@ import {
   variantsAfter, grepTree, checksumOf, discordMessages, makeTestKey, writeReleaseList, buildSlates, assetHost, installWithExe,
   killAll, quickStop, VARIANTS, ASSET_PORT, exeName, prepareBase, defaultPartsDirs, buildVariants, instanceNames, parseBreakaway,
   gapStats, packets, resetReader, packetsAround, layOutParts, bridgeAssets, configDiff, entryOfInstall, bridgeRole, wizard, cmdLauncher, uninstallLauncherLines, mayRemoveDefaultFolder, exesUnder,
-  KEY, INGEST,
+  KEY, INGEST, pinnedDeno, Stop,
 } from './install-kit.mjs';
+import { PINNED } from '../../build/prepare-release.js';
 import { PLAYLIST } from './lib.mjs';
 import { partAssetName, BRIDGE_VERSION } from '../../build/manifest.mjs';
 import { PART_PATHS } from '../../build/release-layout.js';
@@ -209,6 +210,92 @@ describe('writeReleaseList', () => {
     // Act, assert
     expect(() => writeReleaseList(join(serve, 'releases.json'), ['next-minor'], makeTestKey(), { serve, base, builds, bridges: ['next-minor'] }))
       .toThrow(`the bridge next-minor lacks streamloop-v${v}.zip, streamloop-v${v}.sha256`);
+  });
+});
+
+describe('writeReleaseList with pinned parts', () => {
+  const DENO = 'yt-dlp/deno.exe';
+  const pinnedPart = () => ({ path: DENO, version: '2.9.9', sha256: sha('new deno'), size: 777, asset: 'deno-2.9.9.exe', update: true });
+  const denoOf = (m) => m.parts.find((p) => p.path === DENO);
+
+  test('lists the pinned part in the flagged builds and the base\'s part in the others', async () => {
+    // Arrange
+    const ids = ['n1', 'n2', 'n3'];
+    const { serve, base, builds } = fixture(ids);
+    const slates = await slatesFor(ids, serve);
+    // Act
+    writeReleaseList(join(serve, 'releases.json'), ids, makeTestKey(), { serve, base, builds, slates, pinned: [pinnedPart()] });
+    // Assert
+    const baseDeno = base.parts.find((p) => p.path === DENO);
+    for (const id of ['n2', 'n3']) {
+      const deno = denoOf(manifestOf(serve, id).manifest);
+      expect([deno.version, deno.sha256, deno.size]).toEqual(['2.9.9', sha('new deno'), 777]);
+      expect(deno.url).toBe(`http://127.0.0.1:${ASSET_PORT}/parts/deno-2.9.9.exe`);
+    }
+    const n1 = manifestOf(serve, 'n1').manifest;
+    expect([denoOf(n1).version, denoOf(n1).sha256, denoOf(n1).size]).toEqual([baseDeno.version, baseDeno.sha256, baseDeno.size]);
+    const flagged = manifestOf(serve, 'n2').manifest;
+    for (const p of flagged.parts.filter((x) => x.path !== DENO && x.path !== 'supervisor/slate.mp4')) {
+      const b = base.parts.find((x) => x.path === p.path);
+      expect([p.version, p.sha256, p.size]).toEqual([b.version, b.sha256, b.size]);
+    }
+  });
+
+  test('writes the same bytes with an empty pinned list as without the option', async () => {
+    // Arrange
+    const ids = ['n2', 'n1'];
+    const { serve, base, builds } = fixture(ids);
+    const slates = await slatesFor(ids, serve);
+    const key = makeTestKey();
+    const opts = { serve, base, builds, slates };
+    // Act
+    writeReleaseList(join(serve, 'a.json'), ids, key, opts);
+    const without = ids.map((id) => manifestOf(serve, id).bytes);
+    writeReleaseList(join(serve, 'b.json'), ids, key, { ...opts, pinned: [] });
+    // Assert
+    expect(ids.map((id) => manifestOf(serve, id).bytes)).toEqual(without);
+    expect(readFileSync(join(serve, 'b.json'))).toEqual(readFileSync(join(serve, 'a.json')));
+  });
+});
+
+describe('pinnedDeno', () => {
+  const PIN = { version: '2.9.9', url: 'https://example.invalid/deno.zip', sha256: sha('the zip') };
+  const baseWith = (version) => ({ parts: [{ path: 'yt-dlp/deno.exe', version, sha256: sha('x'), size: 1, update: true }] });
+
+  test('answers null and downloads nothing when the base already lists the pinned version', async () => {
+    // Arrange
+    const serve = mkdtempSync(join(tmpdir(), 'sl-kit-pin-'));
+    let downloads = 0;
+    // Act
+    const got = await pinnedDeno({ serve, base: baseWith('2.9.9'), pinned: PIN, download: async () => { downloads += 1; } });
+    // Assert
+    expect(got).toBeNull();
+    expect(downloads).toBe(0);
+  });
+
+  test('refuses a zip whose SHA-256 differs and names both hashes', async () => {
+    // Arrange
+    const serve = mkdtempSync(join(tmpdir(), 'sl-kit-pin-'));
+    const download = async (url, dest) => writeFileSync(dest, 'another zip');
+    // Act
+    const err = await pinnedDeno({ serve, base: baseWith('2.9.8'), pinned: PIN, download, unzip: async () => {} }).catch((e) => e);
+    // Assert
+    expect(err).toBeInstanceOf(Stop);
+    expect(err.message).toContain(PIN.url);
+    expect(err.message).toContain(PIN.sha256);
+    expect(err.message).toContain(sha('another zip'));
+  });
+
+  test('puts the unzipped deno.exe in the parts folder and answers its own SHA-256 and size', async () => {
+    // Arrange
+    const serve = mkdtempSync(join(tmpdir(), 'sl-kit-pin-'));
+    const download = async (url, dest) => writeFileSync(dest, 'the zip');
+    const unzip = async (zip, dir) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'deno.exe'), 'deno bytes'); };
+    // Act
+    const got = await pinnedDeno({ serve, base: baseWith('2.9.8'), pinned: PIN, download, unzip });
+    // Assert
+    expect(got).toEqual({ path: 'yt-dlp/deno.exe', version: '2.9.9', sha256: sha('deno bytes'), size: 10, asset: 'deno-2.9.9.exe', update: true });
+    expect(readFileSync(join(serve, 'parts', 'deno-2.9.9.exe'), 'utf8')).toBe('deno bytes');
   });
 });
 
@@ -729,8 +816,17 @@ describe('variantsAfter', () => {
     expect([v.n1, v.n2, v.n3, v.n4].map((b) => b.version)).toEqual(['3.1.2', '3.1.3', '3.1.4', '3.1.5']);
     expect(v['n1-supervisor-fails']).toEqual({ version: '3.1.2', feature: 'test-supervisor-fails', slate: true });
     expect(v['n1-control-fails']).toEqual({ version: '3.1.2', feature: 'test-control-fails', slate: true });
-    expect(v.partChange).toEqual({ version: '3.1.2', slate: true });
+    expect(v.partChange).toEqual({ version: '3.1.2', slate: true, pinned: true });
     expect(v.n1.slate).toBeUndefined();
+  });
+
+  test('flags exactly partChange, n2, n3 and n4 as listing the pinned parts', () => {
+    // Act
+    const v = variantsAfter('3.3.0');
+
+    // Assert
+    expect(Object.keys(v).filter((id) => v[id].pinned === true).sort()).toEqual(['n2', 'n3', 'n4', 'partChange']);
+    expect(Object.values(v).filter((b) => b.pinned !== undefined && b.pinned !== true)).toEqual([]);
   });
 
   test('counts a dev build from its release number', () => {

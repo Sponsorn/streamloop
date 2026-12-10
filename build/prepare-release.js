@@ -52,9 +52,9 @@ export const PINNED = {
     exe: 'ffmpeg-8.0-essentials_build/bin/ffmpeg.exe',
   },
   deno: {
-    version: '2.9.8',
-    url: 'https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-pc-windows-msvc.zip',
-    sha256: 'cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf',
+    version: '2.9.9',
+    url: 'https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-pc-windows-msvc.zip',
+    sha256: 'efdeb5d780faba02b4af2dddaaae6b360c188f97f0e43774df56e0240b7aeade',
   },
   plugin: {
     version: '2.0.0',

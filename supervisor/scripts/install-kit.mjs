@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import http from 'node:http';
 import { FFMPEG, FFPROBE, PLAYLIST, redact, exeMode, withModes } from './lib.mjs';
+import { PINNED } from '../../build/prepare-release.js';
 import { BRIDGE_VERSION, buildManifest, makeTestKeyPair, partAssetName, signManifest } from '../../build/manifest.mjs';
 
 const REPO = fileURLToPath(new URL('../..', import.meta.url));
@@ -863,19 +864,19 @@ const numbers = (version) => version.split('-')[0].split('.').map(Number);
 /** The test builds after release `version`: N+1 to N+4, the two broken N+1s, `partChange` (an N+1 whose manifest
  *  lists another slate), then `next-minor`, the bridge a 3.2.x install's own updater lands (always BRIDGE_VERSION),
  *  and `next-minor-1`, the part change that follows it (the bridge's patch + 1). A build with `slate: true` lists a
- *  re-muxed slate of its own version. A dev version counts from its release number. */
+ *  re-muxed slate of its own version, and one with `pinned: true` (the update chain) the parts `pinnedDeno` made. A dev version counts from its release number. */
 export function variantsAfter(version) {
   const [major, minor, patch] = numbers(version);
   const v = (k) => `${major}.${minor}.${patch + k}`;
   const [bMajor, bMinor, bPatch] = numbers(BRIDGE_VERSION);
   return {
     n1: { version: v(1) },
-    partChange: { version: v(1), slate: true },
+    partChange: { version: v(1), slate: true, pinned: true },
     'n1-supervisor-fails': { version: v(1), feature: 'test-supervisor-fails', slate: true },
     'n1-control-fails': { version: v(1), feature: 'test-control-fails', slate: true },
-    n2: { version: v(2), slate: true },
-    n3: { version: v(3), slate: true },
-    n4: { version: v(4), slate: true },
+    n2: { version: v(2), slate: true, pinned: true },
+    n3: { version: v(3), slate: true, pinned: true },
+    n4: { version: v(4), slate: true, pinned: true },
     'next-minor': { version: BRIDGE_VERSION },
     'next-minor-1': { version: `${bMajor}.${bMinor}.${bPatch + 1}`, slate: true },
   };
@@ -984,6 +985,40 @@ export async function buildSlates({ source, serve, versions, runner = ffmpegRunn
   return slates;
 }
 
+/** The deno this tree pins, for the builds flagged `pinned`. Answers null when `base` already lists `pinned.version`.
+ *  Otherwise downloads `pinned.url`, checks the zip against `pinned.sha256`, unzips it, puts `deno.exe` in
+ *  `serve`\parts\ under its asset name and answers the part as writeReleaseList lists it, with the exe's own hash
+ *  and size. `download(url, dest)` and `unzip(zip, dir)` are replaceable for tests. */
+export async function pinnedDeno({ serve, base, pinned = PINNED.deno, download = downloadFile, unzip = extract }) {
+  const path = 'yt-dlp/deno.exe';
+  const listed = base.parts.find((p) => p.path === path);
+  if (listed?.version === pinned.version) return null;
+  const dir = join(serve, 'parts');
+  mkdirSync(dir, { recursive: true });
+  const zip = join(dir, `deno-${pinned.version}.zip`);
+  const unzipped = join(dir, `deno-${pinned.version}.unzipped`);
+  try {
+    await download(pinned.url, zip);
+    const got = sha256File(zip);
+    if (got !== pinned.sha256) throw new Stop(`${pinned.url} is not the pinned deno: its SHA-256 is ${got}, not ${pinned.sha256}`);
+    await unzip(zip, unzipped);
+    const bytes = readFileSync(join(unzipped, 'deno.exe'));
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const asset = partAssetName(path, pinned.version, sha256);
+    renameSync(join(unzipped, 'deno.exe'), join(dir, asset));
+    return { path, version: pinned.version, sha256, size: bytes.length, asset, update: listed?.update ?? true };
+  } finally {
+    rmSync(zip, { force: true });
+    rmSync(unzipped, { recursive: true, force: true });
+  }
+}
+
+async function downloadFile(url, dest) {
+  const res = await fetch(url, { redirect: 'follow' });
+  if (res.status !== 200) throw new Stop(`${url} answered ${res.status}`);
+  writeFileSync(dest, Buffer.from(await res.arrayBuffer()));
+}
+
 /** dist's own build as the release list's base: its version from package.json, its exe copied to `serve`\base\ and
  *  its exe and parts as dist's manifest lists them. The parts' files stay in `partsDir`, `dist`\parts\, which
  *  assetHost's default folders include. */
@@ -1026,8 +1061,9 @@ export const bridgeAssets = (v) => [`streamloop-v${v}.zip`, `streamloop-v${v}.sh
  *  already be in `serve`\<id>\. No build may share a version with another or with the base. The manifests are
  *  written to `serve`\<id>\ beside the exe; their part urls are `http://127.0.0.1:ASSET_PORT/parts/<asset>`. A build
  *  with `slate: true` lists the re-muxed slate of its version from `slates`; every other part, and the slate of a
- *  build without the flag, is the base's. `builds` holds each id's `{ sha256, bytes }` as buildVariants answers. */
-export function writeReleaseList(file, ids, key, { serve, base, builds, slates = {}, signers = {}, bridges = [] }) {
+ *  build without the flag, is the base's. A build with `pinned: true` lists each part of `pinned` (path, version,
+ *  sha256, size) in place of the base's part with that path. `builds` holds each id's `{ sha256, bytes }` as buildVariants answers. */
+export function writeReleaseList(file, ids, key, { serve, base, builds, slates = {}, signers = {}, bridges = [], pinned = [] }) {
   for (const id of ids) {
     if (!(id in VARIANTS)) throw new Stop(`${id} is not a test build: ${Object.keys(VARIANTS).join(', ')}`);
     if (!builds?.[id]) throw new Stop(`${id} has no build: build it with buildVariants first`);
@@ -1054,10 +1090,14 @@ export function writeReleaseList(file, ids, key, { serve, base, builds, slates =
     return { tag_name: `v${version}`, draft: false, prerelease: true, html_url: '', assets: files.map((f) => ({ name: f, browser_download_url: `http://127.0.0.1:${ASSET_PORT}/${id}/${f}` })) };
   };
   const list = ids.map((id) => {
-    const { version, slate } = VARIANTS[id];
+    const { version, slate, pinned: listsPinned } = VARIANTS[id];
     const own = slate ? slates[version] : null;
     if (slate && !own) throw new Stop(`no re-muxed slate for ${id} (${version})`);
-    const parts = base.parts.map((p) => (own && p.path === SLATE ? { ...p, version, sha256: own.sha256, size: own.size } : p));
+    const parts = base.parts.map((p) => {
+      const pin = listsPinned ? pinned.find((x) => x.path === p.path) : null;
+      if (pin) return { ...p, version: pin.version, sha256: pin.sha256, size: pin.size };
+      return own && p.path === SLATE ? { ...p, version, sha256: own.sha256, size: own.size } : p;
+    });
     return entry(id, version, { sha256: builds[id].sha256, size: builds[id].bytes }, parts);
   });
   list.push(entry('base', base.version, base.exe, base.parts));
