@@ -864,7 +864,8 @@ const numbers = (version) => version.split('-')[0].split('.').map(Number);
 /** The test builds after release `version`: N+1 to N+4, the two broken N+1s, `partChange` (an N+1 whose manifest
  *  lists another slate), then `next-minor`, the bridge a 3.2.x install's own updater lands (always BRIDGE_VERSION),
  *  and `next-minor-1`, the part change that follows it (the bridge's patch + 1). A build with `slate: true` lists a
- *  re-muxed slate of its own version, and one with `pinned: true` (the update chain) the parts `pinnedDeno` made. A dev version counts from its release number. */
+ *  re-muxed slate of its own version, and one with `pinned: true` (the update chain) the parts `pinnedDeno` made.
+ *  A dev version counts from its release number. */
 export function variantsAfter(version) {
   const [major, minor, patch] = numbers(version);
   const v = (k) => `${major}.${minor}.${patch + k}`;
