@@ -994,14 +994,14 @@ async fn playlist_switch_reports_a_refused_switch() {
 }
 
 #[tokio::test]
-async fn playlist_switch_says_the_full_zip_is_needed_when_the_supervisor_names_no_list() {
+async fn playlist_switch_says_a_restart_is_needed_when_the_supervisor_names_no_list() {
     // Arrange
     let rig = Rig::new();
     rig.sup.set_status(status_of(&playing(json!({ "playing": { "index": 0 } }))));
     // Act
     let r = post(&rig.app(), "/playlist/switch", json!({ "playlistIndex": 1 })).await;
     // Assert
-    assert_eq!((r.status, r.error()), (StatusCode::CONFLICT, "Switching playlists needs a newer supervisor. Install the full ZIP.".to_string()));
+    assert_eq!((r.status, r.error()), (StatusCode::CONFLICT, "Switching playlists needs a newer supervisor. Restart StreamLoop.".to_string()));
     assert!(reloads(&rig).is_empty());
 }
 

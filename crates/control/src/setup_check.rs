@@ -17,7 +17,7 @@ use crate::runner::{RunSpec, Runner};
 
 pub const OBS_RUNNING: &str = "OBS is running, and 2.x may be streaming on the same key. Close OBS to start 3.0.";
 pub const NO_ENCODER: &str = "No encoder works on this PC. Check the graphics driver.";
-pub const FFMPEG_MISSING: &str = "ffmpeg is missing from the install. Reinstall StreamLoop from the full ZIP.";
+pub const FFMPEG_MISSING: &str = "ffmpeg is missing from the install. Restart StreamLoop to download it again.";
 
 const ORDER: [Encoder; 4] = [Encoder::Nvenc, Encoder::Amf, Encoder::Qsv, Encoder::Libx264];
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);

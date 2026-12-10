@@ -515,7 +515,7 @@ fn sends_ffmpeg_missing_as_critical() {
     // Act
     let d = AlertGate::default().describe(&launcher_event("ffmpeg-missing", Map::new(), UNIX_EPOCH));
     // Assert
-    assert_eq!(d.discord.unwrap().vars, vec![("message".to_string(), Value::from("ffmpeg is missing from the install. Reinstall StreamLoop from the full ZIP."))]);
+    assert_eq!(d.discord.unwrap().vars, vec![("message".to_string(), Value::from("ffmpeg is missing from the install. Restart StreamLoop to download it again."))]);
 }
 
 #[test]

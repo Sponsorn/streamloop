@@ -30,7 +30,7 @@ pub(crate) fn token_watchdog(state: Arc<Mutex<TokenState>>, paths: Paths, port: 
     let mut owned: Option<Child> = None;
     let spawn = |logs: &Logs| {
         let Some(cmd) = ytdlp::token_server_command(&paths, port) else {
-            logs.event("critical", "token-server-spawn-failed", json!({"error": "The token server is missing. Install the full ZIP."}));
+            logs.event("critical", "token-server-spawn-failed", json!({"error": "The token server is missing. Restart StreamLoop to download it again."}));
             return None;
         };
         match ytdlp::spawn_token_server(&cmd, logs) {

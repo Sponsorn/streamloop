@@ -1769,11 +1769,11 @@
       "kind": "ffmpeg-missing"
     },
     "output": {
-      "message": "ffmpeg is missing from the install. Reinstall StreamLoop from the full ZIP.",
+      "message": "ffmpeg is missing from the install. Restart StreamLoop to download it again.",
       "discord": {
         "kind": "critical",
         "vars": {
-          "message": "ffmpeg is missing from the install. Reinstall StreamLoop from the full ZIP."
+          "message": "ffmpeg is missing from the install. Restart StreamLoop to download it again."
         },
         "level": "error"
       }

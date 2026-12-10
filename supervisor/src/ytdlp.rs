@@ -58,7 +58,7 @@ const NO_PO_TOKEN: &str = r"the token server gave yt-dlp no PO token, so check t
 /// Warnings that say why yt-dlp found no format, with the reason that replaces the error, in the
 /// order they win: no JavaScript runtime fails both solvers. Each reason says what fixes it.
 pub(crate) const FORMAT_CAUSES: [(&str, &str); 8] = [
-    ("no supported javascript runtime could be found", "yt-dlp cannot run the deno.exe it needs for YouTube's player, so reinstall StreamLoop from the full ZIP"),
+    ("no supported javascript runtime could be found", "yt-dlp cannot run the deno.exe it needs for YouTube's player, so restart StreamLoop, which downloads it again when it is missing"),
     ("n challenge solving failed", NEW_PLAYER),
     ("signature solving failed", NEW_PLAYER),
     ("unable to fetch gvs po token", NO_PO_TOKEN),
@@ -734,7 +734,7 @@ mod tests {
     #[test]
     fn each_known_warning_names_its_cause_for_a_missing_format() {
         let cases = [
-            (NO_JS_RUNTIME, "yt-dlp cannot run the deno.exe it needs for YouTube's player, so reinstall StreamLoop from the full ZIP"),
+            (NO_JS_RUNTIME, "yt-dlp cannot run the deno.exe it needs for YouTube's player, so restart StreamLoop, which downloads it again when it is missing"),
             (N_CHALLENGE, "YouTube changed its player and yt-dlp cannot read it until yt-dlp is updated"),
             (SIGNATURE, "YouTube changed its player and yt-dlp cannot read it until yt-dlp is updated"),
             (NO_GVS_FETCH, r"the token server gave yt-dlp no PO token, so check the token server's log in data\logs"),
@@ -759,7 +759,7 @@ mod tests {
 
         let reason = describe_error(&stderr, Some(1));
 
-        assert_eq!(reason, "yt-dlp cannot run the deno.exe it needs for YouTube's player, so reinstall StreamLoop from the full ZIP");
+        assert_eq!(reason, "yt-dlp cannot run the deno.exe it needs for YouTube's player, so restart StreamLoop, which downloads it again when it is missing");
     }
 
     #[test]

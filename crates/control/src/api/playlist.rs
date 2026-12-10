@@ -174,7 +174,7 @@ pub(super) async fn switch(State(state): State<Arc<AppState>>, Extension(JsonBod
     // The supervisor keeps the list on air itself, so the configured order stays as the user set it.
     let sup = state.client.status().await;
     if sup.and_then(|s| s.playing).is_some_and(|p| p.playlist_id.is_none()) {
-        return error_reply(StatusCode::CONFLICT, "Switching playlists needs a newer supervisor. Install the full ZIP.");
+        return error_reply(StatusCode::CONFLICT, "Switching playlists needs a newer supervisor. Restart StreamLoop.");
     }
     let req = ReloadRequest { playlist: Some(playlists[index as usize].id.clone()), index: start_index, id: start_id };
     let r = state.client.reload(req).await;
