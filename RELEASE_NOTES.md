@@ -1,11 +1,12 @@
 ## v3.3.1
 
-The first 3.x version that is no longer a pre-release. GitHub still marks 2.3.8 as "Latest", because old 2.x installs follow that mark and cannot update to 3.x. 3.3.0 installs get it through the update in the app, at the next planned break or with Update Now. A 3.2 install moves to 3.3.0 first and takes 3.3.1 at its next update.
+The first 3.x version that is no longer a pre-release, and now the one GitHub marks "Latest". 3.3.0 installs get it through the update in the app, at the next planned break or with Update Now. A 3.2 install moves to 3.3.0 first and takes 3.3.1 at its next update.
 
 - **deno 2.9.9.** yt-dlp uses deno to read YouTube's player. It arrives with the update.
 - **Token server 1.0.1.** StreamLoop and its YouTube token server now use a version of a library, serde_json, with two reported security problems fixed.
 - **The update is about 179 MB**, most of it deno and the token server. If the new version does not start, StreamLoop puts the old files back.
 - **Messages about a missing file say what to do now.** When ffmpeg, deno or the token server is missing, the message no longer points to a full ZIP, which releases after 3.3.0 do not have. It says to restart StreamLoop, which downloads a missing file again when it starts.
+- **StreamLoop 2 does not update to 3.** A 2.x version older than 2.3.7 may show 3.3.1 as an update, but it cannot install it and keeps running as it is. To move to 3, download `streamloop-v3.3.1.exe` below and install it. To stay on 2, use [2.3.8](https://github.com/Sponsorn/streamloop/releases/tag/v2.3.8).
 
 ---
 
