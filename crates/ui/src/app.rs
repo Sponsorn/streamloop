@@ -4,8 +4,8 @@
 use std::{path::PathBuf, time::Duration};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext, AsyncApp, ClickEvent, Context, Entity, FocusHandle,
-    FontWeight, IntoElement, Render, SharedString, Subscription, Task, WeakEntity,
+    AnyWindowHandle, App, AppContext, AsyncApp, ClickEvent, Context, Entity, FontWeight,
+    IntoElement, Render, SharedString, Task, WeakEntity,
     Window, div, prelude::*, px, relative, rgb,
 };
 use gpui_kit::{
@@ -34,7 +34,7 @@ use crate::{
         TOAST_SUCCESS_BG, TOAST_SUCCESS_BORDER,
     },
     tray::{TrayFeed, on_air_ms},
-    widgets::{PAGE_LINE_HEIGHT, RestartNote, btn},
+    widgets::{FocusHome, PAGE_LINE_HEIGHT, RestartNote, btn},
     wizard::WizardView,
 };
 
@@ -168,12 +168,10 @@ pub struct AppView {
     body: Body,
     /// Until the first answer.
     starting: Option<StartedKeeper>,
-    /// Holds the keyboard focus whenever no control does, so Tab always reaches the first control.
-    focus: FocusHandle,
+    focus: FocusHome,
     failures: u32,
     toasts: Vec<Toast>,
     next_toast: u64,
-    _focus_lost: Subscription,
     _hint_due: Option<Task<()>>,
     _connecting: Option<Task<()>>,
     _polling: Option<Task<()>>,
@@ -196,9 +194,7 @@ impl AppView {
             view: cx.weak_entity(),
             window: window.window_handle(),
         };
-        let focus = cx.focus_handle();
-        focus.focus(window, cx);
-        let focus_lost = cx.on_focus_lost(window, |app, window, cx| app.focus.focus(window, cx));
+        let focus = FocusHome::new(window, cx);
         // Connecting redraws when the hint is due, which can fall between two tries.
         if let Some(s) = &started_keeper {
             tray.note_keeper_start(&s.root, s.at_ms);
@@ -219,7 +215,6 @@ impl AppView {
             failures: 0,
             toasts: Vec::new(),
             next_toast: 0,
-            _focus_lost: focus_lost,
             _hint_due: hint_due,
             _connecting: None,
             _polling: None,
@@ -676,7 +671,7 @@ impl Render for AppView {
             Body::Quitting { since_ms } => quitting(*since_ms, now_ms(cx)).into_any_element(),
         };
         div()
-            .track_focus(&self.focus)
+            .track_focus(self.focus.handle())
             .size_full()
             .relative()
             .bg(rgb(BG))
@@ -700,8 +695,9 @@ mod tests {
         api::{ApiError, fake::FakeApi},
         dashboard::Tab,
         test_support::{
-            self, answer_confirm, answer_polls, asked, count, events_json, full_offer_json, open_app, open_app_started,
-            open_shell, progress_json, record_tray, shows, status_json,
+            self, answer_confirm, answer_polls, asked, count, events_json,
+            focused_of, full_offer_json, open_app, open_app_started,
+            open_shell, press, progress_json, record_tray, shows, status_json,
         },
         tray::TrayColour,
         widgets::{ActionView, Busy, action_button, run_action},
@@ -1197,17 +1193,6 @@ On air for 47h 30m")
         answer.is_ready().then(|| cx.foreground_executor().block_test(answer))
     }
 
-    fn press(cx: &mut TestAppContext, window: AnyWindowHandle, keys: &[&str]) {
-        for key in keys {
-            cx.update_window(window, |_, window, cx| {
-                window.render_frame(cx);
-                window.press(key, cx);
-            })
-            .unwrap();
-            cx.run_until_parked();
-        }
-    }
-
     #[gpui::test]
     fn a_confirm_leaves_room_for_the_focus_ring_under_its_buttons(cx: &mut TestAppContext) {
         // Arrange
@@ -1281,21 +1266,15 @@ On air for 47h 30m")
         // Arrange
         let (app, window) = open_app(cx, FakeApi::new());
         let _answer = ask(cx, &app, window);
-        let focused = |cx: &mut TestAppContext| {
-            cx.update_window(window, |_, window, cx| {
-                window.render_frame(cx);
-                ["confirm-cancel", "confirm-ok"].map(|id| window.find(id).focused() == Some(true))
-            })
-            .unwrap()
-        };
+        let buttons = ["confirm-cancel", "confirm-ok"];
 
         // Act
-        let first = focused(cx);
+        let first = focused_of(cx, window, &buttons);
         press(cx, window, &["tab"]);
-        let after_tab = focused(cx);
+        let after_tab = focused_of(cx, window, &buttons);
 
         // Assert
-        assert_eq!((first, after_tab), ([true, false], [false, true]));
+        assert_eq!((first, after_tab), (Some("confirm-cancel"), Some("confirm-ok")));
     }
 
     #[gpui::test]

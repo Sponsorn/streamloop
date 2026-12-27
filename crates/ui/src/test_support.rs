@@ -241,6 +241,29 @@ pub fn shows(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) -> bo
     painted(cx, window).iter().any(|t| t == text)
 }
 
+/// Presses each of `keys` in turn, with a frame drawn before each.
+pub fn press(cx: &mut TestAppContext, window: AnyWindowHandle, keys: &[&str]) {
+    for key in keys {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+    }
+}
+
+/// The one of `ids` that has the keyboard focus.
+pub fn focused_of(cx: &mut TestAppContext, window: AnyWindowHandle, ids: &[&'static str]) -> Option<&'static str> {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        ids.iter()
+            .copied()
+            .find(|id| window.try_find(*id).is_some_and(|e| e.focused() == Some(true)))
+    })
+    .expect("the window is open")
+}
+
 /// The confirm dialog's title and its detail, empty without one; `None` while no dialog shows.
 pub fn asked(cx: &mut TestAppContext) -> Option<(String, String)> {
     let window = cx.windows()[0];

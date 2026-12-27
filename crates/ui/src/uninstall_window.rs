@@ -22,7 +22,7 @@ use gpui_kit::component::{
 
 use crate::{
     theme::{self, BG, ERROR_TEXT, FONT, MUTED, TEXT},
-    widgets::{PAGE_LINE_HEIGHT, btn},
+    widgets::{FocusHome, PAGE_LINE_HEIGHT, btn},
 };
 
 pub const TITLE: &str = "Remove StreamLoop?";
@@ -133,15 +133,21 @@ pub struct UninstallView {
     model: Model,
     root: PathBuf,
     uninstaller: Arc<dyn Uninstaller>,
+    focus: FocusHome,
 }
 
 impl UninstallView {
-    pub fn new(opts: &UninstallerOptions) -> UninstallView {
+    pub fn new(
+        opts: &UninstallerOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> UninstallView {
         let check = opts.uninstaller.check(&opts.root);
         UninstallView {
             model: Model::new(check),
             root: opts.root.clone(),
             uninstaller: opts.uninstaller.clone(),
+            focus: FocusHome::new(window, cx),
         }
     }
 
@@ -255,6 +261,7 @@ impl Render for UninstallView {
             Phase::Closed => div().into_any_element(),
         };
         div()
+            .track_focus(self.focus.handle())
             .size_full()
             .p_6()
             .bg(rgb(BG))
@@ -330,7 +337,7 @@ fn build_view(
     window: &mut Window,
     cx: &mut App,
 ) -> gpui::Entity<UninstallView> {
-    let view = cx.new(|_| UninstallView::new(opts));
+    let view = cx.new(|cx| UninstallView::new(opts, window, cx));
     let watched = view.clone();
     window.on_window_should_close(cx, move |_, cx| {
         let refused = watched.update(cx, |view, cx| {
@@ -374,7 +381,7 @@ mod tests {
     use gpui_kit::test::TestWindowExt;
 
     use super::*;
-    use crate::test_support::{close, shows};
+    use crate::test_support::{close, focused_of, press, shows};
 
     const ROOT: &str = r"C:\Users\Åsa Öberg\AppData\Local\Programs\StreamLoop";
     const DID_NOT_STOP: &str = "StreamLoop could not be removed: it did not stop. An update is running. Try again when it is done.";
@@ -523,6 +530,64 @@ mod tests {
         // Assert
         assert!(fake.calls().is_empty(), "Cancel sends nothing");
         assert_eq!(phase(cx, &view), Phase::Closed);
+    }
+
+    #[gpui::test]
+    fn the_tab_key_walks_the_dialogs_controls_and_marks_the_one_it_is_on(cx: &mut TestAppContext) {
+        // Arrange
+        let ids = ["remove-settings-checkbox", "remove-btn", "cancel-btn"];
+        let fake = Fake::new(Ok(()), Ok(()));
+        let (_, window) = open_dialog(cx, &fake);
+
+        // Act
+        let walked: Vec<_> = (0..4)
+            .map(|_| {
+                press(cx, window, &["tab"]);
+                focused_of(cx, window, &ids)
+            })
+            .collect();
+        press(cx, window, &["shift-tab"]);
+        let back = focused_of(cx, window, &ids);
+
+        // Assert
+        assert_eq!(walked, [Some(ids[0]), Some(ids[1]), Some(ids[2]), Some(ids[0])]);
+        assert_eq!(back, Some(ids[2]));
+    }
+
+    #[gpui::test]
+    fn enter_and_space_press_the_focused_control(cx: &mut TestAppContext) {
+        for (keys, calls) in [
+            (&["tab", "tab", "enter"][..], vec![(PathBuf::from(ROOT), true)]),
+            (&["tab", "space", "tab", "space"], vec![(PathBuf::from(ROOT), false)]),
+            (&["tab", "tab", "tab", "enter"], vec![]),
+        ] {
+            // Arrange
+            let fake = Fake::new(Ok(()), Ok(()));
+            let (view, window) = open_dialog(cx, &fake);
+
+            // Act
+            press(cx, window, keys);
+
+            // Assert
+            assert_eq!(fake.calls(), calls, "{keys:?}");
+            assert_eq!(phase(cx, &view), Phase::Closed, "{keys:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn the_keyboard_still_works_after_the_pressed_button_is_gone(cx: &mut TestAppContext) {
+        // Arrange
+        let fake = Fake::new(Ok(()), Err(DID_NOT_STOP.to_string()));
+        let (view, window) = open_dialog(cx, &fake);
+
+        // Act
+        press(cx, window, &["tab", "tab", "enter"]);
+        let failed = phase(cx, &view);
+        press(cx, window, &["tab", "enter"]);
+
+        // Assert
+        assert_eq!(failed, Phase::Failed(DID_NOT_STOP.to_string()));
+        assert_eq!(phase(cx, &view), Phase::Closed, "Tab found Close and Enter pressed it");
     }
 
     #[gpui::test]

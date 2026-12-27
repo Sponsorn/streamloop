@@ -22,7 +22,7 @@ use streamloop_install::{
 use crate::{
     start::system_tool,
     theme::{self, BG, ERROR_TEXT, FONT, MUTED, TEXT},
-    widgets::{PAGE_LINE_HEIGHT, btn},
+    widgets::{FocusHome, PAGE_LINE_HEIGHT, btn},
 };
 
 pub const TITLE: &str = "Install StreamLoop";
@@ -257,11 +257,12 @@ enum Msg {
 pub struct InstallView {
     model: Model,
     installer: Arc<dyn Installer>,
+    focus: FocusHome,
 }
 
 impl InstallView {
-    pub fn new(opts: &InstallerOptions, cx: &mut Context<Self>) -> InstallView {
-        let mut view = InstallView { model: Model::new(opts), installer: opts.installer.clone() };
+    pub fn new(opts: &InstallerOptions, window: &mut Window, cx: &mut Context<Self>) -> InstallView {
+        let mut view = InstallView { model: Model::new(opts), installer: opts.installer.clone(), focus: FocusHome::new(window, cx) };
         view.look_at_folder(cx);
         view
     }
@@ -497,7 +498,7 @@ impl Render for InstallView {
                 .into_any_element(),
             Phase::Closed => div().into_any_element(),
         };
-        div().size_full().p_6().bg(rgb(BG)).text_color(rgb(TEXT)).font_family(FONT).child(body)
+        div().track_focus(self.focus.handle()).size_full().p_6().bg(rgb(BG)).text_color(rgb(TEXT)).font_family(FONT).child(body)
     }
 }
 
@@ -531,7 +532,7 @@ pub fn open(cx: &mut App, opts: &InstallerOptions) -> gpui::AnyWindowHandle {
 
 /// The view, with the window's close refused while the install runs.
 fn build_view(opts: &InstallerOptions, window: &mut Window, cx: &mut App) -> gpui::Entity<InstallView> {
-    let view = cx.new(|cx| InstallView::new(opts, cx));
+    let view = cx.new(|cx| InstallView::new(opts, window, cx));
     let watched = view.clone();
     window.on_window_should_close(cx, move |_, cx| {
         let refused = watched.update(cx, |view, cx| {
@@ -616,7 +617,7 @@ mod tests {
     use streamloop_install::install::Progress;
 
     use super::*;
-    use crate::test_support::shows;
+    use crate::test_support::{focused_of, press, shows};
 
     const OLD_ROOT: &str = r"C:\Users\Åsa Öberg\AppData\Local\Programs\StreamLoop";
     const DEFAULT: &str = r"C:\Users\Åsa Öberg\AppData\Local\Programs\StreamLoop";
@@ -731,6 +732,41 @@ mod tests {
         assert_eq!(buttons(cx, window, &["change-btn", "install-btn", "cancel-btn"]), [CHANGE, INSTALL, CANCEL]);
         assert!(!shows(cx, window, STOPS_WHILE_INSTALLING));
         assert!(view.read_with(cx, |v, _| v.model().autostart()));
+    }
+
+    #[gpui::test]
+    fn the_tab_key_walks_the_windows_controls_and_marks_the_one_it_is_on(cx: &mut TestAppContext) {
+        // Arrange
+        let ids = ["change-btn", "autostart-switch", "install-btn", "cancel-btn"];
+        let fake = Fake::new(vec![]);
+        let (_, window) = open_window(cx, &options(&fake, None));
+
+        // Act
+        let walked = ids.map(|_| {
+            press(cx, window, &["tab"]);
+            focused_of(cx, window, &ids)
+        });
+
+        // Assert
+        assert_eq!(walked, ids.map(Some));
+    }
+
+    #[gpui::test]
+    fn enter_and_space_press_the_focused_control(cx: &mut TestAppContext) {
+        // Arrange: the first try fails, so the pressed Install button goes and Try again comes
+        let fake = Fake::new(vec![Err(InstallError::DownloadStopped), started()]);
+        let (view, window) = open_window(cx, &options(&fake, None));
+
+        // Act
+        press(cx, window, &["tab", "tab", "space", "tab", "enter"]);
+        let after_install = phase(cx, &view);
+        press(cx, window, &["tab", "space"]);
+
+        // Assert
+        assert_eq!(after_install, Phase::Failed(InstallError::DownloadStopped));
+        assert_eq!(phase(cx, &view), Phase::Closed);
+        let autostart: Vec<bool> = fake.requests.lock().unwrap().iter().map(|r| r.autostart).collect();
+        assert_eq!(autostart, [false, false], "Space turned the switch off");
     }
 
     #[gpui::test]

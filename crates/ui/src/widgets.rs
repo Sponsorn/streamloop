@@ -42,6 +42,28 @@ pub const SAVE_RESET: Duration = Duration::from_millis(1500);
 /// The save bar's note while the form differs from what is saved.
 pub const UNSAVED: &str = "You have unsaved changes.";
 
+/// Holds a window's keyboard focus whenever no control does. GPUI sends no key to a window without a focus, so Tab
+/// would never reach the first control.
+pub struct FocusHome {
+    handle: FocusHandle,
+    _lost: Subscription,
+}
+
+impl FocusHome {
+    pub fn new<V: 'static>(window: &mut Window, cx: &mut Context<V>) -> FocusHome {
+        let handle = cx.focus_handle();
+        handle.focus(window, cx);
+        let home = handle.clone();
+        let _lost = cx.on_focus_lost(window, move |_, window, cx| home.focus(window, cx));
+        FocusHome { handle, _lost }
+    }
+
+    /// For `track_focus` on the window's outermost element.
+    pub fn handle(&self) -> &FocusHandle {
+        &self.handle
+    }
+}
+
 /// The bar under the page while a tab's form differs from what is saved, or its save is under way: the note,
 /// Discard while there is something to discard, and the form's Save button.
 pub fn save_bar(unsaved: bool, discard: Button, save: Button) -> impl IntoElement {
