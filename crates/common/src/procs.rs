@@ -77,36 +77,71 @@ fn processes() -> Vec<(u32, u32)> {
     pairs
 }
 
-/// `root` and its descendants, by parent pid. A parent pid can be reused, which is fine for a live
-/// process's own children; an `ffmpeg` on PATH can be a shim whose child is the real one.
-#[cfg(windows)]
-pub fn tree(root: u32) -> Vec<u32> {
-    let pairs = processes();
-    let mut out = vec![root];
+/// `root` and its descendants among `pairs` (pid, parent pid), each with the handle and start time `open` gives. Windows
+/// reuses pids, so a process older than its parent, or newer than the snapshot at `taken`, is another program.
+#[cfg(any(windows, test))]
+fn family<H>(root: u32, pairs: &[(u32, u32)], taken: u64, mut open: impl FnMut(u32) -> Option<(H, u64)>) -> Vec<(u32, H, u64)> {
+    let mut out: Vec<(u32, H, u64)> = open(root).map(|(h, started)| (root, h, started)).into_iter().collect();
     let mut i = 0;
     while i < out.len() {
-        let parent = out[i];
-        let children: Vec<u32> = pairs.iter().filter(|(c, p)| *p == parent && *c != parent && !out.contains(c)).map(|(c, _)| *c).collect();
-        out.extend(children);
+        let (parent, _, parent_started) = out[i];
+        for &(pid, _) in pairs.iter().filter(|(c, p)| *p == parent && *c != parent) {
+            if out.iter().any(|(seen, ..)| *seen == pid) {
+                continue;
+            }
+            if let Some((h, started)) = open(pid).filter(|(_, started)| (parent_started..=taken).contains(started)) {
+                out.push((pid, h, started));
+            }
+        }
         i += 1;
     }
     out
 }
 
+/// `root` and its descendants, opened with `access`. The handles keep their pids from being reused.
+#[cfg(windows)]
+fn open_family(root: u32, access: u32) -> Vec<(u32, std::os::windows::io::OwnedHandle)> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    const ZERO: FILETIME = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let ticks = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+    let pairs = processes();
+    let mut taken = ZERO;
+    // SAFETY: the call only writes `taken`.
+    unsafe { GetSystemTimePreciseAsFileTime(&mut taken) };
+    let open = |pid| {
+        // SAFETY: the handle is checked before `OwnedHandle` takes it, and lives through the call that reads its times.
+        unsafe {
+            let h = OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let h = OwnedHandle::from_raw_handle(h);
+            let (mut started, mut exited, mut kernel, mut user) = (ZERO, ZERO, ZERO, ZERO);
+            let ok = GetProcessTimes(h.as_raw_handle(), &mut started, &mut exited, &mut kernel, &mut user);
+            (ok != 0).then(|| (h, ticks(started)))
+        }
+    };
+    family(root, &pairs, ticks(taken), open).into_iter().map(|(pid, h, _)| (pid, h)).collect()
+}
+
+/// `root` and its descendants; an `ffmpeg` on PATH can be a shim whose child is the real one. Empty when `root` is
+/// gone.
+#[cfg(windows)]
+pub fn tree(root: u32) -> Vec<u32> {
+    open_family(root, 0).into_iter().map(|(pid, _)| pid).collect()
+}
+
 /// Ends a process and every process under it.
 #[cfg(windows)]
 pub fn kill_tree(pid: u32) {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-    for p in tree(pid) {
-        // SAFETY: the handle is checked before use and closed after it.
-        unsafe {
-            let h = OpenProcess(PROCESS_TERMINATE, 0, p);
-            if !h.is_null() {
-                TerminateProcess(h, 1);
-                CloseHandle(h);
-            }
-        }
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::{TerminateProcess, PROCESS_TERMINATE};
+    for (_, process) in open_family(pid, PROCESS_TERMINATE) {
+        // SAFETY: `process` owns the handle for the whole call.
+        unsafe { TerminateProcess(process.as_raw_handle(), 1) };
     }
 }
 
@@ -212,6 +247,40 @@ mod tests {
         assert_eq!(pid, None);
     }
 
+    /// The pids `family` finds under 10 in a snapshot taken at 100, from (pid, parent pid, start time).
+    fn family_of_10(processes: &[(u32, u32, u64)]) -> Vec<u32> {
+        let pairs: Vec<(u32, u32)> = processes.iter().map(|(pid, parent, _)| (*pid, *parent)).collect();
+        let open = |pid| processes.iter().find(|(p, ..)| *p == pid).map(|(.., started)| ((), *started));
+        family(10, &pairs, 100, open).into_iter().map(|(pid, ..)| pid).collect()
+    }
+
+    #[test]
+    fn a_family_is_the_process_with_its_children_and_theirs() {
+        assert_eq!(family_of_10(&[(1, 0, 1), (10, 1, 50), (11, 10, 50), (12, 11, 60), (13, 1, 60)]), [10, 11, 12]);
+    }
+
+    #[test]
+    fn a_program_whose_gone_parent_had_the_same_pid_is_no_family() {
+        // Arrange: 20 and its child 21 ran before 10 got the pid of 20's gone parent, and 30 before 11 got its parent's
+        let processes = [(20, 10, 5), (21, 20, 6), (30, 11, 55), (10, 1, 50), (11, 10, 60)];
+
+        // Act
+        let family = family_of_10(&processes);
+
+        // Assert
+        assert_eq!(family, [10, 11]);
+    }
+
+    #[test]
+    fn a_program_that_took_a_childs_pid_after_the_snapshot_is_no_family() {
+        assert_eq!(family_of_10(&[(10, 1, 50), (11, 10, 101)]), [10]);
+    }
+
+    #[test]
+    fn a_process_that_cannot_be_opened_has_no_family() {
+        assert_eq!(family(10, &[(11, 10)], 100, |_| None::<((), u64)>).len(), 0);
+    }
+
     #[cfg(windows)]
     #[test]
     fn kill_tree_ends_a_process_and_its_children() {
@@ -240,6 +309,31 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
             let all = processes();
             started.iter().all(|pid| !all.iter().any(|(p, _)| p == pid))
+        });
+        assert!(gone, "{started:?} still run");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn kill_tree_ends_the_child_of_a_process_that_has_exited() {
+        use std::time::Duration;
+        // Arrange: cmd.exe that starts a ping and exits; `child` still holds cmd's pid
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let ping = system.join("PING.EXE").to_string_lossy().into_owned();
+        let mut cmd = command(system.join("cmd.exe"));
+        cmd.args(["/c", "start", "/b", ping.as_str(), "-n", "30", "127.0.0.1"]).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        child.wait().unwrap();
+        let started = tree(child.id());
+
+        // Act
+        kill_tree(child.id());
+
+        // Assert
+        assert!(started.len() > 1, "cmd left no child");
+        let gone = (0..40).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            !processes().iter().any(|(p, _)| started[1..].contains(p))
         });
         assert!(gone, "{started:?} still run");
     }
