@@ -26,7 +26,7 @@ pub(crate) fn self_check(args: &Args) -> Result<(), String> {
     let settings = read_settings(args)?;
     let p = &args.paths;
     let token_server = check_install(p)?;
-    let out = procs::command(&p.ffmpeg).arg("-version").output().map_err(|e| format!("ffmpeg did not start: {e}"))?;
+    let out = procs::command(&p.ffmpeg).arg("-version").output().map_err(|e| format!("ffmpeg did not start: {}", procs::start_error(&e)))?;
     if !out.status.success() {
         return Err(format!("ffmpeg -version exited with {}", out.status));
     }
@@ -36,7 +36,7 @@ pub(crate) fn self_check(args: &Args) -> Result<(), String> {
     if ytdlp::ping(CHECK_TOKEN_PORT) {
         return Err(format!("port {CHECK_TOKEN_PORT} is already in use"));
     }
-    let mut child = ytdlp::spawn_token_server(&token_server, &logs).map_err(|e| format!("the token server did not start: {e}"))?;
+    let mut child = ytdlp::spawn_token_server(&token_server, &logs).map_err(|e| format!("the token server did not start: {}", procs::start_error(&e)))?;
     let spawned = Instant::now();
     let (answered, exited) = {
         let child = std::cell::RefCell::new(&mut child);

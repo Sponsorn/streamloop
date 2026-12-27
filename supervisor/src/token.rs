@@ -25,6 +25,12 @@ fn fill_identity(server: &mut Option<String>, ask: impl FnOnce() -> Option<Strin
     }
 }
 
+/// Why the token server did not start, and what a block by Windows means for the stream.
+fn spawn_error(e: &std::io::Error) -> String {
+    let error = procs::start_error(e);
+    if procs::blocked_by_windows(e) { format!("{error} Videos may not download until it can start.") } else { error }
+}
+
 /// Adopt a running PO-token server, or own one; replace it when it dies or hangs.
 pub(crate) fn token_watchdog(state: Arc<Mutex<TokenState>>, paths: Paths, port: u16, logs: Logs) {
     let mut owned: Option<Child> = None;
@@ -39,7 +45,7 @@ pub(crate) fn token_watchdog(state: Arc<Mutex<TokenState>>, paths: Paths, port: 
                 Some(c)
             }
             Err(e) => {
-                logs.event("critical", "token-server-spawn-failed", json!({"error": e.to_string()}));
+                logs.event("critical", "token-server-spawn-failed", json!({"error": spawn_error(&e)}));
                 None
             }
         }
@@ -129,6 +135,19 @@ pub(crate) fn token_watchdog(state: Arc<Mutex<TokenState>>, paths: Paths, port: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn a_blocked_token_server_says_that_videos_may_not_download() {
+        // Arrange
+        let blocked = std::io::Error::from_raw_os_error(4551);
+        let missing = std::io::Error::from_raw_os_error(2);
+        // Act
+        let (when_blocked, when_missing) = (spawn_error(&blocked), spawn_error(&missing));
+        // Assert
+        assert_eq!(when_blocked, "Windows blocked it. This is usually Smart App Control (Windows Security, App & browser control). Videos may not download until it can start.");
+        assert_eq!(when_missing, missing.to_string());
+    }
 
     #[test]
     fn identity_is_asked_again_after_a_missing_answer_until_it_answers() {

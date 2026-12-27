@@ -3,7 +3,7 @@
 
 use std::process::Child;
 
-pub use streamloop_common::procs::{command, kill_tree, pid_on_port};
+pub use streamloop_common::procs::{blocked_by_windows, command, kill_tree, pid_on_port, start_error};
 
 /// Put the supervisor itself in a kill-on-close job: children and grandchildren inherit it
 /// from their first instruction, and a supervisor crash takes them all down.

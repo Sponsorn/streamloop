@@ -84,7 +84,7 @@ impl Ctl {
                 self.feeder_fails += 1;
                 let (log, wait) = rules::feeder_spawn_failed(self.feeder_fails);
                 if log {
-                    self.logs.event("critical", "feeder-spawn-failed", json!({"error": e.to_string(), "index": self.number(index), "source": source.name()}));
+                    self.logs.event("critical", "feeder-spawn-failed", json!({"error": procs::start_error(&e), "index": self.number(index), "source": source.name()}));
                 }
                 self.feeder_after = Instant::now() + Duration::from_secs(wait);
                 // The video waits for the next try instead of being lost; a slate is started when needed anyway.

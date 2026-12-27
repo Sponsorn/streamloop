@@ -87,7 +87,7 @@ impl Runner for ProcessRunner {
         if spec.stdin.is_some() {
             cmd.stdin(Stdio::piped());
         }
-        let mut child = cmd.spawn().map_err(|e| RunError { kind: RunErrorKind::Spawn, message: format!("{}: {e}", spec.program) })?;
+        let mut child = cmd.spawn().map_err(|e| RunError { kind: RunErrorKind::Spawn, message: format!("{}: {}", spec.program, streamloop_common::procs::start_error(&e)) })?;
         if let (Some(data), Some(mut stdin)) = (spec.stdin, child.stdin.take()) {
             // A child that exits without reading closes the pipe; that error is not the caller's.
             tokio::spawn(async move {

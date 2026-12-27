@@ -35,8 +35,8 @@ YouTube ──yt-dlp──> download cache ──> feeder ffmpeg ──> encoder
 
 ## Quick start
 
-> [!WARNING]
-> **Windows' Smart App Control can block part of 3.3.1.** When it is On, Windows may block the YouTube token server (`streamloop-pot.exe`), and videos may then not download. To check, open Windows Security, App & browser control, Smart App Control. Off is fine. Evaluation blocks nothing either, but Windows can switch it to On by itself. If it is On, use [3.3.0](https://github.com/Sponsorn/streamloop/releases/tag/v3.3.0) for now, whose token server Windows let run in our test. To keep 3.3.0 from updating, quit StreamLoop, set `autoUpdateCheck` to `false` in `app\config.json` in its folder (normally `%LOCALAPPDATA%\Programs\StreamLoop`), and start it again.
+> [!NOTE]
+> StreamLoop is not signed by a paid certificate, so Windows' Smart App Control, when it is On, can block parts of it, and videos may then not download. You find it in Windows Security, App & browser control. The [release page](https://github.com/Sponsorn/streamloop/releases/latest) says when a version is known to be blocked.
 
 1. Download `streamloop-vX.Y.Z.exe` from the [latest release](https://github.com/Sponsorn/streamloop/releases/latest) and open it. StreamLoop is not signed by a paid certificate, so Edge may hold the download because it "isn't commonly downloaded": in the download's ... menu choose Keep, then Keep anyway under the arrow beside Delete. If Windows says it protected your PC when you open the file, press More info, then Run anyway.
 2. StreamLoop shows where it will install and whether it starts when you sign in to Windows. Press Install.

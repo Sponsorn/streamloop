@@ -15,6 +15,21 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     c
 }
 
+/// Whether Windows' application control refused to run the program. The codes are the policy violation
+/// Smart App Control gives and its reputation verdicts.
+pub fn blocked_by_windows(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(4551 | 4556..=4559 | 4580..=4582))
+}
+
+/// Why a program did not start, as the timeline, Discord and the update banner show it. Windows words a
+/// block in the PC's own language and never names Smart App Control.
+pub fn start_error(e: &std::io::Error) -> String {
+    if blocked_by_windows(e) {
+        return "Windows blocked it. This is usually Smart App Control (Windows Security, App & browser control).".into();
+    }
+    e.to_string()
+}
+
 /// Keeps `handle` out of every child this process starts from now on.
 #[cfg(windows)]
 pub fn keep_from_children(handle: std::os::windows::io::RawHandle) {
@@ -138,6 +153,31 @@ pub fn pid_on_port(_port: u16) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn a_program_windows_blocked_is_reported_in_plain_words() {
+        for code in [4551, 4556, 4557, 4558, 4559, 4580, 4581, 4582] {
+            // Arrange
+            let blocked = std::io::Error::from_raw_os_error(code);
+            // Act
+            let text = start_error(&blocked);
+            // Assert
+            assert_eq!(text, "Windows blocked it. This is usually Smart App Control (Windows Security, App & browser control).", "code {code}");
+        }
+    }
+
+    #[test]
+    fn any_other_start_error_keeps_the_text_windows_gives() {
+        for code in [2, 5, 4550] {
+            // Arrange
+            let other = std::io::Error::from_raw_os_error(code);
+            // Act
+            let text = start_error(&other);
+            // Assert
+            assert_eq!(text, other.to_string());
+        }
+    }
 
     #[test]
     fn child_starts_in_the_temp_folder() {

@@ -173,7 +173,7 @@ impl Ytdlp {
         let (mut c, _temp) = self.command_for(client, args);
         let mut child = match c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
             Ok(c) => c,
-            Err(e) => return Output { ok: false, stdout: String::new(), stderr: format!("spawn failed: {e}"), cancelled: false },
+            Err(e) => return Output { ok: false, stdout: String::new(), stderr: format!("spawn failed: {}", crate::procs::start_error(&e)), cancelled: false },
         };
         pid(child.id());
         // one line per call to YouTube, so a quiet breaker can be checked from the log

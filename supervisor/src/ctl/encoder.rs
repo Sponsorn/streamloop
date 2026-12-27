@@ -74,7 +74,7 @@ impl Ctl {
         {
             Ok(c) => c,
             Err(e) => {
-                self.logs.event("critical", "encoder-spawn-failed", json!({"error": e.to_string()}));
+                self.logs.event("critical", "encoder-spawn-failed", json!({"error": procs::start_error(&e)}));
                 self.enc.restart_at = Some(Instant::now() + Duration::from_secs(5));
                 return;
             }
