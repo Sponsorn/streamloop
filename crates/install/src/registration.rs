@@ -4,11 +4,14 @@
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use streamloop_common::paths::same_path;
 use windows::core::{Interface, HSTRING};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::UI::Shell::{FOLDERID_Programs, IShellLinkW, SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT};
 
 use crate::reg;
@@ -223,6 +226,7 @@ struct Com(bool);
 
 impl Com {
     fn start() -> io::Result<Com> {
+        hold_com()?;
         // SAFETY: plain COM initialisation of the calling thread.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if hr == RPC_E_CHANGED_MODE {
@@ -241,6 +245,14 @@ impl Drop for Com {
             unsafe { CoUninitialize() };
         }
     }
+}
+
+/// Keeps COM running until the process exits: Windows' shell code aborts the process (0xc0000409) when `SetPath` on
+/// one thread meets the last `CoUninitialize` on another.
+fn hold_com() -> io::Result<()> {
+    static HELD: OnceLock<windows::core::Result<()>> = OnceLock::new();
+    // SAFETY: needs no COM on this thread; the cookie is dropped, so the hold is never released.
+    HELD.get_or_init(|| unsafe { CoIncrementMTAUsage() }.map(|_| ())).clone().map_err(io::Error::other)
 }
 
 fn write_link(link: &Path, exe: &Path, root: &Path) -> io::Result<()> {
@@ -267,7 +279,8 @@ mod tests {
     use windows::Win32::Foundation::S_FALSE;
     use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, STGM_READ,
+        CoCreateInstance, CoGetApartmentType, CoInitializeEx, CoUninitialize, IPersistFile, APTTYPE, APTTYPEQUALIFIER, APTTYPE_MTA, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, STGM_READ,
     };
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
@@ -384,6 +397,23 @@ mod tests {
         result.unwrap();
         assert!(link_path(&tt.targets).is_file());
         assert_eq!(still_started, S_FALSE, "COM stayed started for the caller");
+    }
+
+    #[test]
+    fn com_stays_started_in_the_process_once_a_link_was_written() {
+        // Arrange
+        let (tt, dir) = (TestTargets::new(), tempfile::tempdir().unwrap());
+        let root = root(&dir, "StreamLoop");
+
+        // Act
+        register(&tt.targets, &root, "3.3.0", 1).unwrap();
+        let apartment = std::thread::spawn(|| {
+            let (mut kind, mut qualifier) = (APTTYPE::default(), APTTYPEQUALIFIER::default());
+            unsafe { CoGetApartmentType(&mut kind, &mut qualifier) }.map(|()| kind)
+        });
+
+        // Assert: a thread that started no COM of its own still has the process's
+        assert_eq!(apartment.join().unwrap(), Ok(APTTYPE_MTA));
     }
 
     #[test]
