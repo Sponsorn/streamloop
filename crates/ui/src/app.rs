@@ -25,7 +25,7 @@ use crate::{
         types::{Event, Status, UpdateStatus},
     },
     dashboard::DashboardView,
-    follow,
+    follow::{self, FOLLOW_CHECK_EVERY},
     logic::status_line,
     quit::{QUITTING_DETAIL, QUITTING_TITLE, quit_began_at, quitting_count},
     start::{self, Connecting, HINT_AFTER, SHOW_WHAT_HAPPENED, StartedKeeper},
@@ -331,10 +331,26 @@ impl AppView {
         }));
     }
 
+    /// Shows the first-run setup, which an update restarts only while that drops nothing the person typed.
     fn show_wizard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let app = self.handle.clone();
         let wizard = cx.new(|cx| WizardView::new(app, window, cx));
-        self.set_body(Body::Wizard(wizard), cx);
+        self.set_body(Body::Wizard(wizard.clone()), cx);
+        let client = self.handle.client.clone();
+        self._polling = Some(cx.spawn(async move |_, cx| {
+            loop {
+                let api = client.clone();
+                let update = cx.background_spawn(async move { api.update_status() }).await;
+                cx.update(|cx| {
+                    if let Ok(update) = update
+                        && wizard.read(cx).nothing_to_lose()
+                    {
+                        follow::check_from_window(update.current_version.as_deref(), cx);
+                    }
+                });
+                cx.background_executor().timer(FOLLOW_CHECK_EVERY).await;
+            }
+        }));
     }
 
     /// Replaces whatever shows with the Quitting screen, whose count runs from `since_ms`. Nothing replaces it
@@ -375,17 +391,6 @@ impl AppView {
                             })
                         })
                         .ok();
-                        // The dashboard's first poll reads the control process's version; the wizard does not poll.
-                        if status.first_run {
-                            let api = client.clone();
-                            if let Ok(update) =
-                                cx.background_spawn(async move { api.update_status() }).await
-                            {
-                                cx.update(|cx| {
-                                    follow::check_from_window(update.current_version.as_deref(), cx)
-                                });
-                            }
-                        }
                         return;
                     }
                     Err(_) => {

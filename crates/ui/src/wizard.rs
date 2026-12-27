@@ -144,6 +144,10 @@ pub struct WizardView {
     next_disabled: bool,
     /// `#wiz-back.invisible`.
     back_hidden: bool,
+    /// Welcome is behind, so a field may hold something.
+    begun: bool,
+    /// Finish has saved everything the fields held.
+    saved: bool,
     /// `wizFinished`: the next button goes to the dashboard.
     finished: bool,
     scroll: ScrollHandle,
@@ -190,6 +194,8 @@ impl WizardView {
             next_label: SharedString::default(),
             next_disabled: false,
             back_hidden: true,
+            begun: false,
+            saved: false,
             finished: false,
             scroll: ScrollHandle::new(),
             followed: Followed::default(),
@@ -201,6 +207,11 @@ impl WizardView {
         view.load_autostart(cx);
         view.go_to(1, window, cx);
         view
+    }
+
+    /// Whether the app may restart into another version without dropping what the person typed.
+    pub fn nothing_to_lose(&self) -> bool {
+        !self.begun || self.saved
     }
 
     /// The saved config's webhook URL (unless masked), ingest URL and playlists (unless they are
@@ -261,6 +272,7 @@ impl WizardView {
             self.collect_step_data(cx);
         }
         self.step = step;
+        self.begun |= step > 1;
         self.back_hidden = step == 1;
         self.next_label = match step {
             STEPS => "Finish",
@@ -640,6 +652,7 @@ impl WizardView {
             }
 
             let waiting = this.update_in(cx, |this, _, cx| {
+                this.saved = true;
                 this.marks[LIVE] = Mark::Working;
                 this.next_label = "Checking...".into();
                 cx.notify();
@@ -1532,10 +1545,11 @@ mod tests {
             .collect()
     }
 
-    /// Every request from `from` on, as (method, path, body).
+    /// Every request from `from` on, as (method, path, body), but the app's own reads of the running version.
     fn requests_from(fake: &FakeApi, from: usize) -> Vec<(&'static str, String, Option<Value>)> {
         fake.requests()[from..]
             .iter()
+            .filter(|r| r.path != "/api/update/status")
             .map(|r| (r.method, r.path.clone(), r.body.clone()))
             .collect()
     }

@@ -17,6 +17,9 @@ pub fn should_follow(own: &str, control: &str, followed: Option<&str>) -> bool {
     own != control && followed != Some(control)
 }
 
+/// While the first-run setup shows, the app reads the control process's version this often.
+pub const FOLLOW_CHECK_EVERY: Duration = Duration::from_secs(5);
+
 /// `detach ui --follow V`, then `--tray` when no window was open and `--port N` when the app was given its port.
 pub fn follow_args(version: &str, window_open: bool, port: Option<u16>) -> Vec<String> {
     let mut args = vec![
@@ -98,7 +101,8 @@ pub fn follow(shell: &Shell, version: &str, window_open: bool, cx: &mut App) {
 mod tests {
     use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
 
-    use gpui::TestAppContext;
+    use gpui::{AppContext, TestAppContext};
+    use gpui_kit::test::TestWindowExt;
     use serde_json::json;
 
     use super::*;
@@ -106,8 +110,8 @@ mod tests {
         api::{ApiError, fake::FakeApi},
         app::POLL_EVERY,
         test_support::{
-            StateDir, TrayLog, answer_polls, close, count, open_shell, record_tray, saving_to,
-            status_json, update_json,
+            StateDir, TrayLog, answer_polls, close, config_json, count, open_shell, record_tray,
+            saved_json, saving_to, setup_report_json, status_json, update_json,
         },
         tray::CLOSED_POLL_EVERY,
     };
@@ -346,7 +350,7 @@ mod tests {
 
     #[gpui::test]
     fn the_wizard_follows_a_different_version_when_it_connects(cx: &mut TestAppContext) {
-        // Arrange: a first run, whose wizard does not poll
+        // Arrange: a first run
         let fake = FakeApi::new();
         fake.reply("GET", "/api/status", Ok(status_json("off-air", true)));
         control_runs(&fake, "3.2.1");
@@ -359,6 +363,81 @@ mod tests {
         // Assert
         let spawned = f.spawned.borrow();
         assert_eq!(spawned.len(), 1);
+        assert_eq!(spawned[0].args, ["detach", "ui", "--follow", "3.2.1"]);
+    }
+
+    /// A first run whose control process runs OWN and takes everything the wizard sends.
+    fn first_run() -> Arc<FakeApi> {
+        let fake = FakeApi::new();
+        fake.reply("GET", "/api/status", Ok(status_json("off-air", true)));
+        fake.reply("GET", "/api/config", Ok(config_json()));
+        fake.reply("POST", "/api/setup-check/run", Ok(setup_report_json()));
+        fake.reply("POST", "/api/stream-key", Ok(json!({ "ok": true, "streamKeySet": true })));
+        fake.reply("POST", "/api/config", Ok(saved_json(false)));
+        control_runs(&fake, OWN);
+        fake
+    }
+
+    #[gpui::test]
+    fn the_wizard_follows_an_update_that_lands_before_the_setup_has_begun(cx: &mut TestAppContext) {
+        // Arrange
+        let fake = first_run();
+        let dir = StateDir::new("follow-wizard-welcome");
+        let f = follower(fake.clone(), &dir, false);
+        open_shell(cx, &f.shell, None);
+        cx.executor().advance_clock(Duration::from_secs(60));
+        let before = f.spawned.borrow().len();
+
+        // Act
+        control_runs(&fake, "3.2.1");
+        cx.executor().advance_clock(FOLLOW_CHECK_EVERY);
+
+        // Assert
+        assert_eq!(before, 0);
+        let spawned = f.spawned.borrow();
+        assert_eq!(spawned.len(), 1);
+        assert_eq!(spawned[0].args, ["detach", "ui", "--follow", "3.2.1"]);
+    }
+
+    #[gpui::test]
+    fn the_wizard_follows_an_update_only_once_what_was_typed_is_saved(cx: &mut TestAppContext) {
+        // Arrange: the person is on the Stream step when the update lands
+        let fake = first_run();
+        let dir = StateDir::new("follow-wizard-typed");
+        let f = follower(fake.clone(), &dir, false);
+        let (_, window) = open_shell(cx, &f.shell, None);
+        let click = |cx: &mut TestAppContext, id: &'static str| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(id, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        click(cx, "wiz-next");
+        click(cx, "wiz-next");
+        click(cx, "wiz-stream-key");
+        cx.update_window(window, |_, window, cx| window.input("live_123_x", cx)).unwrap();
+
+        // Act
+        control_runs(&fake, "3.2.1");
+        cx.executor().advance_clock(Duration::from_secs(60));
+        let while_typing = f.spawned.borrow().len();
+        click(cx, "wiz-back");
+        click(cx, "wiz-back");
+        cx.executor().advance_clock(Duration::from_secs(60));
+        let back_on_welcome = f.spawned.borrow().len();
+        fake.reply("GET", "/api/status", Ok(status_json("starting", false)));
+        for _ in 0..6 {
+            click(cx, "wiz-next");
+        }
+        cx.executor().advance_clock(FOLLOW_CHECK_EVERY);
+
+        // Assert
+        assert_eq!((while_typing, back_on_welcome), (0, 0), "a restart would drop the key");
+        assert_eq!(count(&fake, "POST", "/api/stream-key"), 1);
+        let spawned = f.spawned.borrow();
+        assert_eq!(spawned.len(), 1, "once Finish has saved it all");
         assert_eq!(spawned[0].args, ["detach", "ui", "--follow", "3.2.1"]);
     }
 
