@@ -113,7 +113,7 @@ impl Fetcher {
             let builder = if test { builder.no_proxy() } else { builder };
             builder.build()
         };
-        let clients = build(API_TIMEOUT).and_then(|api| Ok((api, build(DOWNLOAD_STALL)?))).map_err(|e| e.to_string());
+        let clients = build(API_TIMEOUT).and_then(|api| Ok((api, build(DOWNLOAD_STALL)?))).map_err(|e| full_cause(&e));
         Fetcher { clients, test }
     }
 
@@ -134,7 +134,7 @@ impl Fetcher {
             return Err(too_large());
         }
         let mut body = Vec::new();
-        response.take(SMALL_MAX + 1).read_to_end(&mut body).map_err(|e| SourceError::Stopped(e.to_string()))?;
+        response.take(SMALL_MAX + 1).read_to_end(&mut body).map_err(|e| SourceError::Stopped(full_cause(&e)))?;
         if body.len() as u64 > SMALL_MAX {
             return Err(too_large());
         }
@@ -159,7 +159,7 @@ impl Fetcher {
                 Ok(0) => return Ok(total),
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(SourceError::Stopped(e.to_string())),
+                Err(e) => return Err(SourceError::Stopped(full_cause(&e))),
             };
             to.write_all(&buf[..n]).map_err(SourceError::Write)?;
             total += n as u64;
@@ -171,24 +171,52 @@ impl Fetcher {
 /// A 404 says the file is not there; any other answer but 2xx is a download that did not go through.
 fn checked(response: Response) -> Result<Response, SourceError> {
     let status = response.status();
+    let url = without_queries(response.url().as_str());
     if status.is_success() {
         Ok(response)
     } else if status.as_u16() == 404 {
-        Err(SourceError::Refused(format!("{} is not there (HTTP 404)", response.url())))
+        Err(SourceError::Refused(format!("{url} is not there (HTTP 404)")))
     } else {
-        Err(SourceError::Stopped(format!("HTTP {} from {}", status.as_u16(), response.url())))
+        Err(SourceError::Stopped(format!("HTTP {} from {url}", status.as_u16())))
     }
 }
 
 /// A refused redirect sends the download somewhere it may not come from; anything else is the network.
 fn send_error(e: reqwest::Error) -> SourceError {
-    use std::error::Error;
     if e.is_redirect() {
-        let why = e.source().map_or_else(|| e.to_string(), ToString::to_string);
-        SourceError::Refused(why)
+        SourceError::Refused(full_cause(&e))
     } else {
-        SourceError::Stopped(e.to_string())
+        SourceError::Stopped(full_cause(&e))
     }
+}
+
+/// `e` and every cause under it, for the log: reqwest's own line names only the URL. A cause its parent already
+/// quotes is left out.
+fn full_cause(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut cause = e.source();
+    while let Some(e) = cause {
+        let line = e.to_string();
+        if !text.contains(&line) {
+            text = format!("{text}: {line}");
+        }
+        cause = e.source();
+    }
+    without_queries(&text)
+}
+
+/// `text` with every URL in it cut before its `?` or `#`: GitHub sends a download on to a URL whose query is a
+/// signature that lets anyone fetch it.
+fn without_queries(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let url_end = rest[at..].find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'')).map_or(rest.len(), |n| at + n);
+        let url = &rest[..url_end];
+        out.push_str(&url[..url[at..].find(['?', '#']).map_or(url.len(), |n| at + n)]);
+        rest = &rest[url_end..];
+    }
+    out + rest
 }
 
 /// GitHub's release tagged `v{version}`: the asset list comes from GitHub's API, the assets from its release hosts.
@@ -421,6 +449,51 @@ mod tests {
 
         // Assert
         assert!(matches!(result, Err(SourceError::Stopped(_))), "{result:?}");
+    }
+
+    /// `http://127.0.0.1:PORT/path` where nothing listens.
+    fn closed_url(path: &str) -> String {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        format!("http://127.0.0.1:{port}{path}")
+    }
+
+    #[test]
+    fn a_download_that_does_not_connect_says_what_windows_answered() {
+        // Arrange
+        let source = TestSource::new(PathBuf::from("releases.json"));
+        let url = closed_url("/ffmpeg-8.0.exe");
+
+        // Act
+        let result = source.download(&url, &mut Vec::new(), &mut |_| {});
+
+        // Assert
+        let Err(SourceError::Stopped(why)) = result else { panic!("{result:?}") };
+        assert!(why.starts_with(&format!("error sending request for url ({url})")), "{why}");
+        assert!(why.contains("(os error 10061)"), "the reason under reqwest's own line: {why}");
+    }
+
+    #[test]
+    fn an_error_never_carries_the_signature_of_the_url_a_download_was_sent_on_to() {
+        // Arrange: GitHub sends a download on to a URL whose query lets anyone fetch it
+        let closed = closed_url("/asset?sig=SECRET&jwt=SECRET#SECRET");
+        let server = Server::start(move |req, _| match req.path.split('?').next().unwrap_or_default() {
+            "/refused" => Reply::redirect(&closed),
+            "/elsewhere" => Reply::redirect("http://example.com/asset?sig=SECRET"),
+            "/broken" => Reply::redirect("/failing?sig=SECRET"),
+            "/gone" => Reply::redirect("/missing?sig=SECRET"),
+            "/failing" => Reply::status(500, ""),
+            _ => Reply::status(404, ""),
+        });
+        let source = TestSource::new(PathBuf::from("releases.json"));
+
+        // Act
+        let errors = ["/refused", "/elsewhere", "/broken", "/gone"].map(|path| source.download(&server.url(path), &mut Vec::new(), &mut |_| {}).unwrap_err().to_string());
+
+        // Assert
+        for (error, path) in errors.iter().zip(["/refused", "example.com/asset", "/failing", "/missing"]) {
+            assert!(!error.contains("SECRET"), "{error}");
+            assert!(error.contains(path), "the URL itself stays: {error}");
+        }
     }
 
     #[test]
