@@ -2,6 +2,9 @@
 
 The first 3.x version that is no longer a pre-release, and now the one GitHub marks "Latest". 3.3.0 installs get it through the update in the app, at the next planned break or with Update Now. A 3.2 install moves to 3.3.0 first and takes 3.3.1 at its next update.
 
+> [!WARNING]
+> **Windows' Smart App Control can block part of this version.** When it is On, Windows may block the new token server (`streamloop-pot.exe`), and videos may then not download. If the stream is stopped during the update, StreamLoop goes back to the version you had. If it is live, 3.3.1 may stay. To check, open Windows Security, App & browser control, Smart App Control. Off is fine. Evaluation blocks nothing either, but Windows can switch it to On by itself. If it is On, use [3.3.0](https://github.com/Sponsorn/streamloop/releases/tag/v3.3.0) for now, whose token server Windows let run in our test. To keep 3.3.0 from updating, quit StreamLoop, set `autoUpdateCheck` to `false` in `app\config.json` in its folder (normally `%LOCALAPPDATA%\Programs\StreamLoop`), and start it again.
+
 - **deno 2.9.9.** yt-dlp uses deno to read YouTube's player. It arrives with the update.
 - **Token server 1.0.1.** StreamLoop and its YouTube token server now use a version of a library, serde_json, with two reported security problems fixed.
 - **The update is about 179 MB**, most of it deno and the token server. If the new version does not start, StreamLoop puts the old files back.
