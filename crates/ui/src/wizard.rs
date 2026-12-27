@@ -103,7 +103,6 @@ struct Collected {
     playlists: Vec<PlaylistEntry>,
     ingest_url: String,
     discord_webhook_url: String,
-    autostart: bool,
 }
 
 /// The first-run wizard, with admin.js's `wiz*` variables as fields.
@@ -117,8 +116,10 @@ pub struct WizardView {
     stream_key: Entity<InputState>,
     ingest: Entity<InputState>,
     discord: Entity<InputState>,
-    /// `#wiz-autostart`.
-    autostart: bool,
+    /// Whether StreamLoop starts at sign-in now, which the install may have turned on.
+    autostart_now: bool,
+    /// `#wiz-autostart` once the person has switched it; Finish sends it only when it differs from `autostart_now`.
+    autostart_picked: Option<bool>,
     howto_open: bool,
     /// `wizSetupReport`: the last check's report, `None` before one or after a failed run.
     report: Option<SetupReport>,
@@ -170,7 +171,8 @@ impl WizardView {
             }),
             ingest: input("rtmp://live.twitch.tv/app", window, cx),
             discord: input("https://discord.com/api/webhooks/...", window, cx),
-            autostart: false,
+            autostart_now: false,
+            autostart_picked: None,
             howto_open: false,
             report: None,
             area: ReportArea::Empty,
@@ -193,6 +195,7 @@ impl WizardView {
             _auto_dashboard: None,
         };
         view.load_config(cx);
+        view.load_autostart(cx);
         view.go_to(1, window, cx);
         view
     }
@@ -208,6 +211,26 @@ impl WizardView {
             this.update(cx, |this, _| this.prefill(&config)).ok();
         })
         .detach();
+    }
+
+    /// A failed read leaves the switch off.
+    fn load_autostart(&mut self, cx: &mut Context<Self>) {
+        let client = self.app.client.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(status) = cx.background_spawn(async move { client.autostart() }).await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.autostart_now = status.enabled && status.this_install;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn autostart(&self) -> bool {
+        self.autostart_picked.unwrap_or(self.autostart_now)
     }
 
     fn prefill(&mut self, config: &Value) {
@@ -289,7 +312,6 @@ impl WizardView {
             3 => self.collected.ingest_url = text_of(&self.ingest, cx).trim().to_string(),
             4 => {
                 self.collected.discord_webhook_url = text_of(&self.discord, cx).trim().to_string();
-                self.collected.autostart = self.autostart;
             }
             _ => {}
         }
@@ -316,15 +338,12 @@ impl WizardView {
                 });
             }
             3 => put_text(&self.ingest, &self.collected.ingest_url, window, cx),
-            4 => {
-                put_text(
-                    &self.discord,
-                    &self.collected.discord_webhook_url,
-                    window,
-                    cx,
-                );
-                self.autostart = self.collected.autostart;
-            }
+            4 => put_text(
+                &self.discord,
+                &self.collected.discord_webhook_url,
+                window,
+                cx,
+            ),
             CHECK_STEP => {
                 if self.report.is_none() && !SetupCheck::running(cx) {
                     self.run_check(window, cx);
@@ -527,7 +546,8 @@ impl WizardView {
         if !collected.ingest_url.is_empty() {
             body["supervisor"] = json!({ "ingestUrl": collected.ingest_url });
         }
-        let (autostart, ingest) = (collected.autostart, collected.ingest_url.clone());
+        let ingest = collected.ingest_url.clone();
+        let autostart = self.autostart_picked.filter(|on| *on != self.autostart_now);
         let (app, client) = (self.app.clone(), self.app.client.clone());
         self._finish = Some(cx.spawn_in(window, async move |this, cx| {
             let api = client.clone();
@@ -585,15 +605,18 @@ impl WizardView {
                 return;
             }
 
-            if autostart {
+            if let Some(on) = autostart {
                 let api = client.clone();
                 let answer = cx
-                    .background_spawn(async move { api.set_autostart(true) })
+                    .background_spawn(async move { api.set_autostart(on) })
                     .await;
                 if let Err(err) = answer {
                     cx.update(|_, cx| {
                         app.toast(
-                            format!("Could not turn on autostart: {err}"),
+                            format!(
+                                "Could not turn {} autostart: {err}",
+                                if on { "on" } else { "off" }
+                            ),
                             ToastKind::Error,
                             cx,
                         )
@@ -893,10 +916,10 @@ impl WizardView {
                 ])))
             });
         let switch = Switch::new("wiz-autostart")
-            .checked(self.autostart)
+            .checked(self.autostart())
             .accessibility_label(AUTOSTART_LABEL)
             .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                this.autostart = *checked;
+                this.autostart_picked = Some(*checked);
                 cx.notify();
             }));
         div()
@@ -2026,6 +2049,71 @@ mod tests {
             ]
         );
         assert_eq!(step(cx, &view), 5);
+    }
+
+    /// The wizard with `GET /api/autostart` answering `enabled` for this install or another one.
+    fn open_with_autostart(cx: &mut TestAppContext, enabled: bool, this_install: bool) -> Opened {
+        let (fake, window, app, _) = open_wizard(cx, first_run_config());
+        fake.reply(
+            "GET",
+            "/api/autostart",
+            Ok(json!({ "enabled": enabled, "target": r"C:\StreamLoop\streamloop.exe", "thisInstall": this_install })),
+        );
+        app.update(cx, |app, cx| app.start_over(cx));
+        cx.run_until_parked();
+        let view = app.read_with(cx, |app, _| app.wizard()).expect("the wizard shows");
+        (fake, window, app, view)
+    }
+
+    #[gpui::test]
+    fn the_autostart_switch_starts_as_the_install_left_it(cx: &mut TestAppContext) {
+        for (enabled, this_install, on) in [
+            (true, true, true),
+            // Task Manager turned it off, or another install starts at sign-in.
+            (false, true, false),
+            (true, false, false),
+        ] {
+            // Arrange
+            let (fake, window, _, view) = open_with_autostart(cx, enabled, this_install);
+
+            // Act
+            walk_to_extras(cx, window, &view);
+            let shown = checked(cx, window, "wiz-autostart");
+            next(cx, window);
+            next(cx, window);
+            next(cx, window);
+
+            // Assert
+            assert_eq!(shown, Some(on), "enabled {enabled}, this install {this_install}");
+            assert_eq!(count(&fake, "POST", "/api/autostart"), 0, "nothing was changed");
+        }
+    }
+
+    #[gpui::test]
+    fn turning_the_installs_autostart_off_in_the_wizard_turns_it_off(cx: &mut TestAppContext) {
+        // Arrange
+        let (fake, window, _, view) = open_with_autostart(cx, true, true);
+        fake.reply(
+            "GET",
+            "/api/status",
+            Ok(stream_json("starting", Some("The supervisor is starting."))),
+        );
+        fake.reply("POST", "/api/autostart", Err(ApiError::Server("Access is denied.".into())));
+        walk_to_extras(cx, window, &view);
+
+        // Act
+        click(cx, window, "wiz-autostart");
+        next(cx, window);
+        back(cx, window);
+        let after_coming_back = checked(cx, window, "wiz-autostart");
+        next(cx, window);
+        next(cx, window);
+        next(cx, window);
+
+        // Assert
+        assert_eq!(after_coming_back, Some(false));
+        assert_eq!(bodies(&fake, "/api/autostart"), [json!({ "enabled": false })]);
+        assert!(shows(cx, window, "Could not turn off autostart: Access is denied."));
     }
 
     #[gpui::test]
