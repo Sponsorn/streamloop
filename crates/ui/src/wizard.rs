@@ -19,12 +19,12 @@ use serde_json::{Value, json};
 use streamloop_common::stream_key;
 
 use crate::{
-    api::types::{Config, PlaylistRef, SetupReport, Stream},
+    api::types::{Config, PlaylistRef, SetupReport, Status},
     app::{AppHandle, ToastKind},
     logic::{
         Verdict,
         admin::{PLAYBACK_FIELDS, PlaylistEntry, check_number},
-        wizard_line, wizard_verdict,
+        WIZARD_PATIENCE_MS, on_its_way, wizard_line, wizard_reason, wizard_verdict,
     },
     setup_check::{
         CHECKING_LABEL, EncoderSelect, RUN_LABEL, ReportArea, SetupCheck, apply_setup,
@@ -59,7 +59,7 @@ const STEP_LABELS: [&str; STEPS] = [
     "Finish",
 ];
 
-/// admin.js `runVerification` reads the status this often while it waits for the stream.
+/// Finish reads the status this often while it waits for the stream.
 const LIVE_CHECK_EVERY: Duration = Duration::from_secs(2);
 /// After a live verdict the wizard opens the dashboard by itself this much later.
 const AUTO_DASHBOARD_AFTER: Duration = Duration::from_secs(5);
@@ -76,6 +76,9 @@ const CHECKLIST: [(&str, &str); 3] = [
 
 const NO_PLAYLIST: &str = "Add at least one playlist ID.";
 const NO_KEY: &str = "Enter your stream key. Twitch needs it to accept the stream.";
+const FIX_LATER: &str = "You can fix this later from the dashboard.";
+const SLOW_START: &str =
+    "This can take a few minutes on a slow PC. You can wait here or go to the dashboard.";
 const DISCORD_HOWTO: &str = "How do I create a Discord webhook?";
 const AUTOSTART_LABEL: &str = "Start StreamLoop when I sign in to Windows";
 
@@ -527,7 +530,7 @@ impl WizardView {
     }
 
     /// admin.js `runVerification`: the key first, since the supervisor must never start without one,
-    /// then the settings and autostart, then the status every 2 s until `wizard_verdict` decides.
+    /// then the settings and autostart, then the status every 2 s until the stream is live.
     fn verify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.next_disabled = true;
         self.next_label = "Saving...".into();
@@ -645,50 +648,70 @@ impl WizardView {
                 return;
             }
             let started = cx.background_executor().now();
-            let mut stream: Option<Stream> = None;
-            let verdict = loop {
+            let mut on_its_way_at = started;
+            loop {
                 cx.background_executor().timer(LIVE_CHECK_EVERY).await;
                 // A closed window reads nothing more.
                 if cx.update(|_, _| ()).is_err() {
                     return;
                 }
                 let api = client.clone();
-                // The server can drop a read while it takes the new config in; that one is skipped.
-                if let Ok(status) = cx.background_spawn(async move { api.status() }).await {
-                    let text = wizard_line(&status);
-                    let shown = this.update_in(cx, |this, _, cx| {
-                        this.status = text.into();
-                        cx.notify();
-                    });
-                    if shown.is_err() {
-                        return;
-                    }
-                    stream = Some(status.stream);
+                let status = cx.background_spawn(async move { api.status() }).await.ok();
+                let now = cx.background_executor().now();
+                if status.as_ref().is_some_and(on_its_way) {
+                    on_its_way_at = now;
                 }
-                let elapsed = cx.background_executor().now() - started;
-                let verdict = wizard_verdict(stream.as_ref(), elapsed.as_millis() as u64);
-                if verdict != Verdict::Wait {
-                    break verdict;
+                let verdict = wizard_verdict(status.as_ref(), (now - on_its_way_at).as_millis() as u64);
+                let slow = (now - started).as_millis() as u64 >= WIZARD_PATIENCE_MS;
+                let shown = this.update_in(cx, |this, _, cx| {
+                    this.show_verdict(verdict, status.as_ref(), slow, cx)
+                });
+                if shown.is_err() || verdict == Verdict::Live {
+                    return;
                 }
-            };
-            this.update_in(cx, |this, _, cx| {
-                if verdict == Verdict::Live {
-                    this.marks[LIVE] = Mark::Passed;
-                    this.status = "The stream is live.".into();
-                    this.count_down_to_the_dashboard(cx);
-                } else {
-                    this.marks[LIVE] = Mark::Failed;
-                    let why = stream
-                        .as_ref()
-                        .and_then(reason)
-                        .unwrap_or("The server did not answer.");
-                    this.status =
-                        format!("{why} You can fix this later from the dashboard.").into();
-                }
-                this.finish(cx);
-            })
-            .ok();
+            }
         }));
+    }
+
+    /// One read of the wait for the stream. `slow` once the wait has lasted `WIZARD_PATIENCE_MS`.
+    fn show_verdict(
+        &mut self,
+        verdict: Verdict,
+        status: Option<&Status>,
+        slow: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match verdict {
+            Verdict::Live => {
+                self.marks[LIVE] = Mark::Passed;
+                self.status = "The stream is live.".into();
+                self.count_down_to_the_dashboard(cx);
+                self.finish(cx);
+            }
+            Verdict::Reason => {
+                self.marks[LIVE] = Mark::Failed;
+                let why = status.map_or(Some("The server did not answer."), wizard_reason);
+                self.status = format!("{} {FIX_LATER}", why.unwrap_or("The stream is off air."))
+                    .into();
+                self.finish(cx);
+            }
+            Verdict::Wait => {
+                self.marks[LIVE] = Mark::Working;
+                // The server can drop a read while it takes the new config in; the line then keeps what it had.
+                if let Some(status) = status {
+                    let line = wizard_line(status);
+                    self.status = if slow && on_its_way(status) {
+                        format!("{line} {SLOW_START}").into()
+                    } else {
+                        line.into()
+                    };
+                }
+                if slow {
+                    self.finish(cx);
+                }
+                cx.notify();
+            }
+        }
     }
 
     /// Counts `AUTO_DASHBOARD_AFTER` down in whole seconds under the status, then opens the dashboard as the next
@@ -1134,11 +1157,6 @@ impl WizardView {
     fn status(&self) -> SharedString {
         self.status.clone()
     }
-}
-
-/// `None` for a missing or empty reason, as admin.js's truthiness test reads it.
-fn reason(stream: &Stream) -> Option<&str> {
-    stream.reason.as_deref().filter(|r| !r.is_empty())
 }
 
 /// admin.css `.wiz-instructions strong`.
@@ -2373,31 +2391,112 @@ mod tests {
         ));
     }
 
+    const STARTING: &str = "The stream is starting.";
+    const SLOW: &str = " This can take a few minutes on a slow PC. You can wait here or go to the dashboard.";
+
     #[gpui::test]
-    fn finish_gives_up_at_ninety_seconds(cx: &mut TestAppContext) {
+    fn finish_waits_for_a_slow_start_and_offers_the_dashboard_meanwhile(cx: &mut TestAppContext) {
+        // Arrange
         let (fake, window, _, view) = open_wizard(cx, first_run_config());
         walk_to_finish(cx, window, &view);
-        let starting = "The stream is starting.";
-        fake.reply(
-            "GET",
-            "/api/status",
-            Ok(stream_json("starting", Some(starting))),
-        );
+        fake.reply("GET", "/api/status", Ok(stream_json("starting", Some(STARTING))));
         next(cx, window);
-        let polls = count(&fake, "GET", "/api/status");
 
+        // Act
         cx.executor().advance_clock(Duration::from_secs(88));
-        assert!(shows(cx, window, &format!("Starting: {starting}")));
-        assert_eq!(
+        let at_88_s = (
+            shows(cx, window, &format!("Starting: {STARTING}")),
             button(cx, window, "wiz-next"),
-            (Some("Checking...".into()), true)
         );
-        assert_eq!(count(&fake, "GET", "/api/status"), polls + 44);
+        cx.executor().advance_clock(Duration::from_secs(300));
+        let after_minutes = (
+            shows(cx, window, &format!("Starting: {STARTING}{SLOW}")),
+            button(cx, window, "wiz-next"),
+            marks(cx, &view)[2],
+        );
+        fake.reply("GET", "/api/status", Ok(stream_json("live", None)));
+        cx.executor().advance_clock(Duration::from_secs(2));
 
-        cx.executor().advance_clock(Duration::from_secs(3));
-        assert!(shows(cx, window, &format!("{starting}{LATER}")));
+        // Assert
+        assert_eq!(at_88_s, (true, (Some("Checking...".into()), true)));
+        assert_eq!(
+            after_minutes,
+            (true, (Some("Go to Dashboard".into()), false), Mark::Working)
+        );
+        assert!(shows(cx, window, "The stream is live."));
+        assert!(shows(cx, window, "Opening the dashboard in 5 s."));
+        assert_eq!(marks(cx, &view)[2], Mark::Passed);
+    }
+
+    #[gpui::test]
+    fn finish_takes_back_its_no_when_the_stream_comes_after_all(cx: &mut TestAppContext) {
+        // Arrange: a supervisor that did not come up in time and is started again
+        let (fake, window, _, view) = open_wizard(cx, first_run_config());
+        walk_to_finish(cx, window, &view);
+        fake.reply("GET", "/api/status", Ok(stream_json("off-air", Some(NOT_ANSWERING))));
+        next(cx, window);
+
+        // Act
+        cx.executor().advance_clock(Duration::from_secs(20));
+        let gave_a_reason = marks(cx, &view)[2];
+        fake.reply("GET", "/api/status", Ok(stream_json("starting", Some(STARTING))));
+        cx.executor().advance_clock(Duration::from_secs(2));
+        let on_its_way = (marks(cx, &view)[2], shows(cx, window, &format!("Starting: {STARTING}")));
+        fake.reply("GET", "/api/status", Ok(stream_json("live", None)));
+        cx.executor().advance_clock(Duration::from_secs(2));
+
+        // Assert
+        assert_eq!(gave_a_reason, Mark::Failed);
+        assert_eq!(on_its_way, (Mark::Working, true));
+        assert_eq!(marks(cx, &view)[2], Mark::Passed);
+        assert!(shows(cx, window, "The stream is live."));
+    }
+
+    #[gpui::test]
+    fn a_short_drop_during_a_slow_start_is_no_reason_yet(cx: &mut TestAppContext) {
+        // Arrange
+        let (fake, window, _, view) = open_wizard(cx, first_run_config());
+        walk_to_finish(cx, window, &view);
+        fake.reply("GET", "/api/status", Ok(stream_json("starting", Some(STARTING))));
+        next(cx, window);
+        cx.executor().advance_clock(Duration::from_secs(60));
+
+        // Act: the grace counts from the last sign of the stream, not from Finish
+        fake.reply("GET", "/api/status", Ok(stream_json("off-air", Some(NOT_ANSWERING))));
+        cx.executor().advance_clock(Duration::from_secs(10));
+        let after_10_s = marks(cx, &view)[2];
+        cx.executor().advance_clock(Duration::from_secs(8));
+
+        // Assert
+        assert_eq!(after_10_s, Mark::Working);
         assert_eq!(marks(cx, &view)[2], Mark::Failed);
-        assert_eq!(count(&fake, "GET", "/api/status"), polls + 45);
+        assert!(shows(cx, window, &format!("{NOT_ANSWERING}{LATER}")));
+    }
+
+    #[gpui::test]
+    fn finish_waits_while_a_missing_file_downloads_and_shows_why_it_could_not(cx: &mut TestAppContext) {
+        // Arrange
+        let missing = "StreamLoop is missing a file it needs and could not download it. Check the internet connection.";
+        let repairing = |error: Option<&str>| {
+            let mut status = stream_json("off-air", Some(NOT_ANSWERING));
+            status["repair"] = json!({ "receivedMb": 3, "totalMb": 95, "error": error });
+            status
+        };
+        let (fake, window, _, view) = open_wizard(cx, first_run_config());
+        walk_to_finish(cx, window, &view);
+        fake.reply("GET", "/api/status", Ok(repairing(None)));
+        next(cx, window);
+
+        // Act
+        cx.executor().advance_clock(Duration::from_secs(60));
+        let downloading = marks(cx, &view)[2];
+        fake.reply("GET", "/api/status", Ok(repairing(Some(missing))));
+        cx.executor().advance_clock(Duration::from_secs(20));
+
+        // Assert
+        assert_eq!(downloading, Mark::Working);
+        assert_eq!(marks(cx, &view)[2], Mark::Failed);
+        assert!(shows(cx, window, &format!("{missing}{LATER}")));
     }
 
     #[gpui::test]

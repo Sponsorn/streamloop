@@ -209,9 +209,10 @@ pub fn source_label(source: Option<&str>) -> String {
     }
 }
 
-/// How long the wizard waits on off-air before it shows the reason, and before it gives up on anything.
+/// How long the first-run setup waits on a stream that is not on its way before it shows why.
 pub const WIZARD_OFF_AIR_GRACE_MS: u64 = 15_000;
-pub const WIZARD_TIMEOUT_MS: u64 = 90_000;
+/// How long it waits before it says that this can take minutes and offers the dashboard. It goes on waiting.
+pub const WIZARD_PATIENCE_MS: u64 = 90_000;
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub enum Verdict {
@@ -220,24 +221,30 @@ pub enum Verdict {
     Reason,
 }
 
-/// The wizard's verify step: Live ends it, Wait polls again, Reason ends it showing stream.reason.
+/// Whether StreamLoop says the stream is coming: starting, recovering, or downloading a missing file first.
+pub fn on_its_way(status: &Status) -> bool {
+    match &status.repair {
+        Some(repair) => repair.error.as_deref().is_none_or(str::is_empty),
+        None => matches!(status.stream.state.as_str(), "starting" | "recovering"),
+    }
+}
+
+/// The first-run setup's wait: Live ends it, Wait goes on, Reason shows what is wrong while the wait goes on. `quiet_ms`
+/// is how long StreamLoop has not said that the stream is on its way, so a slow start takes as long as it needs.
 /// Off air right after the first save is normal (the supervisor is still launching), so it gets a grace period.
-pub fn wizard_verdict(stream: Option<&Stream>, elapsed_ms: u64) -> Verdict {
-    let state = stream.map(|s| s.state.as_str());
-    if state == Some("live") {
-        return Verdict::Live;
+pub fn wizard_verdict(status: Option<&Status>, quiet_ms: u64) -> Verdict {
+    match status {
+        Some(status) if status.stream.state == "live" => Verdict::Live,
+        Some(status) if on_its_way(status) => Verdict::Wait,
+        _ if quiet_ms >= WIZARD_OFF_AIR_GRACE_MS => Verdict::Reason,
+        _ => Verdict::Wait,
     }
-    if elapsed_ms >= WIZARD_TIMEOUT_MS {
-        return Verdict::Reason;
-    }
-    if matches!(state, Some("starting" | "recovering")) {
-        return Verdict::Wait;
-    }
-    if elapsed_ms >= WIZARD_OFF_AIR_GRACE_MS {
-        Verdict::Reason
-    } else {
-        Verdict::Wait
-    }
+}
+
+/// Why the stream is not coming: a failed repair's error, else the stream's own reason.
+pub fn wizard_reason(status: &Status) -> Option<&str> {
+    let repair = status.repair.as_ref().and_then(|r| r.error.as_deref());
+    repair.or(status.stream.reason.as_deref()).filter(|r| !r.is_empty())
 }
 
 /// Seconds as h:mm:ss.
@@ -814,32 +821,61 @@ mod tests {
     mod wizard_verdict_tests {
         use super::*;
 
-        #[test]
-        fn ends_on_live() {
-            assert_eq!(
-                wizard_verdict(Some(&stream("live", None)), 0),
-                Verdict::Live
-            );
+        const HOUR_MS: u64 = 3_600_000;
+
+        fn status(state: &str) -> Status {
+            Status {
+                stream: stream(state, None),
+                ..Status::default()
+            }
+        }
+
+        fn repairing(error: Option<&str>) -> Status {
+            Status {
+                repair: Some(Repair {
+                    received_mb: 3,
+                    total_mb: 95,
+                    error: error.map(str::to_string),
+                }),
+                ..status("off-air")
+            }
         }
 
         #[test]
-        fn waits_through_starting_until_the_timeout() {
-            let s = stream("starting", None);
-            assert_eq!(
-                wizard_verdict(Some(&s), WIZARD_OFF_AIR_GRACE_MS + 1),
-                Verdict::Wait
-            );
-            assert_eq!(wizard_verdict(Some(&s), WIZARD_TIMEOUT_MS), Verdict::Reason);
+        fn a_live_stream_is_live() {
+            assert_eq!(wizard_verdict(Some(&status("live")), 0), Verdict::Live);
         }
 
         #[test]
-        fn gives_off_air_a_grace_period_before_showing_the_reason() {
-            let s = stream("off-air", None);
-            assert_eq!(wizard_verdict(Some(&s), 1000), Verdict::Wait);
-            assert_eq!(
-                wizard_verdict(Some(&s), WIZARD_OFF_AIR_GRACE_MS),
-                Verdict::Reason
-            );
+        fn waits_as_long_as_the_stream_is_on_its_way() {
+            for on_its_way in [status("starting"), status("recovering"), repairing(None)] {
+                assert_eq!(
+                    wizard_verdict(Some(&on_its_way), HOUR_MS),
+                    Verdict::Wait,
+                    "{on_its_way:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn gives_a_stream_that_is_not_on_its_way_a_grace_before_the_reason() {
+            for down in [
+                Some(status("off-air")),
+                Some(status("stopped")),
+                Some(repairing(Some("StreamLoop is missing a file it needs."))),
+                None,
+            ] {
+                assert_eq!(
+                    wizard_verdict(down.as_ref(), WIZARD_OFF_AIR_GRACE_MS - 1),
+                    Verdict::Wait,
+                    "{down:?}"
+                );
+                assert_eq!(
+                    wizard_verdict(down.as_ref(), WIZARD_OFF_AIR_GRACE_MS),
+                    Verdict::Reason,
+                    "{down:?}"
+                );
+            }
         }
     }
 
