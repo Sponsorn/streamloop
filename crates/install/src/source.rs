@@ -451,10 +451,9 @@ mod tests {
         assert!(matches!(result, Err(SourceError::Stopped(_))), "{result:?}");
     }
 
-    /// `http://127.0.0.1:PORT/path` where nothing listens.
+    /// A URL on port 1, where nothing listens. A free port picked by Windows could go to another test's server.
     fn closed_url(path: &str) -> String {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        format!("http://127.0.0.1:{port}{path}")
+        format!("http://127.0.0.1:1{path}")
     }
 
     #[test]
