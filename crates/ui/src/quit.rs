@@ -195,7 +195,7 @@ mod tests {
         app::{POLL_EVERY, Screen},
         begin, on_tray_event,
         test_support::{
-            self, StateDir, UPDATE_RUNNING, answer_polls, app_view, close, count, open_shell,
+            self, StateDir, UPDATE_RUNNING, answer_confirm, answer_polls, app_view, asked, close, count, open_shell,
             record_tray, saving_to, shows,
         },
         tray::TrayEvent,
@@ -209,11 +209,6 @@ mod tests {
     /// The tray menu's Quit StreamLoop.
     fn quit_from_the_tray(cx: &mut TestAppContext, shell: &Shell) {
         cx.update(|cx| on_tray_event(TrayEvent::Quit, cx, shell));
-        cx.run_until_parked();
-    }
-
-    fn answer(cx: &mut TestAppContext, button: &str) {
-        cx.simulate_prompt_answer(button);
         cx.run_until_parked();
     }
 
@@ -233,12 +228,12 @@ mod tests {
 
         // Act
         quit_from_the_tray(cx, &shell);
-        let asked = cx.pending_prompt();
-        answer(cx, "Cancel");
+        let question = asked(cx);
+        answer_confirm(cx, "Cancel");
         cx.executor().advance_clock(Duration::from_secs(10));
 
         // Assert
-        assert_eq!(asked, asks(QUIT_TITLE, QUIT_DETAIL));
+        assert_eq!(question, asks(QUIT_TITLE, QUIT_DETAIL));
         assert!(fake.posts().is_empty(), "Cancel sends nothing");
         assert!(!tray.borrow().dropped);
         assert_eq!(cx.windows(), vec![window]);
@@ -258,13 +253,13 @@ mod tests {
 
         // Act
         quit_from_the_tray(cx, &shell);
-        let asked = cx.pending_prompt();
-        answer(cx, "Cancel");
+        let question = asked(cx);
+        answer_confirm(cx, "Cancel");
 
         // Assert
         assert_eq!(windows_before, 0);
         assert_eq!(cx.windows().len(), 1, "the window opened for the dialog");
-        assert_eq!(asked, asks(QUIT_TITLE, QUIT_DETAIL));
+        assert_eq!(question, asks(QUIT_TITLE, QUIT_DETAIL));
         assert!(fake.posts().is_empty());
     }
 
@@ -280,12 +275,12 @@ mod tests {
 
         // Act
         quit_from_the_tray(cx, &shell);
-        answer(cx, "Quit");
+        answer_confirm(cx, "Quit");
         let shown = shows(cx, window, UPDATE_RUNNING);
         cx.executor().advance_clock(PORT_WAIT_LIMIT + Duration::from_secs(10));
         quit_from_the_tray(cx, &shell);
-        let asked_again = cx.pending_prompt();
-        answer(cx, "Cancel");
+        let asked_again = asked(cx);
+        answer_confirm(cx, "Cancel");
 
         // Assert
         assert!(shown, "the 409's text shows as a refused action's does");
@@ -308,11 +303,11 @@ mod tests {
 
         // Act
         quit_from_the_tray(cx, &shell);
-        let asked = cx.pending_prompt();
-        answer(cx, "Close");
+        let question = asked(cx);
+        answer_confirm(cx, "Close");
 
         // Assert
-        assert_eq!(asked, asks(QUIT_UNREACHABLE, ""), "its one text, with no title above it");
+        assert_eq!(question, asks(QUIT_UNREACHABLE, ""), "its one text, with no title above it");
         assert!(fake.posts().is_empty(), "no POST /api/quit");
         assert!(tray.borrow().dropped, "the app quits");
     }
@@ -329,12 +324,12 @@ mod tests {
 
         // Act
         quit_from_the_tray(cx, &shell);
-        answer(cx, "Quit");
-        let asked = cx.pending_prompt();
-        answer(cx, "Close");
+        answer_confirm(cx, "Quit");
+        let question = asked(cx);
+        answer_confirm(cx, "Close");
 
         // Assert
-        assert_eq!(asked, asks(QUIT_UNREACHABLE, ""), "its one text, with no title above it");
+        assert_eq!(question, asks(QUIT_UNREACHABLE, ""), "its one text, with no title above it");
         assert_eq!(count(&fake, "POST", "/api/quit"), 1);
         assert!(tray.borrow().dropped, "the app quits");
     }
@@ -352,7 +347,7 @@ mod tests {
         quit_from_the_tray(cx, &shell);
 
         // Act
-        answer(cx, "Quit");
+        answer_confirm(cx, "Quit");
         cx.executor().advance_clock(Duration::from_secs(3));
         let while_answering = tray.borrow().dropped;
         fake.reply("GET", "/api/status", Err(ApiError::Unreachable));
@@ -380,7 +375,7 @@ mod tests {
         quit_from_the_tray(cx, &shell);
 
         // Act
-        answer(cx, "Quit");
+        answer_confirm(cx, "Quit");
         let at_0 = (
             shows(cx, window, QUITTING_TITLE),
             shows(cx, window, QUITTING_DETAIL),
@@ -405,7 +400,7 @@ mod tests {
         let tray = record_tray(&shell);
         let (_, window) = open_shell(cx, &shell, None);
         quit_from_the_tray(cx, &shell);
-        answer(cx, "Quit");
+        answer_confirm(cx, "Quit");
         cx.executor().advance_clock(Duration::from_secs(4));
         close(cx, window);
         cx.executor().advance_clock(Duration::from_secs(2));
@@ -433,10 +428,10 @@ mod tests {
 
         // Act
         quit_from_the_tray(cx, &shell);
-        answer(cx, "Cancel");
+        answer_confirm(cx, "Cancel");
         let after_cancel = shows(cx, window, QUITTING_TITLE);
         quit_from_the_tray(cx, &shell);
-        answer(cx, "Quit");
+        answer_confirm(cx, "Quit");
         let after_409 = shows(cx, window, QUITTING_TITLE);
 
         // Assert
@@ -457,7 +452,7 @@ mod tests {
         quit_from_the_tray(cx, &shell);
 
         // Act
-        answer(cx, "Quit");
+        answer_confirm(cx, "Quit");
         cx.executor()
             .advance_clock(PORT_WAIT_LIMIT - Duration::from_secs(1));
         let before_the_limit = tray.borrow().dropped;

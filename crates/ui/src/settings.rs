@@ -876,7 +876,7 @@ mod tests {
         dashboard::Tab,
         quit::{QUIT_DETAIL, QUIT_TITLE},
         test_support::{
-            UPDATE_RUNNING, answer_polls, config_json, count, open_app, painted, reveal_in_page,
+            UPDATE_RUNNING, answer_confirm, answer_polls, asked, config_json, count, open_app, painted, reveal_in_page,
             saved_json, shows, sign_in_json,
         },
         widgets::{SAVE_RESET, UNSAVED},
@@ -2046,14 +2046,14 @@ mod tests {
         // Act
         click(cx, window, "quit-btn");
         cx.run_until_parked();
-        let asked = cx.pending_prompt();
-        cx.simulate_prompt_answer("Quit");
+        let question = asked(cx);
+        answer_confirm(cx, "Quit");
         cx.run_until_parked();
 
         // Assert
         assert_eq!(label, (Some("Quit StreamLoop".into()), false));
         assert_eq!(
-            asked,
+            question,
             Some((QUIT_TITLE.to_string(), QUIT_DETAIL.to_string()))
         );
         assert_eq!(count(&fake, "POST", "/api/quit"), 1);

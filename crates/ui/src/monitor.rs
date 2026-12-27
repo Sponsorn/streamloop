@@ -214,7 +214,7 @@ impl MonitorView {
             .on_click(cx.listener(|this, _, window, cx| this.ask_to_stop(window, cx)))
     }
 
-    /// admin.js asks with `confirm()` before it stops; here a native dialog does.
+    /// admin.js asks with `confirm()` before it stops; here a dialog in the window does.
     fn ask_to_stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ask = self
             .app
@@ -525,8 +525,8 @@ mod tests {
         dashboard::Tab,
         logic::format_elapsed,
         test_support::{
-            UPDATE_RUNNING, banner_text, count, events_json, full_offer_json, open_app, painted,
-            progress_json, shows, status_json, update_json,
+            UPDATE_RUNNING, answer_confirm, asked, banner_text, count, events_json,
+            full_offer_json, open_app, painted, progress_json, shows, status_json, update_json,
         },
     };
 
@@ -658,15 +658,15 @@ mod tests {
 
         click(cx, window, "btn-stream-stop");
         assert_eq!(
-            cx.pending_prompt(),
+            asked(cx),
             Some((STOP_TITLE.to_string(), STOP_DETAIL.to_string()))
         );
-        cx.simulate_prompt_answer("Cancel");
+        answer_confirm(cx, "Cancel");
         cx.run_until_parked();
         assert!(fake.posts().is_empty());
 
         click(cx, window, "btn-stream-stop");
-        cx.simulate_prompt_answer("Stop stream");
+        answer_confirm(cx, "Stop stream");
         cx.run_until_parked();
         assert_eq!(post_paths(&fake), ["/api/stream/stop"]);
     }

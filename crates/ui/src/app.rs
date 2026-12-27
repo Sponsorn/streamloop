@@ -4,13 +4,18 @@
 use std::{path::PathBuf, time::Duration};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext, AsyncApp, Context, Entity, FocusHandle, FontWeight,
-    IntoElement, PromptButton, PromptLevel, Render, SharedString, Subscription, Task, WeakEntity,
+    AnyWindowHandle, App, AppContext, AsyncApp, ClickEvent, Context, Entity, FocusHandle,
+    FontWeight, IntoElement, Render, SharedString, Subscription, Task, WeakEntity,
     Window, div, prelude::*, px, relative, rgb,
 };
 use gpui_kit::{
     base::TestSupportExt,
-    component::{button::Button, label::Label},
+    component::{
+        WindowExt,
+        button::{Button, ButtonVariants},
+        dialog::DialogEntrance,
+        label::Label,
+    },
 };
 
 use crate::{
@@ -523,8 +528,9 @@ async fn poll(
     open
 }
 
-/// A native dialog with `title`, `detail` under it when there is one, and the buttons `ok` and Cancel; true only
-/// for `ok`. Escape answers Cancel.
+/// A dialog drawn in the window, with `title`, `detail` under it when there is one, and the buttons `ok` and Cancel;
+/// true only for `ok`. The keyboard starts on Cancel, Tab stays inside the dialog and Escape answers Cancel, as
+/// closing the window or asking something else does.
 pub(crate) fn confirm(
     title: &str,
     detail: Option<&str>,
@@ -532,17 +538,77 @@ pub(crate) fn confirm(
     window: &mut Window,
     cx: &mut App,
 ) -> Task<bool> {
-    let answer = window.prompt(
-        PromptLevel::Warning,
-        title,
-        detail,
-        &[
-            PromptButton::ok(ok.to_string()),
-            PromptButton::cancel("Cancel"),
-        ],
-        cx,
-    );
-    cx.background_spawn(async move { matches!(answer.await, Ok(0)) })
+    window.close_all_dialogs(cx);
+    let (answer, answered) = async_channel::bounded(1);
+    let [title, ok] = [title, ok].map(|text| SharedString::from(text.to_string()));
+    let detail = detail.map(|text| SharedString::from(text.to_string()));
+    let (ok_focus, cancel_focus) = (cx.focus_handle(), cx.focus_handle());
+    let first_focus = cancel_focus.clone();
+    window.open_dialog(cx, move |dialog, _, _| {
+        let choose = |yes: bool| {
+            let answer = answer.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                answer.try_send(yes).ok();
+                window.close_dialog(cx);
+            }
+        };
+        let (escaped, entered, ok_focused) = (answer.clone(), answer.clone(), ok_focus.clone());
+        dialog
+            .w(px(440.))
+            .centered()
+            .close_button(false)
+            .overlay_closable(false)
+            .entrance(DialogEntrance::None)
+            .on_cancel(move |_, _, _| {
+                escaped.try_send(false).ok();
+                true
+            })
+            // The toolkit sends every Enter here, whichever button has the focus.
+            .on_ok(move |_, window, _| {
+                entered.try_send(ok_focused.is_focused(window)).ok();
+                true
+            })
+            .child(
+                div()
+                    .id("confirm-title")
+                    .test_support()
+                    .child(
+                        Label::new(title.clone())
+                            .text_size(px(18.))
+                            .line_height(relative(PAGE_LINE_HEIGHT))
+                            .font_weight(FontWeight::SEMIBOLD),
+                    ),
+            )
+            .children(detail.clone().map(|detail| {
+                div()
+                    .id("confirm-detail")
+                    .test_support()
+                    .child(Label::new(detail).text_color(rgb(MUTED)))
+            }))
+            .child(
+                div()
+                    .id("confirm-buttons")
+                    .test_support()
+                    .flex()
+                    .justify_end()
+                    .gap(px(12.))
+                    .mt(px(12.))
+                    // The dialog clips its content, and the focus ring is drawn outside the button.
+                    .pb(px(4.))
+                    .child(
+                        btn(Button::new("confirm-ok").primary().label(ok.clone()))
+                            .track_focus(&ok_focus)
+                            .on_click(choose(true)),
+                    )
+                    .child(
+                        btn(Button::new("confirm-cancel").label("Cancel"))
+                            .track_focus(&cancel_focus)
+                            .on_click(choose(false)),
+                    ),
+            )
+    });
+    first_focus.focus(window, cx);
+    cx.background_spawn(async move { answered.recv().await.unwrap_or(false) })
 }
 
 fn connecting(state: &Connecting, root: Option<PathBuf>) -> impl IntoElement {
@@ -634,7 +700,7 @@ mod tests {
         api::{ApiError, fake::FakeApi},
         dashboard::Tab,
         test_support::{
-            self, answer_polls, count, events_json, full_offer_json, open_app, open_app_started,
+            self, answer_confirm, answer_polls, asked, count, events_json, full_offer_json, open_app, open_app_started,
             open_shell, progress_json, record_tray, shows, status_json,
         },
         tray::TrayColour,
@@ -1106,11 +1172,10 @@ On air for 47h 30m")
         assert_eq!(count(&fake, "GET", "/api/status"), polled + 1);
     }
 
-    #[gpui::test]
-    async fn confirm_is_true_only_for_the_first_button(cx: &mut TestAppContext) {
-        let (app, window) = open_app(cx, FakeApi::new());
-        let ask = |cx: &mut TestAppContext| {
-            cx.update_window(window, |_, window, cx| {
+    /// Asks whether to stop the stream in the app's window.
+    fn ask(cx: &mut TestAppContext, app: &Entity<AppView>, window: AnyWindowHandle) -> Task<bool> {
+        let answer = cx
+            .update_window(window, |_, window, cx| {
                 app.update(cx, |app, cx| {
                     app.confirm(
                         "Stop the stream?",
@@ -1121,23 +1186,133 @@ On air for 47h 30m")
                     )
                 })
             })
-            .unwrap()
-        };
+            .unwrap();
+        cx.run_until_parked();
+        answer
+    }
 
-        let stop = ask(cx);
+    /// The answer, or `None` while the dialog still waits for one.
+    fn given(cx: &mut TestAppContext, answer: Task<bool>) -> Option<bool> {
+        cx.run_until_parked();
+        answer.is_ready().then(|| cx.foreground_executor().block_test(answer))
+    }
+
+    fn press(cx: &mut TestAppContext, window: AnyWindowHandle, keys: &[&str]) {
+        for key in keys {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.press(key, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn a_confirm_leaves_room_for_the_focus_ring_under_its_buttons(cx: &mut TestAppContext) {
+        // Arrange
+        let (app, window) = open_app(cx, FakeApi::new());
+
+        // Act
+        let _stop = ask(cx, &app, window);
+        cx.run_until_parked();
+
+        // Assert
+        let [row, cancel] = cx
+            .update_window(window, |_, window, _| {
+                ["confirm-buttons", "confirm-cancel"].map(|id| window.find(id).bounds())
+            })
+            .unwrap();
+        assert!(row.bottom() - cancel.bottom() >= px(3.), "{row:?} {cancel:?}");
+    }
+
+    #[gpui::test]
+    fn confirm_is_true_only_for_the_first_button(cx: &mut TestAppContext) {
+        let (app, window) = open_app(cx, FakeApi::new());
+
+        let stop = ask(cx, &app, window);
         assert_eq!(
-            cx.pending_prompt(),
+            asked(cx),
             Some((
                 "Stop the stream?".into(),
                 "The channel goes offline until you start it again.".into()
             ))
         );
-        cx.simulate_prompt_answer("Stop stream");
-        assert!(stop.await);
+        assert!(!cx.has_pending_prompt(), "no Windows message box, which plays a sound");
+        answer_confirm(cx, "Stop stream");
+        assert_eq!(given(cx, stop), Some(true));
+        assert_eq!(asked(cx), None);
 
-        let cancel = ask(cx);
-        cx.simulate_prompt_answer("Cancel");
-        assert!(!cancel.await);
+        let cancel = ask(cx, &app, window);
+        answer_confirm(cx, "Cancel");
+        assert_eq!(given(cx, cancel), Some(false));
+        assert_eq!(asked(cx), None);
+    }
+
+    #[gpui::test]
+    fn the_keyboard_answers_a_confirm_dialog(cx: &mut TestAppContext) {
+        for (keys, yes) in [
+            // Cancel has the focus at first, so a stray key press stops nothing.
+            (&["enter"][..], false),
+            (&["space"], false),
+            (&["escape"], false),
+            (&["tab", "enter"], true),
+            (&["tab", "space"], true),
+            (&["shift-tab", "enter"], true),
+            (&["tab", "tab", "enter"], false),
+            (&["tab", "escape"], false),
+        ] {
+            // Arrange
+            let (app, window) = open_app(cx, FakeApi::new());
+            let answer = ask(cx, &app, window);
+
+            // Act
+            press(cx, window, keys);
+
+            // Assert
+            assert_eq!(asked(cx), None, "{keys:?} closes the dialog");
+            assert_eq!(given(cx, answer), Some(yes), "{keys:?}");
+            cx.update_window(window, |_, window, _| window.remove_window()).unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn the_confirm_dialogs_focused_button_is_marked(cx: &mut TestAppContext) {
+        // Arrange
+        let (app, window) = open_app(cx, FakeApi::new());
+        let _answer = ask(cx, &app, window);
+        let focused = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                ["confirm-cancel", "confirm-ok"].map(|id| window.find(id).focused() == Some(true))
+            })
+            .unwrap()
+        };
+
+        // Act
+        let first = focused(cx);
+        press(cx, window, &["tab"]);
+        let after_tab = focused(cx);
+
+        // Assert
+        assert_eq!((first, after_tab), ([true, false], [false, true]));
+    }
+
+    #[gpui::test]
+    fn a_question_nobody_answers_counts_as_no(cx: &mut TestAppContext) {
+        // Arrange
+        let (app, window) = open_app(cx, FakeApi::new());
+        let replaced = ask(cx, &app, window);
+
+        // Act
+        let closed_with_the_window = ask(cx, &app, window);
+        let after_the_second = given(cx, replaced);
+        cx.update_window(window, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+
+        // Assert
+        assert_eq!(after_the_second, Some(false), "a new question takes the place of the one before it");
+        assert_eq!(given(cx, closed_with_the_window), Some(false));
     }
 
     #[gpui::test]

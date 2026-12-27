@@ -241,6 +241,39 @@ pub fn shows(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) -> bo
     painted(cx, window).iter().any(|t| t == text)
 }
 
+/// The confirm dialog's title and its detail, empty without one; `None` while no dialog shows.
+pub fn asked(cx: &mut TestAppContext) -> Option<(String, String)> {
+    let window = cx.windows()[0];
+    let text_in = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            texts(window)
+                .into_iter()
+                .filter(|t| t.visible() && t.path().contains(&ElementId::from(id)))
+                .map(|t| t.text().to_string())
+                .next()
+        })
+        .expect("the window is open")
+    };
+    let title = text_in(cx, "confirm-title")?;
+    Some((title, text_in(cx, "confirm-detail").unwrap_or_default()))
+}
+
+/// Clicks the confirm dialog's button that reads `label`.
+pub fn answer_confirm(cx: &mut TestAppContext, label: &str) {
+    let window = cx.windows()[0];
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let id = ["confirm-ok", "confirm-cancel"]
+            .into_iter()
+            .find(|id| window.try_find(*id).is_some_and(|b| b.label() == Some(label)))
+            .unwrap_or_else(|| panic!("no dialog with a {label} button"));
+        window.click(id, cx);
+    })
+    .expect("the window is open");
+    cx.run_until_parked();
+}
+
 /// The banners' own texts from the top: the Twitch sign-in's, then the update banner's and its Node notice,
 /// without the buttons' labels; empty while no banner shows.
 pub fn banner_texts(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String> {
