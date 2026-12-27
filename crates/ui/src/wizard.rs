@@ -16,6 +16,7 @@ use gpui_kit::component::{
     switch::Switch,
 };
 use serde_json::{Value, json};
+use streamloop_common::stream_key;
 
 use crate::{
     api::types::{Config, PlaylistRef, SetupReport, Stream},
@@ -351,9 +352,17 @@ impl WizardView {
                 return false;
             }
         }
-        if self.step == 3 && text_of(&self.stream_key, cx).trim().is_empty() {
-            self.app.toast(NO_KEY, ToastKind::Error, cx);
-            return false;
+        if self.step == 3 {
+            let key = text_of(&self.stream_key, cx);
+            let problem = if key.trim().is_empty() {
+                Some(NO_KEY)
+            } else {
+                stream_key::problem(&key, &text_of(&self.ingest, cx))
+            };
+            if let Some(problem) = problem {
+                self.app.toast(problem, ToastKind::Error, cx);
+                return false;
+            }
         }
         true
     }
@@ -518,12 +527,12 @@ impl WizardView {
         if !collected.ingest_url.is_empty() {
             body["supervisor"] = json!({ "ingestUrl": collected.ingest_url });
         }
-        let autostart = collected.autostart;
+        let (autostart, ingest) = (collected.autostart, collected.ingest_url.clone());
         let (app, client) = (self.app.clone(), self.app.client.clone());
         self._finish = Some(cx.spawn_in(window, async move |this, cx| {
             let api = client.clone();
             let key_saved = cx
-                .background_spawn(async move { api.set_stream_key(&key) })
+                .background_spawn(async move { api.set_stream_key(&key, &ingest) })
                 .await;
             let key_ok = key_saved.is_ok();
             let shown = this.update_in(cx, |this, _, cx| {
@@ -1283,6 +1292,7 @@ mod tests {
     use gpui::{AnyWindowHandle, ElementId, TestAppContext, point, px};
     use gpui_kit::test::TestWindowExt;
     use serde_json::{Value, json};
+    use streamloop_common::stream_key::NOT_A_TWITCH_KEY;
 
     use super::*;
     use crate::{
@@ -1294,7 +1304,7 @@ mod tests {
         },
     };
 
-    const KEY: &str = "live_x";
+    const KEY: &str = "live_123_x";
     const NO_PLAYLIST: &str = "Add at least one playlist ID.";
     const VIDEO_URL: &str = "That looks like a single video URL. Paste a playlist URL or a playlist ID (starts with PL).";
     const NO_KEY: &str = "Enter your stream key. Twitch needs it to accept the stream.";
@@ -1489,7 +1499,7 @@ mod tests {
             .collect()
     }
 
-    /// From Welcome to Extras, with `PLfirst` and the key `live_x`.
+    /// From Welcome to Extras, with `PLfirst` and the key `live_123_x`.
     fn walk_to_extras(cx: &mut TestAppContext, window: AnyWindowHandle, view: &Entity<WizardView>) {
         next(cx, window);
         let first = row_id(cx, view, "wiz-pl-id", 0);
@@ -1769,6 +1779,52 @@ mod tests {
         );
         // A masked input draws dots, never the key.
         assert!(!painted(cx, window).iter().any(|t| t.contains(KEY)));
+    }
+
+    #[gpui::test]
+    fn the_stream_step_refuses_what_is_no_twitch_key_and_says_what_one_looks_like(cx: &mut TestAppContext) {
+        // Arrange
+        let (_, window, _, view) = open_wizard(cx, first_run_config());
+        next(cx, window);
+        let first = row_id(cx, &view, "wiz-pl-id", 0);
+        type_into(cx, window, first, "PLfirst");
+        next(cx, window);
+
+        // Act
+        type_into(cx, window, "wiz-stream-key", "mychannel");
+        next(cx, window);
+
+        // Assert
+        assert_eq!(step(cx, &view), 3);
+        assert!(shows(cx, window, NOT_A_TWITCH_KEY));
+        assert_eq!(fields(cx, &view)[0], "mychannel", "what was typed stays");
+    }
+
+    #[gpui::test]
+    fn the_stream_step_takes_any_key_for_an_ingest_that_is_not_twitchs(cx: &mut TestAppContext) {
+        // Arrange
+        let (fake, window, _, view) = open_wizard(cx, first_run_config());
+        next(cx, window);
+        let first = row_id(cx, &view, "wiz-pl-id", 0);
+        type_into(cx, window, first, "PLfirst");
+        next(cx, window);
+
+        // Act
+        type_into(cx, window, "wiz-stream-key", "any-key");
+        type_into(cx, window, "wiz-ingest", "rtmp://ingest.example/app");
+        next(cx, window);
+        let after = step(cx, &view);
+        next(cx, window);
+        next(cx, window);
+        next(cx, window);
+
+        // Assert
+        assert_eq!(after, 4);
+        assert_eq!(
+            bodies(&fake, "/api/stream-key"),
+            [json!({ "key": "any-key", "ingestUrl": "rtmp://ingest.example/app" })],
+            "the ingest goes along, since the settings are saved after the key"
+        );
     }
 
     #[gpui::test]
@@ -2313,7 +2369,7 @@ mod tests {
         next(cx, window);
         assert_eq!(
             bodies(&fake, "/api/stream-key"),
-            [json!({ "key": KEY }), json!({ "key": KEY })]
+            std::array::from_fn::<_, 2, _>(|_| json!({ "key": KEY, "ingestUrl": "rtmp://live.twitch.tv/app" }))
         );
         assert_eq!(fields(cx, &view)[0], "");
         cx.executor().advance_clock(Duration::from_secs(2));

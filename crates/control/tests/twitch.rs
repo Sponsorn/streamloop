@@ -14,7 +14,7 @@ use streamloop_control::http::{FakeHttp, HttpError, HttpResponse};
 use streamloop_control::readback::ReadbackState;
 use streamloop_control::supervisor_client::fake::{Call, FakeSupervisor};
 use streamloop_control::supervisor_client::ControlResult;
-use streamloop_control::twitch::{stream_key_user_id, RestartClock, TwitchChecker, TwitchOptions};
+use streamloop_control::twitch::{RestartClock, TwitchChecker, TwitchOptions};
 use streamloop_control::twitch_auth::{AuthDeps, TwitchAuth, CLIENT_ID};
 use streamloop_control::twitch_auth_store::{self as store, AuthFile, StoredSignIn};
 
@@ -1050,18 +1050,6 @@ async fn the_read_back_reads_the_sign_in_s_channel() {
     let masters: Vec<String> = helix.http.requests().into_iter().map(|q| q.url).filter(|u| u.starts_with("https://usher.ttvnw.net/")).collect();
     assert_eq!(masters.len(), 1, "{masters:?}");
     assert!(masters[0].contains("/hls/mychannel.m3u8?"), "{}", masters[0]);
-}
-
-#[test]
-fn reads_the_user_id_from_a_twitch_stream_key() {
-    // Arrange
-    let keys = ["live_123456_abc", "live__abc", "live_12a_x", "live_123", "live_123_", "abc", ""];
-
-    // Act
-    let ids: Vec<Option<String>> = keys.iter().map(|k| stream_key_user_id(k)).collect();
-
-    // Assert
-    assert_eq!(ids, vec![Some("123456".to_string()), None, None, None, None, None, None]);
 }
 
 const KEY_ELSEWHERE: &str = "StreamLoop is signed in to Twitch as mychannel, but its stream key belongs to another channel, so the live check can't restart the stream. Open Settings, press Disconnect and connect the channel you stream to.";

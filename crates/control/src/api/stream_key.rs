@@ -8,6 +8,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Extension;
 use serde_json::{json, Value};
+use streamloop_common::stream_key;
 
 use super::config::{js_trim, save_and_reload};
 use super::update::refuse_during_update;
@@ -21,6 +22,14 @@ pub(super) async fn set(State(state): State<Arc<AppState>>, Extension(JsonBody(b
         Some(Value::String(k)) if !js_trim(k).is_empty() => k.as_str(),
         _ => return error_reply(StatusCode::BAD_REQUEST, "No stream key given"),
     };
+    // The first-run setup sends the key before it saves the ingest, so the ingest it is for may come along.
+    let ingest = match body.get("ingestUrl") {
+        Some(Value::String(url)) if !js_trim(url).is_empty() => url.clone(),
+        _ => state.config().supervisor.ingest_url,
+    };
+    if let Some(problem) = stream_key::problem(js_trim(key), &ingest) {
+        return error_reply(StatusCode::BAD_REQUEST, problem);
+    }
     // Any error text could quote the key; this keeps it out of the reply and the log.
     let redact = |s: String| s.replace(js_trim(key), "[redacted]");
     let saved = match (state.protect)(key) {

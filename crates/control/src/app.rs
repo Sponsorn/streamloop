@@ -40,7 +40,7 @@ use crate::runner::{ProcessRunner, Runner};
 use crate::setup_check::{self, LaunchGuard, LaunchGuardOptions};
 use crate::supervisor_client::{SupervisorApi, SupervisorClient};
 use crate::timeline::{EventLog, EventStore};
-use crate::twitch::{stream_key_user_id, AddEvent, RestartClock, TwitchChecker, TwitchOptions};
+use crate::twitch::{AddEvent, RestartClock, TwitchChecker, TwitchOptions};
 use crate::twitch_auth::{AuthDeps, TwitchAuth};
 use crate::updater::{self, BreakPolicy, UpdateInfo, Updater, UpdaterOptions, GITHUB_RELEASES_URL};
 use crate::ytdlp_update::{update_ytdlp, PausedUpdates};
@@ -354,7 +354,7 @@ fn stream_key_user_id_in(c: &Config) -> Option<String> {
         return None;
     }
     let key = streamloop_common::secret::unprotect(sealed).ok()?;
-    stream_key_user_id(&key)
+    streamloop_common::stream_key::user_id(&key)
 }
 
 /// The routes' updater. During a confirmation an update counts as running (Update Now and the other changing

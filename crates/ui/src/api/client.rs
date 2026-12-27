@@ -81,8 +81,13 @@ impl Client {
         self.send_for("/api/config", Some(patch))
     }
 
-    pub fn set_stream_key(&self, key: &str) -> Result<(), ApiError> {
-        self.send("/api/stream-key", Some(json!({ "key": key })))
+    /// `ingest_url` is the ingest the key is meant for, which may not be saved yet; blank means the saved one.
+    pub fn set_stream_key(&self, key: &str, ingest_url: &str) -> Result<(), ApiError> {
+        let mut body = json!({ "key": key });
+        if !ingest_url.trim().is_empty() {
+            body["ingestUrl"] = json!(ingest_url.trim());
+        }
+        self.send("/api/stream-key", Some(body))
     }
 
     pub fn autostart(&self) -> Result<AutostartStatus, ApiError> {

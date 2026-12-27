@@ -13,6 +13,7 @@ use gpui_kit::component::{
     switch::Switch,
 };
 use serde_json::{Value, json};
+use streamloop_common::stream_key;
 
 use crate::{
     api::types::Config,
@@ -281,12 +282,20 @@ impl SettingsView {
                 .toast("Paste the stream key first.", ToastKind::Error, cx);
             return;
         }
+        let ingest = text_of(&self.ingest, cx);
+        // A blank field keeps the saved ingest, which only the server knows.
+        if !ingest.trim().is_empty()
+            && let Some(problem) = stream_key::problem(&key, &ingest)
+        {
+            self.app.toast(problem, ToastKind::Error, cx);
+            return;
+        }
         self.key_saving = true;
         cx.notify();
         let client = self.app.client.clone();
         cx.spawn_in(window, async move |this, cx| {
             let answer = cx
-                .background_spawn(async move { client.set_stream_key(&key) })
+                .background_spawn(async move { client.set_stream_key(&key, &ingest) })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.key_saving = false;
@@ -858,6 +867,7 @@ mod tests {
     use gpui::{AnyWindowHandle, ElementId, TestAppContext, px};
     use gpui_kit::test::TestWindowExt;
     use serde_json::{Value, json};
+    use streamloop_common::stream_key::NOT_A_TWITCH_KEY;
 
     use super::*;
     use crate::{
@@ -1362,9 +1372,13 @@ mod tests {
         type_into(cx, window, "set-stream-key", "   ");
         click(cx, window, "set-stream-key-btn");
         cx.run_until_parked();
+        type_into(cx, window, "set-stream-key", "mychannel");
+        click(cx, window, "set-stream-key-btn");
+        cx.run_until_parked();
+        assert!(shows(cx, window, NOT_A_TWITCH_KEY));
         assert_eq!(count(&fake, "POST", "/api/stream-key"), 0);
 
-        type_into(cx, window, "set-stream-key", "live_abc");
+        type_into(cx, window, "set-stream-key", "live_123_abc");
         click(cx, window, "set-stream-key-btn");
         assert_eq!(
             button(cx, window, "set-stream-key-btn"),
@@ -1374,7 +1388,7 @@ mod tests {
 
         assert_eq!(
             bodies(&fake, "/api/stream-key"),
-            [json!({ "key": "live_abc" })]
+            [json!({ "key": "live_123_abc", "ingestUrl": "rtmp://live.twitch.tv/app" })]
         );
         assert_eq!(view.read_with(cx, |view, cx| view.stream_key_text(cx)), "");
         assert!(shows(cx, window, "A stream key is set."));
@@ -1390,7 +1404,7 @@ mod tests {
 
         let why = "The supervisor program was not found, so the key cannot be encrypted.";
         fake.reply("POST", "/api/stream-key", Err(ApiError::Server(why.into())));
-        type_into(cx, window, "set-stream-key", "live_def");
+        type_into(cx, window, "set-stream-key", "live_123_def");
         click(cx, window, "set-stream-key-btn");
         cx.run_until_parked();
 
@@ -1401,7 +1415,7 @@ mod tests {
         ));
         assert_eq!(
             view.read_with(cx, |view, cx| view.stream_key_text(cx)),
-            "live_def"
+            "live_123_def"
         );
         assert_eq!(
             button(cx, window, "set-stream-key-btn"),

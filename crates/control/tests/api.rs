@@ -356,6 +356,35 @@ async fn stream_key_rejects_an_empty_or_missing_key() {
 }
 
 #[tokio::test]
+async fn stream_key_refuses_what_is_no_twitch_key_and_saves_nothing() {
+    // Arrange
+    let rig = Rig::new();
+    let logs = captured_logs();
+    let before = rig.config_text();
+    // Act
+    let r = post(&rig.app(), "/stream-key", json!({ "key": "hunter2" })).await;
+    // Assert
+    assert_eq!((r.status, r.error()), (StatusCode::BAD_REQUEST, streamloop_common::stream_key::NOT_A_TWITCH_KEY.to_string()));
+    assert!(rig.protected.lock().unwrap().is_empty());
+    assert_eq!(rig.config_text(), before);
+    assert!(!logs.text().contains("hunter2"));
+}
+
+#[tokio::test]
+async fn stream_key_takes_any_key_for_an_ingest_that_is_not_twitchs() {
+    // Arrange: the first-run setup sends the key before it saves the ingest, so the ingest comes along
+    let unsaved = Rig::new();
+    let saved = Rig::new();
+    post(&saved.app(), "/config", json!({ "supervisor": { "ingestUrl": "rtmp://ingest.test/app" } })).await;
+    // Act
+    let sent_along = post(&unsaved.app(), "/stream-key", json!({ "key": "any-key", "ingestUrl": "rtmp://ingest.test/app" })).await;
+    let from_config = post(&saved.app(), "/stream-key", json!({ "key": "any-key", "ingestUrl": " " })).await;
+    // Assert
+    assert_eq!((sent_along.status, from_config.status), (StatusCode::OK, StatusCode::OK));
+    assert_ne!(unsaved.saved()["supervisor"]["ingestUrl"], "rtmp://ingest.test/app", "the key route saves only the key");
+}
+
+#[tokio::test]
 async fn stream_key_is_protected_in_process() {
     // Arrange
     let rig = Rig::new();

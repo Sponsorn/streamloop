@@ -81,14 +81,6 @@ pub struct TwitchOptions {
     pub landing: LandingGate,
 }
 
-/// The broadcaster's user id in a Twitch stream key, which reads `live_<user id>_<rest>`. `None` for any other form,
-/// such as another service's key.
-pub fn stream_key_user_id(key: &str) -> Option<String> {
-    let (digits, rest) = key.strip_prefix("live_")?.split_once('_')?;
-    let id = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && !rest.is_empty();
-    id.then(|| digits.to_string())
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TwitchStatus {

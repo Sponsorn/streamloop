@@ -162,7 +162,7 @@ export async function wizard(record, { webhook, extra = {}, call = api } = {}) {
   if (check.json?.encoder?.works) picked.encoder = check.json.encoder.chosen;
   const patch = Object.fromEntries(Object.entries(picked).filter(([k, v]) => v !== undefined && cfg?.supervisor?.[k] !== v));
   record.setupSave = Object.keys(patch).length ? { patch, status: (await call('POST', '/config', { supervisor: patch })).status } : 'nothing differed';
-  record.keyStatus = (await call('POST', '/stream-key', { key: KEY })).status;
+  record.keyStatus = (await call('POST', '/stream-key', { key: KEY, ingestUrl: INGEST })).status;
   record.saveStatus = (await call('POST', '/config', { ...extra, playlists: [{ id: PLAYLIST }], discord: { webhookUrl: webhook }, supervisor: { ingestUrl: INGEST } })).status;
 }
 

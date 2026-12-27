@@ -36,7 +36,7 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 pub const TOKEN: &str = "test-token";
-pub const KEY: &str = "live_TESTKEY";
+pub const KEY: &str = "live_123_TESTKEY";
 pub const BLOB: &str = "AQAAANCMnd8BFdERjHoAwE_fake_blob";
 
 /// `makeConfig()` of `api.test.ts`.

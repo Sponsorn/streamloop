@@ -913,7 +913,7 @@ describe('wizard', () => {
       { method: 'GET', path: '/config', body: undefined },
       { method: 'POST', path: '/setup-check/run', body: undefined },
       { method: 'POST', path: '/config', body: { supervisor: { cacheBudgetMb: 4096 } } },
-      { method: 'POST', path: '/stream-key', body: { key: KEY } },
+      { method: 'POST', path: '/stream-key', body: { key: KEY, ingestUrl: INGEST } },
       { method: 'POST', path: '/config', body: { playlists: [{ id: PLAYLIST }], discord: { webhookUrl: 'http://127.0.0.1:8790/webhook/x' }, supervisor: { ingestUrl: INGEST } } },
     ]);
     expect(record).toEqual({
